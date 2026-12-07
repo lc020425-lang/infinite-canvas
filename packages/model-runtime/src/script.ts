@@ -232,6 +232,7 @@ export async function runScript<T = unknown>(args: ScriptArgs, host: ScriptHost)
     if (typeof main !== "function") throw new Error("SCRIPT_ENTRY_REQUIRED");
     return await main({
         capability: args.capability,
+        groupId: config.groupId,
         model: config.model,
         baseUrl: config.baseUrl,
         apiKey: config.apiKey,

@@ -31,6 +31,7 @@ const options = {
 };
 
 type Input = {
+    groupId?: string;
     model?: string;
     images?: string[];
     videos?: string[];
@@ -99,6 +100,11 @@ async function checkCase(script: CallScript, sample: Case) {
                     for (const event of events) onEvent(event);
                 },
                 onDelta: (text: string) => deltas.push(text),
+                poll: async (read: () => Promise<unknown>, extract: (v: unknown) => unknown) => {
+                    let value;
+                    do { value = extract(await read()); } while (value == null);
+                    return value;
+                },
                 toBlob: async (source: string) => {
                     assert.ok([imageUrl, lastImageUrl, videoUrl, audioUrl].includes(source), "未知参考素材");
                     return source === videoUrl ? videoBlob : source === audioUrl ? audioBlob : imageBlob;
@@ -127,6 +133,11 @@ async function checkCase(script: CallScript, sample: Case) {
         const data = actual.data instanceof FormData
             ? await Promise.all([...actual.data].map(async ([key, value]) => [key, typeof value === "string" ? value : { name: value.name, type: value.type, text: await value.text() }]))
             : actual.data;
+        if (script.id === "tuhui-image" && actual.method === "post") {
+            const body = data as Record<string, unknown>;
+            assert.match(String(body.idempotencyKey), /^[0-9a-f-]{36}$/);
+            delete body.idempotencyKey;
+        }
         // timeout 由已有调用策略负责；这里比较路径、鉴权、完整正文及下载类型。
         assert.deepEqual({ method: actual.method, url: actual.url, headers: actual.headers, data, params: actual.params, responseType: actual.responseType }, { data: undefined, params: undefined, responseType: undefined, ...expected });
     }
@@ -884,6 +895,17 @@ for (const response of [{ status: "expired" }, { status: "done", video: { url: v
         result: { status: "failed" },
     });
 }
+
+const gatewaySubmit = { method: "post", url: root + "/v1/api/generate", headers: bearer,
+    data: { provider: "logical", model: "poster", prompt: "测试提示词", aspectRatio: "1:1", resolution: "1k", quality: "high", background: "transparent", sourceImages: [imageData] },
+    response: { id: "task-1", status: "pending" } };
+const gatewayStatus = { method: "get", url: root + "/v1/api/generate/status/task-1", headers: bearer };
+const gatewayInput = { groupId: "tuhui:logical", images: [imageUrl], model: "poster" };
+fixtures.push({ id: "tuhui-image", cases: [
+    { name: "图绘参考图、成员鉴权、一次提交和异步结果", input: gatewayInput,
+        steps: [gatewaySubmit, { ...gatewayStatus, response: { status: "running" } }, { ...gatewayStatus, response: { status: "completed", imageUrl: imageData } }], result: [imageData] },
+    { name: "图绘异步失败显示网关错误", input: gatewayInput, steps: [gatewaySubmit, { ...gatewayStatus, response: { status: "failed", error: "渠道不可用" } }], error: /渠道不可用/ },
+] });
 
 test("每个内置脚本都有独立输入输出样例，且 ID 不重复", () => {
     const actual = builtinCallScripts.map((script) => script.id).sort();
