@@ -5,6 +5,7 @@ export function createBrowserNetwork(): NetworkAdapter {
     return {
         kind: "browser",
         url(url, mode) {
+            if (url.startsWith(location.origin + "/tuhui/")) return url;
             const { proxyEnabled, proxyUrl } = useConfigStore.getState().config;
             if (!proxyEnabled || !/^https?:\/\//i.test(url)) return url;
             const base = normalizeLocalProxyUrl(proxyUrl);

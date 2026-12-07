@@ -5,5 +5,9 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "3000:3000"
+      - "${CANVAS_BIND:-127.0.0.1}:${CANVAS_PORT:-8766}:3000"
+    environment:
+      TUHUI_API_ORIGIN: ${TUHUI_API_ORIGIN:-http://host.docker.internal:5173}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped

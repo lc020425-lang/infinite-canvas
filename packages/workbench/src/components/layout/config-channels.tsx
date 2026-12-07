@@ -8,6 +8,7 @@ import { channelSponsors, type ChannelSponsor } from "@workbench/constant/channe
 import { createModelChannel, createModelGroup, normalizeChannelModels, updateChannels, useConfigStore } from "@workbench/stores/use-config-store";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { ChannelEditorPanel } from "./channel-editor-panel";
+import { gatewayId } from "@workbench/services/tuhui";
 import { ChannelRemoveConfirmation } from "./channel-remove-confirmation";
 import styles from "./app-config-modal.module.css";
 import "./config-network.css";
@@ -70,7 +71,7 @@ export function ConfigChannels({ signal }: { signal: AbortSignal }) {
                     <SelectTrigger aria-label="选择渠道" className={styles.channelSelect}><SelectValue placeholder="选择渠道" /></SelectTrigger>
                     <SelectContent>{channels.map((channel) => <SelectItem key={channel.id} value={channel.id}>{channel.name}</SelectItem>)}</SelectContent>
                 </Select>
-                {selectedChannel && <RemoveNavigationItem key={selectedChannel.id} title="删除渠道" label={`删除渠道 ${selectedChannel.name}`} question={`删除渠道「${selectedChannel.name}」及全部分组？`} onConfirm={() => deleteChannel(selectedChannel.id)} />}
+                {selectedChannel && selectedChannel.id !== gatewayId && <RemoveNavigationItem key={selectedChannel.id} title="删除渠道" label={`删除渠道 ${selectedChannel.name}`} question={`删除渠道「${selectedChannel.name}」及全部分组？`} onConfirm={() => deleteChannel(selectedChannel.id)} />}
             </div>
         </div>
         <div className="flex min-h-0 flex-1">
@@ -79,11 +80,16 @@ export function ConfigChannels({ signal }: { signal: AbortSignal }) {
                 <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain px-2 pb-3">
                     {channels.map((channel) => <div key={channel.id} className={styles.channelOption} data-active={selectedChannel?.id === channel.id}>
                         <button type="button" className={`${styles.channelName} cursor-pointer py-2 text-left text-sm font-medium`} aria-current={selectedChannel?.id === channel.id} title={channel.name} onClick={() => chooseChannel(channel.id)}>{channel.name}</button>
-                        <RemoveNavigationItem compact title="删除渠道" label={`删除渠道 ${channel.name}`} question={`删除渠道「${channel.name}」及全部分组？`} onConfirm={() => deleteChannel(channel.id)} />
+                        {channel.id !== gatewayId && <RemoveNavigationItem compact title="删除渠道" label={`删除渠道 ${channel.name}`} question={`删除渠道「${channel.name}」及全部分组？`} onConfirm={() => deleteChannel(channel.id)} />}
                     </div>)}
                 </div>
             </div>
-            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {selectedChannel?.id === gatewayId ? <section className="min-w-0 flex-1 overflow-y-auto p-5">
+                <h2 className="font-semibold">图绘网关</h2>
+                <p className="my-2 text-sm text-muted-foreground">图片模型和成员额度由图绘管理员分发。刷新页面可重新读取模型。</p>
+                {selectedChannel.groups.length ? selectedChannel.groups.map(g => <div key={g.id} className="mt-5"><h3 className="text-sm font-semibold">{g.name}</h3>
+                    <ul className="mt-2 space-y-1 text-sm">{g.models.map(m => <li key={m.name}>{m.name}</li>)}</ul></div>) : <p>图绘尚未开放图片模型。</p>}
+            </section> : <div className="flex min-h-0 min-w-0 flex-1 flex-col">
                 {selectedChannel ? <div className="settings-network generation-workspace-controls shrink-0 border-b border-(--channel-line) p-4">
                     <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
                         <label className="grid min-w-0 gap-1.5 text-xs font-medium">渠道名称<Input className="settings-network-field text-sm! font-normal!" value={selectedChannel.name} onChange={(event) => updateChannel({ ...selectedChannel, name: event.target.value })} /></label>
@@ -121,7 +127,7 @@ export function ConfigChannels({ signal }: { signal: AbortSignal }) {
                         </div>}
                     </div>
                 </div>
-            </div>
+            </div>}
         </div>
     </div>;
 }

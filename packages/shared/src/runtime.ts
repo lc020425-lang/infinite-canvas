@@ -1,6 +1,7 @@
 export type StorageMode = "browser" | "server";
 
 export type RuntimeConfig = {
+    TUHUI_GATEWAY?: string;
     /**
      * Google Analytics 4 的衡量 ID。
      */

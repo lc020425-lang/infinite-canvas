@@ -7,6 +7,7 @@ import { toast } from "sonner";
 
 import { createSettingsWriter } from "@workbench/utils/settings-writer";
 import { channels } from "@workbench/services/channels/runtime";
+import { gatewayMember } from "@workbench/services/tuhui";
 import { defaultCallScriptId } from "@workbench/lib/model-utils";
 import { defaultGenerationOptions, normalizeGenerationOptions, type GenerationOptions } from "@workbench/lib/generation-options";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
@@ -50,7 +51,7 @@ export type AiConfig = {
     generationOptions: GenerationOptions;
 };
 
-export const CONFIG_STORE_KEY = "infinite-canvas-v1:ai_config_store";
+export const CONFIG_STORE_KEY = "infinite-canvas-v1:ai_config_store" + (gatewayMember ? ":tuhui:" + gatewayMember.id : "");
 const GROUP_MODEL_SEPARATOR = "::";
 const OPENAI_BASE_URL = "https://api.openai.com";
 export const LOCAL_PROXY_PACKAGE = "@basketikun/canvas-proxy";

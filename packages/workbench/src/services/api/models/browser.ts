@@ -8,6 +8,8 @@ import { observeModels } from "./observe";
 import { ModelExecutionError, modelErrorMessages, type ModelMediaInput } from "@infinite-canvas/shared/model-http";
 import { imageToDataUrl } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
+import { tuhuiImage } from "@infinite-canvas/model-runtime/call-scripts/tuhui";
+import { gatewayBase, gatewayGroup, logoutGateway, memberCredential } from "../../tuhui";
 
 type ModelReference = { kind: "image"; media: ModelMediaInput } | { kind: "media"; media: ModelMediaInput; temporaryUrls: Map<string, Blob> };
 
@@ -54,9 +56,32 @@ export function createBrowserModels(): ModelAdapter {
             }
         },
         async generateImages({ call, images, ...request }, options) {
-            return executeModel({ ...browserRun(call, options), ...request, action: "image", inputs: async (signal) => ({
-                images: await readReferences(images.map((media) => ({ media, kind: "image" as const })), signal),
-            }) }, createBrowserScriptHost(options?.signal));
+            const run = browserRun(call, options);
+            const host = createBrowserScriptHost(options?.signal);
+            const managed = gatewayGroup(call.groupId);
+            if (managed) {
+                if (call.scriptId !== tuhuiImage.id || call.script !== tuhuiImage.source || call.baseUrl !== gatewayBase()) {
+                    throw new Error("图绘渠道配置已变化，请刷新页面");
+                }
+                run.config = { ...call, apiKey: memberCredential() };
+                // 成员会话只交给内置调用脚本，状态查询中的私有图片签名不保存到调用记录。
+                run.onUpstream = undefined;
+                host.mapUrl = url => url;
+            }
+            try {
+                return await executeModel({ ...run, ...request, action: "image", inputs: async (signal) => ({
+                    images: await readReferences(images.map((media) => ({ media, kind: "image" as const })), signal),
+                }) }, host);
+            } catch (error) {
+                if (managed && error instanceof ModelExecutionError && error.code === "MODEL_AUTH") {
+                    // 403 也可能只是成员无权使用此模型，先检查会话是否失效。
+                    const session = await fetch("/tuhui/api/user-auth/me", {
+                        headers: { Authorization: "Bearer " + memberCredential() }, redirect: "error", cache: "no-store",
+                    }).catch(() => null);
+                    if (session?.status === 401) logoutGateway();
+                }
+                throw error;
+            }
         },
         async generateText({ call, messages }, { signal, onEvent }) {
             return executeModel({ ...browserRun(call, { signal }), action: "text", onDelta: (text) => onEvent({ type: "text", text }), inputs: async (signal) => {

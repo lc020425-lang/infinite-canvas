@@ -1,0 +1,20 @@
+# Included inside the static workbench server. Only member-facing image routes are forwarded.
+location ~ ^/tuhui/(api/(user-auth/(login|me)|config/catalog|generate(/status/[a-zA-Z0-9_-]+)?)|uploads/.+)$ {
+    rewrite ^/tuhui/(.*)$ /$1 break;
+    proxy_pass __TUHUI_ORIGIN__;
+    proxy_ssl_server_name on;
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+    proxy_set_header Host $proxy_host;
+    proxy_set_header Origin "";
+    proxy_set_header Cookie "";
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_hide_header Set-Cookie;
+    # Private asset links can contain signed query parameters.
+    access_log off;
+    # The gateway applies its per-endpoint body limits and authorizes each submission.
+    client_max_body_size 24m;
+    # Allow a failed connection to try another address; never enable replay of non-idempotent requests.
+    proxy_next_upstream error;
+}
+location /tuhui/ { return 404; }

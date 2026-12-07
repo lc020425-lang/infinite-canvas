@@ -8,12 +8,13 @@ COPY . .
 RUN --mount=type=cache,target=/pnpm/store pnpm install --frozen-lockfile --ignore-scripts --store-dir=/pnpm/store
 RUN pnpm --filter @infinite-canvas/web build
 
-# 运行镜像：只启动静态前端，AI 请求由浏览器前台直连用户自己的接口。
+# nginx 托管画布，可按部署配置转发图绘成员生图请求。
 FROM nginx:1.27-alpine
 
 COPY --from=web-build /app/apps/web/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY deploy/tuhui.conf.template /etc/nginx/tuhui.conf.template
 COPY apps/web/docker-entrypoint.sh /docker-entrypoint.d/40-runtime-config.sh
-RUN chmod +x /docker-entrypoint.d/40-runtime-config.sh
+RUN sed -i 's/\r$//' /docker-entrypoint.d/40-runtime-config.sh && chmod +x /docker-entrypoint.d/40-runtime-config.sh
 
 EXPOSE 3000

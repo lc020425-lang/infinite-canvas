@@ -136,6 +136,8 @@
 
 ## 快速开始
 
+本 fork 的 `tuhui` 分支支持图绘账号登录及图片网关分发。图绘管理员配置供应商与成员额度，成员直接在画布选择已开放的图片模型。[图绘网关部署与使用](apps/docs/content/docs/overview/tuhui-gateway.mdx)
+
 项目提供两种运行方式：
 
 - **CLI 本地版（推荐）**：功能完整，作品和渠道凭据保存在本机目录，支持插件命令行管理，并可通过 MCP 让 Codex、Claude Code 等 AI 助手操作画布。

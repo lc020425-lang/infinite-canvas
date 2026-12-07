@@ -13,6 +13,7 @@ import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { applicationActionClassName, registerBuiltinApplicationActions } from "./builtin-application-actions";
 import { registerBuiltinCanvasLeadingActions } from "./builtin-canvas-leading-actions";
+import { gatewayMember, logoutGateway } from "@workbench/services/tuhui";
 
 registerBuiltinApplicationActions();
 registerBuiltinCanvasLeadingActions();
@@ -33,6 +34,7 @@ export function UserStatusActions({ showConfig = true, variant = "default", regi
     const actions = binding ? resolveApplicationActions({ variant, region, showConfig, canvasScope }, binding) : [];
 
     return <div data-slot="user-status-actions" data-region={region} className={region === "canvas-leading" ? "flex min-w-0 items-center gap-2" : "inline-flex shrink-0 items-center gap-1"}>
+        {region === "status" && gatewayMember && <button type="button" className={applicationActionClassName} onClick={logoutGateway} title="退出图绘账号">{gatewayMember.username} · 退出</button>}
         {actions.map(({ item, ctx, entry, assertActive }) => {
             const failed = (error: unknown) => {
                 console.error(`[plugins] ${entry.pluginId} ${entry.point}/${entry.id}/${item.id} action`, error);

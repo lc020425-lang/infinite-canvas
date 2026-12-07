@@ -1,9 +1,10 @@
 import { StorageError } from "@infinite-canvas/shared/storage-data";
+import { gatewayMember } from "../services/tuhui";
 
 /** 1.0 起使用独立库名，不读取 0.x 版本留下的浏览器数据。 */
-export const appDatabase = "infinite-canvas-v1";
-export const pluginDataDatabase = "infinite-canvas-v1-plugins";
-export const pluginFilesDatabase = "infinite-canvas-v1-plugin-files";
+export const appDatabase = "infinite-canvas-v1" + (gatewayMember ? ":tuhui:" + gatewayMember.id : "");
+export const pluginDataDatabase = appDatabase + "-plugins";
+export const pluginFilesDatabase = appDatabase + "-plugin-files";
 
 /** 只打开已经建立的数据库，避免读取操作创建空库。 */
 export function openDatabase(name: string) {

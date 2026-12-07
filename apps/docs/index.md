@@ -7,6 +7,7 @@
 - [功能介绍](/docs/overview/features)
 - [Render 部署](/docs/overview/render)
 - [Docker 部署](/docs/overview/docker)
+- [图绘网关部署与使用](/docs/overview/tuhui-gateway)
 - [第三方提示词来源](/docs/overview/third-party-prompt-repositories)
 
 ## 操作手册

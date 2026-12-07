@@ -13,9 +13,21 @@ sanitize_id() {
 
 GA4_ID=$(sanitize_id "${ANALYTICS_GA4_ID:-}")
 BAIDU_ID=$(sanitize_id "${ANALYTICS_BAIDU_ID:-}")
+GATEWAY=0
+if [ -n "${TUHUI_API_ORIGIN:-}" ]; then
+    if ! printf '%s\n' "$TUHUI_API_ORIGIN" | grep -Eq '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
+        echo 'TUHUI_API_ORIGIN 需要 http(s)://主机[:端口]' >&2
+        exit 1
+    fi
+    sed "s|__TUHUI_ORIGIN__|$TUHUI_API_ORIGIN|g" /etc/nginx/tuhui.conf.template > /etc/nginx/conf.d/tuhui-routes.inc
+    GATEWAY=1
+else
+    : > /etc/nginx/conf.d/tuhui-routes.inc
+fi
 
 cat > /usr/share/nginx/html/config.js <<EOF
 window.__RUNTIME_CONFIG__ = {
+  TUHUI_GATEWAY: "$GATEWAY",
   ANALYTICS_GA4_ID: "${GA4_ID}",
   ANALYTICS_BAIDU_ID: "${BAIDU_ID}"
 };
