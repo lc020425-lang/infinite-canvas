@@ -5,8 +5,17 @@ import { plugins } from "@workbench/services/plugins/runtime";
 const mounts = new Map<string, { record: InstalledPlugin; scope: PluginScope }>();
 let registration: Promise<void> | undefined;
 
+export const SERVICE_WORKER_UNAVAILABLE_HINT = "多文件插件需要浏览器启用 Service Worker，请通过 HTTPS 或 localhost 打开画布后重试。";
+
+export function isServiceWorkerUnavailable() {
+    return typeof navigator !== "undefined" && !navigator.serviceWorker;
+}
+
 function workerReady(base: URL, signal: AbortSignal) {
-    if (!navigator.serviceWorker) throw new PluginError("PLUGIN_LOAD_FAILED");
+    if (!navigator.serviceWorker) {
+        console.error(`[plugins] ${SERVICE_WORKER_UNAVAILABLE_HINT}`);
+        throw new PluginError("PLUGIN_LOAD_FAILED", { cause: new Error(SERVICE_WORKER_UNAVAILABLE_HINT) });
+    }
     const workers = navigator.serviceWorker;
     const script = new URL("plugin-files-sw.js", base).href;
     registration ??= (async () => {

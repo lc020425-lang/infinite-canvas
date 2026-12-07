@@ -12,7 +12,10 @@ import { toast } from "sonner";
 import { defaultCallScriptId } from "@workbench/lib/model-utils";
 import { builtinCallScripts } from "@infinite-canvas/model-runtime/call-scripts/builtin";
 import { createCallScriptSource } from "@infinite-canvas/model-runtime/call-scripts/template";
+import { protectedBuiltinCallScriptIds } from "@infinite-canvas/model-runtime/execute";
 import { callScriptsReady, listCallScripts, useCallScriptStore } from "@workbench/stores/use-call-script-store";
+
+const isProtectedCallScript = (id: string) => protectedBuiltinCallScriptIds.has(id) || id === "tuhui-image" || id === "tuhui-video";
 import { useConfigStore } from "@workbench/stores/use-config-store";
 import { modelCapabilities, type CallScript, type ModelCapability } from "@infinite-canvas/shared/models";
 import { ModelScriptEditor } from "./model-script-editor";
@@ -102,6 +105,7 @@ export function ModelCallSelectModal({ model, trigger, onSelect, onClose }: { mo
         }
     };
     const changeVisibility = async (id: string, restore: boolean) => {
+        if (!restore && isProtectedCallScript(id)) return;
         try {
             const directory = useCallScriptStore.getState();
             await (restore ? directory.restore(id) : directory.remove(id));
@@ -189,7 +193,7 @@ export function ModelCallSelectModal({ model, trigger, onSelect, onClose }: { mo
                                                         setEditing(readonly ? { ...option, id: nanoid(), name: `${option.name}（自定义）` } : option);
                                                     }}><Pencil aria-hidden className="size-3.5" />{readonly ? "另存修改" : "编辑"}</Button>
                                                     <Button type="button" size="xs" variant="ghost" className="w-6 px-0!" title="导出脚本" aria-label={`导出${option.name}`} disabled={transferring} onClick={() => void exportScripts([option])}><Download aria-hidden className="size-3.5" /></Button>
-                                                    {source !== "plugin" && <ChannelRemoveConfirmation question={`删除「${option.name}」？`} description={inUse ? "有模型正在使用此脚本。删除后需要重新选择调用方式才能继续生成。" : undefined} fallbackFocus={searchRef} onConfirm={() => changeVisibility(option.id, false)}>
+                                                    {source !== "plugin" && !isProtectedCallScript(option.id) && <ChannelRemoveConfirmation question={`删除「${option.name}」？`} description={inUse ? "有模型正在使用此脚本。删除后需要重新选择调用方式才能继续生成。" : undefined} fallbackFocus={searchRef} onConfirm={() => changeVisibility(option.id, false)}>
                                                         <Button type="button" size="xs" variant="ghost" className="w-6 px-0!" title="删除" aria-label="删除"><Trash2 aria-hidden className="size-3.5" /></Button>
                                                     </ChannelRemoveConfirmation>}
                                                 </div>

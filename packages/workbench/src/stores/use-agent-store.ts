@@ -1,9 +1,19 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 import type { AgentChatItem } from "./use-agent-chat-store";
 
 import type { CanvasAgentOp } from "@infinite-canvas/shared/canvas/tools/types";
 import type { CanvasAgentSnapshot } from "@workbench/lib/canvas/canvas-agent-ops";
+import { scopedStorageKey } from "@workbench/services/tuhui";
+
+const scopedLocalStorage = (): StateStorage => {
+    const storage = localStorage;
+    return {
+        getItem: (name) => storage.getItem(scopedStorageKey(name)),
+        setItem: (name, value) => storage.setItem(scopedStorageKey(name), value),
+        removeItem: (name) => storage.removeItem(scopedStorageKey(name)),
+    };
+};
 
 export type AgentCanvasContext = { signal: AbortSignal; snapshot: CanvasAgentSnapshot; applyOps: (ops?: CanvasAgentOp[]) => Promise<CanvasAgentSnapshot> };
 type AgentStore = {
@@ -42,4 +52,4 @@ export const useAgentStore = create<AgentStore>()(persist((set, get) => ({
         setTimeout(() => { if (get().panelClosing) set({ panelClosing: false }); }, CANVAS_AGENT_PANEL_MOTION_MS);
     },
     togglePanel: () => get().panelOpen ? get().closePanel() : get().openPanel(),
-}), { name: "infinite-canvas:agent_panel", partialize: ({ width }) => ({ width }) }));
+}), { name: "infinite-canvas:agent_panel", storage: createJSONStorage(scopedLocalStorage), partialize: ({ width }) => ({ width }) }));

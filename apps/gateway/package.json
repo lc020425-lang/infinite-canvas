@@ -1,0 +1,16 @@
+{
+  "name": "@infinite-canvas/gateway",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone gateway forwarding, monitoring, generation logs, and admin API server for Infinite Canvas.",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node src/server.ts",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

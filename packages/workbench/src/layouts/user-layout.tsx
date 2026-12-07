@@ -9,7 +9,7 @@ import type { PluginScope } from "@infinite-canvas/plugin-sdk/scope";
 import { CanvasMcpBridge } from "@workbench/components/agent/canvas-mcp-bridge";
 import { AgentPanel } from "@workbench/components/agent/agent-panel";
 import { AppConfigModal } from "@workbench/components/layout/app-config-modal";
-import { AppSidebar } from "@workbench/components/layout/app-sidebar";
+import { AppSidebar, TuhuiLogo } from "@workbench/components/layout/app-sidebar";
 import { AppTopBar } from "@workbench/components/layout/app-top-bar";
 import { AppTopNav } from "@workbench/components/layout/app-top-nav";
 import { StorageNotice } from "@workbench/components/layout/storage-notice";
@@ -20,11 +20,12 @@ import { getPluginContributions } from "@workbench/lib/plugins/runtime";
 import { createLayoutViewScope, getSelectedLayout } from "@workbench/lib/plugins/layout";
 import { resolveNavigation } from "@workbench/lib/plugins/navigation";
 import { workspaceBinding } from "@workbench/lib/plugins/registry";
+import { scopedStorageKey } from "@workbench/services/tuhui";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { usePluginViewScope } from "@workbench/hooks/use-plugin-view-scope";
 
-const brand = <Link to="/" className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-medium tracking-tight">
-    <span className="size-5 bg-current" style={{ mask: "url(/logo.svg) center / contain no-repeat" }} />无限画布
+const brand = <Link to="/" className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-semibold tracking-tight">
+    <TuhuiLogo className="size-6" />图绘
 </Link>;
 
 type NavigationEntry = Omit<PluginLayoutProps["items"][number], "label"> & {
@@ -77,10 +78,14 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     const navigation = <AppTopNav items={items} brand={brand} actions={actions} />;
     const sidebar = !canvas;
     const [isDesktop, setIsDesktop] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 64rem)").matches);
-    const [sidebarCollapsed, setSidebarCollapsed] = useState(() => typeof window !== "undefined" && localStorage.getItem("workbench-sidebar-collapsed") === "1");
+    const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+        if (typeof window === "undefined") return false;
+        try { return localStorage.getItem(scopedStorageKey("workbench-sidebar-collapsed")) === "1"; }
+        catch { return false; }
+    });
     const toggleSidebar = () => setSidebarCollapsed((value) => {
         const next = !value;
-        try { localStorage.setItem("workbench-sidebar-collapsed", next ? "1" : "0"); } catch { /* 本地偏好不可写时只影响下次打开 */ }
+        try { localStorage.setItem(scopedStorageKey("workbench-sidebar-collapsed"), next ? "1" : "0"); } catch { /* 本地偏好不可写时只影响下次打开 */ }
         return next;
     });
     useEffect(() => {

@@ -51,8 +51,16 @@ export default function CreatePage() {
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const [logs, setLogs] = useState<CreateLog[]>([]);
     const [activeSessionId, setActiveSessionId] = useState<string>(() => createSessionId());
-    const [type, setType] = useState<CreateMode>("agent");
+    const typeTouched = useRef(false);
+    const [type, setType] = useState<CreateMode>(() => (effectiveConfig.imageModel && !effectiveConfig.textModel ? "image" : "agent"));
     const [prompt, setPrompt] = useState("");
+    const selectType = useCallback((next: CreateMode) => {
+        typeTouched.current = true;
+        setType(next);
+    }, []);
+    useEffect(() => {
+        if (!typeTouched.current && effectiveConfig.imageModel && !effectiveConfig.textModel && type === "agent") setType("image");
+    }, [effectiveConfig.imageModel, effectiveConfig.textModel, type]);
     const [loaded, setLoaded] = useState(false);
     const [searchParams, setSearchParams] = useSearchParams();
     const sessionParam = searchParams.get("session");
@@ -90,12 +98,12 @@ export default function CreatePage() {
     const running = Boolean(generation.runningSessions[activeSessionId]) || Boolean(agent.runningSession);
 
     const applySessionMode = useCallback((id: string) => {
-        if (agent.threads.some((thread) => thread.id === id)) setType("agent");
+        if (agent.threads.some((thread) => thread.id === id)) selectType("agent");
         else {
             const target = sessionLogs(logs, id)[0];
-            if (target) setType(target.kind);
+            if (target) selectType(target.kind);
         }
-    }, [agent.threads, logs]);
+    }, [agent.threads, logs, selectType]);
 
     useLayoutEffect(() => {
         const controller = new AbortController();
@@ -106,7 +114,7 @@ export default function CreatePage() {
     useEffect(() => {
         const pending = takeCreateDraft();
         if (!pending) return;
-        if (pending.type) setType(pending.type);
+        if (pending.type) selectType(pending.type);
         if (!pending.files.length) return;
         setReferenceFilesReady(false);
         void addReferenceFiles(pending.files, pageAbort()).finally(() => {
@@ -160,7 +168,7 @@ export default function CreatePage() {
         appliedPrompt.current = promptParam;
         setPrompt(promptParam);
         const requestedType = searchParams.get("type");
-        if (requestedType === "agent" || requestedType === "image" || requestedType === "video" || requestedType === "audio") setType(requestedType);
+        if (requestedType === "agent" || requestedType === "image" || requestedType === "video" || requestedType === "audio") selectType(requestedType);
         const next = new URLSearchParams(searchParams);
         next.delete("prompt");
         next.delete("type");
@@ -271,8 +279,7 @@ export default function CreatePage() {
             touched.current = true;
             const text = prompt;
             const sent = references;
-            clearComposer();
-            void agent.send(activeSessionId, text, { references: sent });
+            void agent.send(activeSessionId, text, { references: sent, onStarted: clearComposer });
             return;
         }
         void runGeneration(type, prompt, clearComposer);
@@ -365,7 +372,7 @@ export default function CreatePage() {
     };
 
     const reuse = async (log: CreateLog) => {
-        setType(log.kind);
+        selectType(log.kind);
         setPrompt(log.prompt);
         await acceptReferences(log.references, pageAbort(), "replace");
     };
@@ -373,7 +380,7 @@ export default function CreatePage() {
     const regenerate = async (log: CreateLog) => {
         if (running) return;
         touched.current = true;
-        setType(log.kind);
+        selectType(log.kind);
         setPrompt(log.prompt);
         if (log.kind === "image") await generation.generateImage({ prompt: log.prompt, sessionId: activeSessionId, references: log.references });
         else if (log.kind === "video") await generation.generateVideo({ prompt: log.prompt, sessionId: activeSessionId, references: log.references });
@@ -443,7 +450,7 @@ export default function CreatePage() {
     const blank = !agentThread && !entries.length;
     const composerProps = {
         type,
-        onTypeChange: setType,
+        onTypeChange: selectType,
         prompt,
         onPromptChange: setPrompt,
         references,

@@ -1,0 +1,997 @@
+import crypto from "node:crypto";
+import { normalizeBaseUrl } from "./store.ts";
+import type { ChannelProtocol, GenerateInput, GenerateVideoInput } from "./types.ts";
+import { forwardVideoByProtocol, type VideoForwardResult } from "./video-forwarder.ts";
+
+const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+const UPSTREAM_REQUEST_TIMEOUT_MS = 180_000;
+const TEST_REQUEST_TIMEOUT_MS = 15_000;
+const TUHUI_POLL_INTERVAL_MS = 1500;
+const TUHUI_POLL_TIMEOUT_MS = 300_000;
+
+export class ForwarderError extends Error {
+    readonly publicMessage: string;
+    readonly upstreamStatus?: number;
+    constructor(publicMessage: string, diagnosticMessage?: string, upstreamStatus?: number) {
+        super(diagnosticMessage ?? publicMessage);
+        this.publicMessage = publicMessage;
+        this.upstreamStatus = upstreamStatus;
+    }
+}
+
+export type ForwardResult = {
+    bytes: Uint8Array;
+    mimeType: string;
+    upstreamStatus: number;
+};
+
+export type ConnectionTestResult = {
+    ok: boolean;
+    latencyMs: number;
+    message: string;
+    models?: string[];
+};
+
+export type { VideoForwardResult };
+
+export function sanitizeSecret(text: string, secret?: string): string {
+    if (!text) return "";
+    if (!secret || secret.length < 4) return text;
+    return text.split(secret).join("***");
+}
+
+export function extractUpstreamError(data: unknown, fallback: string, secret?: string): string {
+    if (typeof data === "string") {
+        const trimmed = data.trim();
+        if (trimmed && !trimmed.startsWith("<")) return sanitizeSecret(trimmed.slice(0, 300), secret);
+        return fallback;
+    }
+    if (data && typeof data === "object") {
+        const record = data as { publicError?: unknown; error?: { message?: unknown } | string; message?: unknown };
+        const raw =
+            (typeof record.publicError === "string" && record.publicError)
+            || (typeof record.error === "string" && record.error)
+            || (record.error && typeof record.error === "object" && typeof record.error.message === "string" && record.error.message)
+            || (typeof record.message === "string" && record.message)
+            || "";
+        if (raw) return sanitizeSecret(raw.slice(0, 300), secret);
+    }
+    return fallback;
+}
+
+export function isOfficialGoogleHost(urlStr: string): boolean {
+    try {
+        const host = new URL(urlStr).hostname.toLowerCase();
+        return host === "googleapis.com" || host.endsWith(".googleapis.com");
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Sends a Gemini request with `x-goog-api-key`. On non-Google relays (e.g., Sub2API),
+ * automatically retries with `Authorization: Bearer` if `x-goog-api-key` yields 401/403.
+ */
+export async function fetchGeminiWithFallback(
+    url: string,
+    apiKey: string,
+    init: Omit<RequestInit, "headers"> & { headers?: Record<string, string> },
+): Promise<Response> {
+    const baseHeaders: Record<string, string> = { ...(init.headers ?? {}) };
+    const firstHeaders = apiKey ? { ...baseHeaders, "x-goog-api-key": apiKey } : baseHeaders;
+    const first = await fetch(url, { ...init, headers: firstHeaders });
+    if (apiKey && !isOfficialGoogleHost(url) && (first.status === 401 || first.status === 403)) {
+        await first.body?.cancel().catch(() => undefined);
+        const retryHeaders = { ...baseHeaders, Authorization: `Bearer ${apiKey}` };
+        return fetch(url, { ...init, headers: retryHeaders });
+    }
+    return first;
+}
+
+export function parseDataUrl(source: string): { mimeType: string; base64: string; bytes: Uint8Array } | null {
+    const match = source.match(/^data:([^;,]+);base64,(.+)$/i);
+    if (!match) return null;
+    const mimeType = match[1].trim().toLowerCase();
+    const base64 = match[2].trim();
+    const bytes = Uint8Array.from(Buffer.from(base64, "base64"));
+    return { mimeType, base64, bytes };
+}
+
+export async function resolveImageBytes(
+    source: string,
+    extraHeaders?: Record<string, string>,
+    secret?: string,
+): Promise<{ bytes: Uint8Array; mimeType: string }> {
+    const parsed = parseDataUrl(source);
+    if (parsed) {
+        if (!parsed.mimeType.startsWith("image/")) {
+            throw new ForwarderError("上游返回的图片格式不受支持");
+        }
+        return { bytes: parsed.bytes, mimeType: parsed.mimeType };
+    }
+    let url: URL;
+    try {
+        url = new URL(source);
+    } catch {
+        throw new ForwarderError("上游返回的图片地址无效");
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw new ForwarderError("上游返回的图片地址协议不受支持");
+    }
+    const response = await fetch(url.href, {
+        headers: extraHeaders,
+        signal: AbortSignal.timeout(60_000),
+    }).catch((err: unknown) => {
+        throw new ForwarderError("下载生成图片失败", sanitizeSecret(String(err), secret));
+    });
+    if (!response.ok) {
+        throw new ForwarderError(`下载生成图片失败（HTTP ${response.status}）`, undefined, response.status);
+    }
+    const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (!contentType.startsWith("image/")) {
+        throw new ForwarderError("上游返回的内容不是有效图片", `Unexpected content-type: ${contentType}`);
+    }
+    const arrayBuffer = await response.arrayBuffer();
+    if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > MAX_IMAGE_BYTES) {
+        throw new ForwarderError("上游返回的图片大小异常");
+    }
+    return { bytes: new Uint8Array(arrayBuffer), mimeType: contentType };
+}
+
+function computePixelSize(input: GenerateInput): string | undefined {
+    if (input.width && input.height && input.width > 0 && input.height > 0) {
+        return `${Math.round(input.width)}x${Math.round(input.height)}`;
+    }
+    const ratioStr = input.aspectRatio || input.customAspectRatio;
+    if (!ratioStr) return undefined;
+    const match = ratioStr.trim().match(/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
+    if (!match) return undefined;
+    const w = Number(match[1]);
+    const h = Number(match[2]);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return undefined;
+    const scale = (input.resolution ?? "1k").toLowerCase();
+    const longSide = scale === "4k" ? 2048 : scale === "2k" ? 1536 : 1024;
+    const landscape = w >= h;
+    const align = (v: number) => Math.max(256, Math.round(v / 16) * 16);
+    const width = landscape ? longSide : align((longSide * w) / h);
+    const height = landscape ? align((longSide * h) / w) : longSide;
+    return `${width}x${height}`;
+}
+
+export async function readResponsePayload(response: Response): Promise<unknown> {
+    const text = await response.text();
+    if (!text) return null;
+    try {
+        return JSON.parse(text);
+    } catch {
+        return text;
+    }
+}
+
+/** Collects delta.content, delta.images, and terminal error from an OpenAI-compatible SSE stream. */
+export async function consumeChatSseStream(response: Response): Promise<{
+    content: string;
+    images: unknown[];
+    error?: unknown;
+}> {
+    if (!response.body) return { content: "", images: [] };
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let content = "";
+    const images: unknown[] = [];
+    let streamError: unknown;
+
+    const processBlock = (block: string) => {
+        for (const rawLine of block.split(/\r?\n/)) {
+            if (!rawLine.startsWith("data:")) continue;
+            const data = rawLine.slice(5).trim();
+            if (!data || data === "[DONE]") continue;
+            try {
+                const parsed = JSON.parse(data) as {
+                    error?: unknown;
+                    choices?: Array<{
+                        delta?: { content?: unknown; images?: unknown[] };
+                        message?: { content?: unknown; images?: unknown[] };
+                    }>;
+                };
+                if (parsed.error) {
+                    streamError = parsed;
+                    continue;
+                }
+                const choice = parsed.choices?.[0];
+                const delta = choice?.delta ?? choice?.message;
+                if (!delta) continue;
+                if (typeof delta.content === "string" && delta.content) {
+                    content += delta.content;
+                }
+                if (Array.isArray(delta.images)) {
+                    images.push(...delta.images);
+                }
+            } catch {
+                /* ignore non-JSON keep-alive heartbeats */
+            }
+        }
+    };
+
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const parts = buffer.split(/\r?\n\r?\n/);
+            buffer = parts.pop() ?? "";
+            for (const part of parts) processBlock(part);
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) processBlock(buffer);
+    } finally {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+    }
+    return { content, images, error: streamError };
+}
+
+async function forwardOpenAiImage(baseUrl: string, apiKey: string, input: GenerateInput): Promise<ForwardResult> {
+    const base = normalizeBaseUrl(baseUrl);
+    const v1Root = /\/v1$/i.test(base) ? base : `${base}/v1`;
+    const authHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+    const size = computePixelSize(input);
+    const refs = input.sourceImages ?? input.referenceImages ?? [];
+
+    let response: Response;
+    let payload: unknown;
+
+    if (refs.length > 0) {
+        const form = new FormData();
+        form.set("model", input.model);
+        form.set("prompt", input.prompt);
+        form.set("n", "1");
+        if (size) form.set("size", size);
+        if (input.quality && input.quality !== "auto") form.set("quality", input.quality);
+        if (input.background) form.set("background", input.background);
+        const fieldName = refs.length > 1 ? "image[]" : "image";
+        for (let i = 0; i < refs.length; i++) {
+            const img = await resolveImageBytes(refs[i], undefined, apiKey);
+            const ext = img.mimeType.split("/")[1] || "png";
+            form.append(fieldName, new Blob([Buffer.from(img.bytes)], { type: img.mimeType }), `ref-${i}.${ext}`);
+        }
+        response = await fetch(`${v1Root}/images/edits`, {
+            method: "POST",
+            headers: authHeaders,
+            body: form,
+            signal: AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS),
+        }).catch((err: unknown) => {
+            throw new ForwarderError("无法连接上游生图服务", sanitizeSecret(String(err), apiKey));
+        });
+        payload = await readResponsePayload(response);
+
+        if (!response.ok && [400, 404, 415, 422].includes(response.status)) {
+            const fallbackUrl = response.status === 404 ? `${v1Root}/images/generations` : `${v1Root}/images/edits`;
+            const jsonBody: Record<string, unknown> = {
+                model: input.model,
+                prompt: input.prompt,
+                n: 1,
+                ...(size ? { size } : {}),
+                ...(input.quality && input.quality !== "auto" ? { quality: input.quality } : {}),
+                ...(input.background ? { background: input.background } : {}),
+                ...(refs.length === 1 ? { image: refs[0] } : { images: refs }),
+            };
+            const retryResponse = await fetch(fallbackUrl, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", ...authHeaders },
+                body: JSON.stringify(jsonBody),
+                signal: AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS),
+            }).catch(() => null);
+            if (retryResponse && retryResponse.ok) {
+                response = retryResponse;
+                payload = await readResponsePayload(retryResponse);
+            }
+        }
+    } else {
+        const body: Record<string, unknown> = {
+            model: input.model,
+            prompt: input.prompt,
+            n: 1,
+            ...(size ? { size } : {}),
+            ...(input.quality && input.quality !== "auto" ? { quality: input.quality } : {}),
+            ...(input.background ? { background: input.background } : {}),
+            ...(!input.model.toLowerCase().includes("gpt-image") ? { response_format: "b64_json" } : {}),
+        };
+        response = await fetch(`${v1Root}/images/generations`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...authHeaders },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS),
+        }).catch((err: unknown) => {
+            throw new ForwarderError("无法连接上游生图服务", sanitizeSecret(String(err), apiKey));
+        });
+        payload = await readResponsePayload(response);
+    }
+
+    if (!response.ok) {
+        const msg = extractUpstreamError(payload, `上游生图服务返回错误（HTTP ${response.status}）`, apiKey);
+        throw new ForwarderError(msg, msg, response.status);
+    }
+
+    const record = (payload && typeof payload === "object" ? payload : {}) as {
+        error?: unknown;
+        data?: Array<{ b64_json?: string; url?: string; mime_type?: string }>;
+        images?: Array<string | { b64_json?: string; url?: string }>;
+    };
+    if (record.error) {
+        const msg = extractUpstreamError(record, "上游生图失败", apiKey);
+        throw new ForwarderError(msg, msg, response.status);
+    }
+
+    const first = record.data?.[0] ?? record.images?.[0];
+    if (typeof first === "string") {
+        const resolved = await resolveImageBytes(first, undefined, apiKey);
+        return { ...resolved, upstreamStatus: response.status };
+    }
+    if (first && typeof first === "object") {
+        if (typeof first.b64_json === "string" && first.b64_json) {
+            const mimeType = typeof (first as { mime_type?: string }).mime_type === "string"
+                ? (first as { mime_type?: string }).mime_type!
+                : "image/png";
+            return {
+                bytes: Uint8Array.from(Buffer.from(first.b64_json, "base64")),
+                mimeType,
+                upstreamStatus: response.status,
+            };
+        }
+        if (typeof first.url === "string" && first.url) {
+            const resolved = await resolveImageBytes(first.url, undefined, apiKey);
+            return { ...resolved, upstreamStatus: response.status };
+        }
+    }
+    throw new ForwarderError("上游服务未返回有效图片数据", "Missing b64_json/url in OpenAI response", response.status);
+}
+
+async function forwardGeminiImage(baseUrl: string, apiKey: string, input: GenerateInput): Promise<ForwardResult> {
+    const base = normalizeBaseUrl(baseUrl);
+    const v1betaRoot = `${base.replace(/\/v1(?:beta)?$/i, "")}/v1beta`;
+    const refs = input.sourceImages ?? input.referenceImages ?? [];
+    const parts: Array<Record<string, unknown>> = [{ text: input.prompt }];
+    for (const ref of refs) {
+        const resolved = await resolveImageBytes(ref, undefined, apiKey);
+        parts.push({
+            inlineData: {
+                mimeType: resolved.mimeType,
+                data: Buffer.from(resolved.bytes).toString("base64"),
+            },
+        });
+    }
+
+    const aspectRatio = input.aspectRatio || input.customAspectRatio;
+    const imageConfig: Record<string, string> = {};
+    if (aspectRatio) imageConfig.aspectRatio = aspectRatio;
+    if (input.resolution) imageConfig.imageSize = input.resolution.toUpperCase();
+
+    const modelName = encodeURIComponent(input.model.replace(/^models\//, ""));
+    const endpoint = `${v1betaRoot}/models/${modelName}:generateContent`;
+
+    const response = await fetchGeminiWithFallback(endpoint, apiKey, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            contents: [{ role: "user", parts }],
+            generationConfig: {
+                responseModalities: ["TEXT", "IMAGE"],
+                ...(Object.keys(imageConfig).length ? { imageConfig } : {}),
+            },
+        }),
+        signal: AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS),
+    }).catch((err: unknown) => {
+        throw new ForwarderError("无法连接 Gemini 生图服务", sanitizeSecret(String(err), apiKey));
+    });
+
+    const payload = await readResponsePayload(response);
+    if (!response.ok) {
+        const msg = extractUpstreamError(payload, `Gemini 生图服务返回错误（HTTP ${response.status}）`, apiKey);
+        throw new ForwarderError(msg, msg, response.status);
+    }
+
+    const record = (payload && typeof payload === "object" ? payload : {}) as {
+        error?: unknown;
+        promptFeedback?: { blockReason?: string };
+        candidates?: Array<{
+            content?: {
+                parts?: Array<{
+                    inlineData?: { mimeType?: string; data?: string };
+                    inline_data?: { mime_type?: string; data?: string };
+                    fileData?: { fileUri?: string };
+                }>;
+            };
+        }>;
+    };
+    if (record.error || record.promptFeedback?.blockReason) {
+        const msg = record.promptFeedback?.blockReason
+            ? `内容被安全策略拦截（${record.promptFeedback.blockReason}）`
+            : extractUpstreamError(record, "Gemini 生图失败", apiKey);
+        throw new ForwarderError(msg, msg, response.status);
+    }
+
+    for (const candidate of record.candidates ?? []) {
+        for (const part of candidate.content?.parts ?? []) {
+            const inline = part.inlineData ?? part.inline_data;
+            if (inline && typeof inline.data === "string" && inline.data) {
+                const mimeType =
+                    ("mimeType" in inline && typeof inline.mimeType === "string" ? inline.mimeType : undefined)
+                    || ("mime_type" in inline && typeof inline.mime_type === "string" ? inline.mime_type : undefined)
+                    || "image/png";
+                return {
+                    bytes: Uint8Array.from(Buffer.from(inline.data, "base64")),
+                    mimeType,
+                    upstreamStatus: response.status,
+                };
+            }
+            if (part.fileData?.fileUri) {
+                const resolvedUri = part.fileData.fileUri.startsWith("data:")
+                    ? part.fileData.fileUri
+                    : new URL(part.fileData.fileUri, `${base}/`).href;
+                const resolved = await resolveImageBytes(
+                    resolvedUri,
+                    apiKey ? { "x-goog-api-key": apiKey } : undefined,
+                    apiKey,
+                );
+                return { ...resolved, upstreamStatus: response.status };
+            }
+        }
+    }
+
+    throw new ForwarderError("Gemini 服务未返回图片结果", "No inlineData in Gemini candidates", response.status);
+}
+
+async function forwardTuhuiUpstream(baseUrl: string, apiKey: string, input: GenerateInput): Promise<ForwardResult> {
+    const base = normalizeBaseUrl(baseUrl);
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const refs = input.sourceImages ?? input.referenceImages ?? [];
+
+    const submitBody: Record<string, unknown> = {
+        model: input.model,
+        prompt: input.prompt,
+        idempotencyKey: input.idempotencyKey || crypto.randomUUID(),
+        ...(refs.length ? { sourceImages: refs } : {}),
+        ...(input.aspectRatio ? { aspectRatio: input.aspectRatio } : {}),
+        ...(input.customAspectRatio ? { customAspectRatio: input.customAspectRatio } : {}),
+        ...(input.resolution ? { resolution: input.resolution } : {}),
+        ...(input.width && input.height ? { width: input.width, height: input.height } : {}),
+        ...(input.quality ? { quality: input.quality } : {}),
+        ...(input.background ? { background: input.background } : {}),
+    };
+
+    const submitResp = await fetch(`${base}/api/generate`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(submitBody),
+        signal: AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS),
+    }).catch((err: unknown) => {
+        throw new ForwarderError("无法连接上游图绘网关", sanitizeSecret(String(err), apiKey));
+    });
+
+    const submitData = await readResponsePayload(submitResp);
+    if (!submitResp.ok) {
+        const msg = extractUpstreamError(submitData, `上游图绘提交失败（HTTP ${submitResp.status}）`, apiKey);
+        throw new ForwarderError(msg, msg, submitResp.status);
+    }
+
+    const job = (submitData && typeof submitData === "object" ? submitData : {}) as {
+        id?: string;
+        error?: unknown;
+        publicError?: string;
+    };
+    if (job.error || job.publicError || !job.id) {
+        const msg = extractUpstreamError(job, "上游图绘未返回任务编号", apiKey);
+        throw new ForwarderError(msg, msg, submitResp.status);
+    }
+
+    const statusUrl = `${base}/api/generate/status/${encodeURIComponent(job.id)}`;
+    const pollHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+    const deadline = Date.now() + TUHUI_POLL_TIMEOUT_MS;
+    let transientErrors = 0;
+
+    while (Date.now() < deadline) {
+        let statusResp: Response;
+        try {
+            statusResp = await fetch(statusUrl, {
+                headers: pollHeaders,
+                signal: AbortSignal.timeout(30_000),
+            });
+        } catch (err) {
+            transientErrors += 1;
+            if (transientErrors > 3) {
+                throw new ForwarderError("查询上游图绘任务状态失败", sanitizeSecret(String(err), apiKey));
+            }
+            await new Promise((r) => setTimeout(r, TUHUI_POLL_INTERVAL_MS));
+            continue;
+        }
+
+        if (!statusResp.ok) {
+            if ([429, 502, 503, 504].includes(statusResp.status) && transientErrors < 3) {
+                transientErrors += 1;
+                await new Promise((r) => setTimeout(r, TUHUI_POLL_INTERVAL_MS));
+                continue;
+            }
+            const errData = await readResponsePayload(statusResp);
+            const msg = extractUpstreamError(errData, `上游图绘状态查询失败（HTTP ${statusResp.status}）`, apiKey);
+            throw new ForwarderError(msg, msg, statusResp.status);
+        }
+        transientErrors = 0;
+
+        const state = (await readResponsePayload(statusResp)) as {
+            status?: string;
+            imageUrl?: string;
+            publicError?: string;
+            error?: unknown;
+        } | null;
+
+        if (!state || typeof state !== "object") {
+            throw new ForwarderError("上游图绘状态格式异常", undefined, statusResp.status);
+        }
+        if (state.status === "failed" || state.error || state.publicError) {
+            const msg = extractUpstreamError(state, "上游图绘生图失败", apiKey);
+            throw new ForwarderError(msg, msg, statusResp.status);
+        }
+        if (state.status === "completed" || state.status === "succeeded") {
+            if (!state.imageUrl) {
+                throw new ForwarderError("上游图绘未返回图片地址", undefined, statusResp.status);
+            }
+            const resolvedUrl = state.imageUrl.startsWith("data:image/")
+                ? state.imageUrl
+                : new URL(state.imageUrl, `${base}/`).href;
+            const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+            const downloaded = await resolveImageBytes(
+                resolvedUrl,
+                sameOrigin && apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
+                apiKey,
+            );
+            return { ...downloaded, upstreamStatus: statusResp.status };
+        }
+        await new Promise((r) => setTimeout(r, TUHUI_POLL_INTERVAL_MS));
+    }
+
+    throw new ForwarderError("上游图绘生成超时，请稍后重试");
+}
+
+function extractChatImageFromText(text: string): string | null {
+    const dataUrlMatch = text.match(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/i);
+    if (dataUrlMatch) return dataUrlMatch[0];
+    const mdMatch = text.match(/!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/);
+    if (mdMatch?.[1]) return mdMatch[1];
+    const urlMatch = text.match(/https?:\/\/[^\s<>"')\]`]+/i);
+    if (urlMatch) return urlMatch[0];
+    return null;
+}
+
+function extractChatImageCandidate(payload: unknown): { source?: string; b64?: string; mimeType?: string } | null {
+    if (!payload || typeof payload !== "object") return null;
+    const record = payload as {
+        choices?: Array<{
+            finish_reason?: string;
+            message?: {
+                refusal?: unknown;
+                images?: unknown[];
+                content?: string | Array<Record<string, unknown>>;
+            };
+        }>;
+    };
+    for (const choice of record.choices ?? []) {
+        const message = choice?.message;
+        if (!message) continue;
+
+        if (Array.isArray(message.images)) {
+            for (const item of message.images) {
+                if (typeof item === "string" && item.trim()) return { source: item.trim() };
+                if (item && typeof item === "object") {
+                    const img = item as {
+                        image_url?: string | { url?: string };
+                        url?: string;
+                        b64_json?: string;
+                        mime_type?: string;
+                    };
+                    if (typeof img.b64_json === "string" && img.b64_json) {
+                        return { b64: img.b64_json, mimeType: img.mime_type || "image/png" };
+                    }
+                    const nestedUrl = typeof img.image_url === "string" ? img.image_url : img.image_url?.url;
+                    if (typeof nestedUrl === "string" && nestedUrl.trim()) return { source: nestedUrl.trim() };
+                    if (typeof img.url === "string" && img.url.trim()) return { source: img.url.trim() };
+                }
+            }
+        }
+
+        if (Array.isArray(message.content)) {
+            for (const part of message.content) {
+                if (!part || typeof part !== "object") continue;
+                const p = part as {
+                    type?: string;
+                    image_url?: string | { url?: string };
+                    url?: string;
+                    b64_json?: string;
+                    inlineData?: { mimeType?: string; data?: string };
+                    inline_data?: { mime_type?: string; mimeType?: string; data?: string };
+                    text?: string;
+                };
+                if (p.type === "image_url" || p.type === "image") {
+                    if (typeof p.b64_json === "string" && p.b64_json) return { b64: p.b64_json, mimeType: "image/png" };
+                    const nestedUrl = typeof p.image_url === "string" ? p.image_url : p.image_url?.url;
+                    if (typeof nestedUrl === "string" && nestedUrl.trim()) return { source: nestedUrl.trim() };
+                    if (typeof p.url === "string" && p.url.trim()) return { source: p.url.trim() };
+                }
+                const inline = p.inlineData ?? p.inline_data;
+                if (inline && typeof inline.data === "string" && inline.data) {
+                    const mimeType =
+                        ("mimeType" in inline && typeof inline.mimeType === "string" ? inline.mimeType : undefined)
+                        || ("mime_type" in inline && typeof inline.mime_type === "string" ? inline.mime_type : undefined)
+                        || "image/png";
+                    return { b64: inline.data, mimeType };
+                }
+                if (p.type === "text" && typeof p.text === "string") {
+                    const found = extractChatImageFromText(p.text);
+                    if (found) return { source: found };
+                }
+            }
+        }
+
+        if (typeof message.content === "string" && message.content.trim()) {
+            const found = extractChatImageFromText(message.content);
+            if (found) return { source: found };
+        }
+    }
+    return null;
+}
+
+async function forwardOpenAiChat(baseUrl: string, apiKey: string, input: GenerateInput): Promise<ForwardResult> {
+    const base = normalizeBaseUrl(baseUrl);
+    const v1Root = /\/v1$/i.test(base) ? base : `${base}/v1`;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const refs = input.sourceImages ?? input.referenceImages ?? [];
+    const aspectRatio = input.aspectRatio || input.customAspectRatio;
+    const resolutionUpper = input.resolution ? input.resolution.toUpperCase() : undefined;
+    const resolutionLower = input.resolution ? input.resolution.toLowerCase() : undefined;
+
+    const imageConfigSnake: Record<string, string> = {};
+    const imageConfigCamel: Record<string, string> = {};
+    if (aspectRatio) {
+        imageConfigSnake.aspect_ratio = aspectRatio;
+        imageConfigCamel.aspectRatio = aspectRatio;
+    }
+    if (resolutionUpper && resolutionLower) {
+        imageConfigSnake.image_size = resolutionUpper;
+        imageConfigCamel.imageSize = resolutionLower;
+    }
+
+    const content: string | Array<Record<string, unknown>> = refs.length > 0
+        ? [
+            { type: "text", text: input.prompt },
+            ...refs.map((url) => ({ type: "image_url", image_url: { url } })),
+        ]
+        : input.prompt;
+
+    // Sends both OpenAI-relay `image_config`, Flow2API `generationConfig.imageConfig`, and top-level `aspect_ratio`/`image_size`.
+    const body: Record<string, unknown> = {
+        model: input.model,
+        stream: false,
+        messages: [{ role: "user", content }],
+        ...(Object.keys(imageConfigSnake).length ? { image_config: imageConfigSnake } : {}),
+        ...(Object.keys(imageConfigCamel).length ? { generationConfig: { imageConfig: imageConfigCamel } } : {}),
+        ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
+        ...(resolutionLower ? { image_size: resolutionLower } : {}),
+    };
+
+    const response = await fetch(`${v1Root}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS),
+    }).catch((err: unknown) => {
+        throw new ForwarderError("无法连接上游聊天生图服务", sanitizeSecret(String(err), apiKey));
+    });
+
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    let payload: unknown;
+
+    if (response.ok && contentType.includes("text/event-stream")) {
+        const sse = await consumeChatSseStream(response);
+        if (sse.error) {
+            const msg = extractUpstreamError(sse.error, "上游聊天生图失败", apiKey);
+            throw new ForwarderError(msg, msg, response.status);
+        }
+        payload = {
+            choices: [{
+                finish_reason: "stop",
+                message: {
+                    content: sse.content,
+                    ...(sse.images.length ? { images: sse.images } : {}),
+                },
+            }],
+        };
+    } else {
+        payload = await readResponsePayload(response);
+    }
+
+    if (!response.ok) {
+        const msg = extractUpstreamError(payload, `上游聊天生图服务返回错误（HTTP ${response.status}）`, apiKey);
+        throw new ForwarderError(msg, msg, response.status);
+    }
+
+    const record = (payload && typeof payload === "object" ? payload : {}) as {
+        error?: unknown;
+        choices?: Array<{ finish_reason?: string; message?: { refusal?: unknown } }>;
+    };
+    if (record.error) {
+        const msg = extractUpstreamError(record, "上游聊天生图失败", apiKey);
+        throw new ForwarderError(msg, msg, response.status);
+    }
+    const firstChoice = record.choices?.[0];
+    if (firstChoice?.finish_reason === "content_filter" || firstChoice?.message?.refusal) {
+        const msg = typeof firstChoice.message?.refusal === "string" && firstChoice.message.refusal
+            ? sanitizeSecret(firstChoice.message.refusal.slice(0, 300), apiKey)
+            : "内容被安全策略拦截，请调整提示词后重试";
+        throw new ForwarderError(msg, msg, response.status);
+    }
+
+    const candidate = extractChatImageCandidate(payload);
+    if (!candidate) {
+        throw new ForwarderError("上游聊天接口未返回有效图片内容", "No image found in chat completion response", response.status);
+    }
+    if (candidate.b64) {
+        const bytes = Uint8Array.from(Buffer.from(candidate.b64, "base64"));
+        const mimeType = (candidate.mimeType || "image/png").split(";")[0].trim().toLowerCase();
+        if (!mimeType.startsWith("image/") || bytes.byteLength === 0) {
+            throw new ForwarderError("上游返回的图片数据无效");
+        }
+        return { bytes, mimeType, upstreamStatus: response.status };
+    }
+    if (candidate.source) {
+        const resolvedUrl = candidate.source.startsWith("data:")
+            ? candidate.source
+            : new URL(candidate.source, `${base}/`).href;
+        const resolved = await resolveImageBytes(resolvedUrl, undefined, apiKey);
+        return { ...resolved, upstreamStatus: response.status };
+    }
+    throw new ForwarderError("上游聊天接口未返回有效图片内容", undefined, response.status);
+}
+
+export async function forwardImageGeneration(
+    protocol: ChannelProtocol,
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateInput,
+): Promise<ForwardResult> {
+    if (protocol === "openai-image") {
+        return forwardOpenAiImage(baseUrl, apiKey, input);
+    }
+    if (protocol === "openai-chat") {
+        return forwardOpenAiChat(baseUrl, apiKey, input);
+    }
+    if (protocol === "gemini-image") {
+        return forwardGeminiImage(baseUrl, apiKey, input);
+    }
+    if (protocol === "tuhui-upstream") {
+        return forwardTuhuiUpstream(baseUrl, apiKey, input);
+    }
+    throw new ForwarderError("不支持的生图上游协议类型");
+}
+
+export async function forwardVideoGeneration(
+    protocol: ChannelProtocol,
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+): Promise<VideoForwardResult> {
+    return forwardVideoByProtocol(protocol, baseUrl, apiKey, input);
+}
+
+function extractOpenAiModelIds(payload: unknown): string[] {
+    if (!payload || typeof payload !== "object") return [];
+    const data = (payload as { data?: Array<{ id?: string }> }).data;
+    if (!Array.isArray(data)) return [];
+    return data
+        .map((item) => (typeof item?.id === "string" ? item.id.trim() : ""))
+        .filter(Boolean);
+}
+
+async function fetchFlow2ApiAliases(v1Root: string, headers: Record<string, string>): Promise<string[]> {
+    try {
+        const res = await fetch(`${v1Root}/models/aliases`, {
+            method: "GET",
+            headers,
+            signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) return [];
+        const data = await readResponsePayload(res);
+        return extractOpenAiModelIds(data);
+    } catch {
+        return [];
+    }
+}
+
+export async function testChannelConnection(
+    protocol: ChannelProtocol,
+    rawBaseUrl: string,
+    apiKey: string,
+): Promise<ConnectionTestResult> {
+    const started = performance.now();
+    let base: string;
+    try {
+        base = normalizeBaseUrl(rawBaseUrl);
+    } catch (error) {
+        return {
+            ok: false,
+            latencyMs: Math.round(performance.now() - started),
+            message: error instanceof Error ? error.message : "服务地址格式无效",
+        };
+    }
+
+    const v1Root = /\/v1$/i.test(base) ? base : `${base}/v1`;
+    const v1betaRoot = `${base.replace(/\/v1(?:beta)?$/i, "")}/v1beta`;
+    const bearerHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+
+    try {
+        // 1. Gemini protocols (with Sub2API Bearer + /v1/models fallback on non-Google hosts)
+        if (protocol === "gemini-image" || protocol === "gemini-text" || protocol === "gemini-video") {
+            const endpoint = `${v1betaRoot}/models`;
+            const response = await fetchGeminiWithFallback(endpoint, apiKey, {
+                method: "GET",
+                signal: AbortSignal.timeout(TEST_REQUEST_TIMEOUT_MS),
+            });
+            const latencyMs = Math.round(performance.now() - started);
+            const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+            const payload = await readResponsePayload(response);
+
+            if (response.ok && !contentType.includes("text/html") && payload && typeof payload === "object") {
+                const list = (payload as { models?: Array<{ name?: string }> }).models;
+                const models = Array.isArray(list)
+                    ? [...new Set(list.map((item) => (typeof item?.name === "string" ? item.name.replace(/^models\//, "").trim() : "")).filter(Boolean))].sort((a, b) => a.localeCompare(b))
+                    : extractOpenAiModelIds(payload).sort((a, b) => a.localeCompare(b));
+                return {
+                    ok: true,
+                    latencyMs,
+                    message: models.length > 0 ? `连接成功，发现 ${models.length} 个模型` : "连接成功（接口未返回模型列表，可手动填写）",
+                    models,
+                };
+            }
+
+            // Fallback to /v1/models on non-Google relays (e.g., Sub2API / OneAPI)
+            if (!isOfficialGoogleHost(endpoint)) {
+                const fallbackResp = await fetch(`${v1Root}/models`, {
+                    method: "GET",
+                    headers: bearerHeaders,
+                    signal: AbortSignal.timeout(TEST_REQUEST_TIMEOUT_MS),
+                }).catch(() => null);
+                if (fallbackResp && fallbackResp.ok) {
+                    const fbPayload = await readResponsePayload(fallbackResp);
+                    const fbModels = [...new Set(extractOpenAiModelIds(fbPayload))].sort((a, b) => a.localeCompare(b));
+                    return {
+                        ok: true,
+                        latencyMs: Math.round(performance.now() - started),
+                        message: fbModels.length > 0 ? `连接成功，发现 ${fbModels.length} 个模型` : "连接成功（接口未返回模型列表，可手动填写）",
+                        models: fbModels,
+                    };
+                }
+            }
+
+            const msg = extractUpstreamError(payload, `连接失败（HTTP ${response.status}）`, apiKey);
+            return { ok: false, latencyMs, message: msg };
+        }
+
+        // 2. Anthropic Messages protocol
+        if (protocol === "anthropic-messages") {
+            const headers: Record<string, string> = { "anthropic-version": "2023-06-01" };
+            if (apiKey) headers["x-api-key"] = apiKey;
+            let response = await fetch(`${v1Root}/models`, {
+                method: "GET",
+                headers,
+                signal: AbortSignal.timeout(TEST_REQUEST_TIMEOUT_MS),
+            });
+            if (apiKey && (response.status === 401 || response.status === 403)) {
+                await response.body?.cancel().catch(() => undefined);
+                response = await fetch(`${v1Root}/models`, {
+                    method: "GET",
+                    headers: { "anthropic-version": "2023-06-01", Authorization: `Bearer ${apiKey}` },
+                    signal: AbortSignal.timeout(TEST_REQUEST_TIMEOUT_MS),
+                });
+            }
+            const latencyMs = Math.round(performance.now() - started);
+            const payload = await readResponsePayload(response);
+            if (!response.ok) {
+                return { ok: false, latencyMs, message: extractUpstreamError(payload, `连接失败（HTTP ${response.status}）`, apiKey) };
+            }
+            const models = [...new Set(extractOpenAiModelIds(payload))].sort((a, b) => a.localeCompare(b));
+            return {
+                ok: true,
+                latencyMs,
+                message: models.length > 0 ? `连接成功，发现 ${models.length} 个模型` : "连接成功（接口未返回模型列表，可手动填写）",
+                models,
+            };
+        }
+
+        // 3. Tuhui upstream catalog
+        if (protocol === "tuhui-upstream") {
+            const response = await fetch(`${base}/api/config/catalog`, {
+                method: "GET",
+                headers: bearerHeaders,
+                signal: AbortSignal.timeout(TEST_REQUEST_TIMEOUT_MS),
+            });
+            const latencyMs = Math.round(performance.now() - started);
+            const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+            const payload = await readResponsePayload(response);
+            if (!response.ok) {
+                return { ok: false, latencyMs, message: extractUpstreamError(payload, `连接失败（HTTP ${response.status}）`, apiKey) };
+            }
+            if (contentType.includes("text/html") || !payload || typeof payload !== "object") {
+                return { ok: false, latencyMs, message: "接口返回了非 JSON 内容，请检查 Base URL" };
+            }
+            const list = (payload as { models?: Array<{ model?: string; group?: string }> }).models;
+            const imageOnly = Array.isArray(list) ? list.filter((row) => !row.group || row.group === "image") : [];
+            const models = [...new Set(imageOnly.map((row) => (typeof row?.model === "string" ? row.model.trim() : "")).filter(Boolean))]
+                .sort((a, b) => a.localeCompare(b));
+            return {
+                ok: true,
+                latencyMs,
+                message: models.length > 0 ? `连接成功，发现 ${models.length} 个模型` : "连接成功（接口未返回模型列表，可手动填写）",
+                models,
+            };
+        }
+
+        // 4. OpenAI-compatible & Flow2API & vendor video protocols
+        const isFlow2ApiCandidate = protocol === "openai-chat" || protocol === "openai-chat-text" || protocol === "flow2api-video";
+        const isVendorVideo =
+            protocol === "openai-video"
+            || protocol === "grok-video"
+            || protocol === "kling-video"
+            || protocol === "hailuo-video"
+            || protocol === "seedance-video"
+            || protocol === "vidu-video"
+            || protocol === "wan-video";
+        const headers: Record<string, string> = apiKey
+            ? { Authorization: protocol === "vidu-video" ? `Token ${apiKey}` : `Bearer ${apiKey}` }
+            : {};
+
+        const response = await fetch(`${v1Root}/models`, {
+            method: "GET",
+            headers,
+            signal: AbortSignal.timeout(TEST_REQUEST_TIMEOUT_MS),
+        });
+        const latencyMs = Math.round(performance.now() - started);
+        const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+        const payload = await readResponsePayload(response);
+
+        if (!response.ok) {
+            if (isVendorVideo && (response.status === 404 || response.status === 405)) {
+                return {
+                    ok: true,
+                    latencyMs,
+                    message: "连接可达（该视频协议未提供 /v1/models 列表，请手动填写模型名）",
+                    models: [],
+                };
+            }
+            const msg = extractUpstreamError(payload, `连接失败（HTTP ${response.status}）`, apiKey);
+            return { ok: false, latencyMs, message: msg };
+        }
+        if (contentType.includes("text/html") || !payload || typeof payload !== "object") {
+            return { ok: false, latencyMs, message: "接口返回了非 JSON 内容，请检查 Base URL" };
+        }
+
+        const modelSet = new Set(extractOpenAiModelIds(payload));
+        if (isFlow2ApiCandidate) {
+            const aliases = await fetchFlow2ApiAliases(v1Root, headers);
+            for (const alias of aliases) modelSet.add(alias);
+        }
+        const models = [...modelSet].sort((a, b) => a.localeCompare(b));
+        return {
+            ok: true,
+            latencyMs,
+            message: models.length > 0 ? `连接成功，发现 ${models.length} 个模型` : "连接成功（接口未返回模型列表，可手动填写）",
+            models,
+        };
+    } catch (error) {
+        const latencyMs = Math.round(performance.now() - started);
+        const msg = sanitizeSecret(error instanceof Error ? error.message : String(error), apiKey);
+        return { ok: false, latencyMs, message: `连接失败：${msg}` };
+    }
+}

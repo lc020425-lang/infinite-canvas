@@ -14,16 +14,34 @@ export function installBrowserArchive(stores: { projects: LocalForage; works: Lo
         const id = document ? document.id : target.kind === "work" ? target.work.workId : "";
         if (deleted) throw new StorageError("STORAGE_INVALID");
         if (await (document ? stores.projects : stores.works).getItem(id) !== null) return;
-        for (const { resource, blob } of files) {
-            const store = resource.collection === "plugin-files" ? stores.pluginFiles(resource.owner) : stores[resource.collection];
-            await store.setItem(resource.key, blob);
+        const writtenFiles: { store: LocalForage; key: string }[] = [];
+        const writtenChats: string[] = [];
+        let projectWritten = false;
+        try {
+            for (const { resource, blob } of files) {
+                const store = resource.collection === "plugin-files" ? stores.pluginFiles(resource.owner) : stores[resource.collection];
+                const existed = (await store.getItem(resource.key)) !== null;
+                await store.setItem(resource.key, blob);
+                if (!existed) writtenFiles.push({ store, key: resource.key });
+            }
+            if (target.kind === "work") {
+                await stores.works.setItem(id, { ...target.work, updatedAt: nextRecordUpdatedAt() });
+                return;
+            }
+            await stores.projects.setItem(id, document);
+            projectWritten = true;
+            for (const thread of target.threads) {
+                await stores.chats.setItem(thread.id, thread);
+                writtenChats.push(thread.id);
+            }
+            if (preferences) await saveArchivePreferences(stores.preferences, id, preferences);
+        } catch (error) {
+            await Promise.allSettled([
+                ...(projectWritten ? [stores.projects.removeItem(id)] : []),
+                ...writtenChats.map((threadId) => stores.chats.removeItem(threadId)),
+                ...writtenFiles.map(({ store, key }) => store.removeItem(key)),
+            ]);
+            throw error;
         }
-        if (target.kind === "work") {
-            await stores.works.setItem(id, { ...target.work, updatedAt: nextRecordUpdatedAt() });
-            return;
-        }
-        await stores.projects.setItem(id, document);
-        for (const thread of target.threads) await stores.chats.setItem(thread.id, thread);
-        if (preferences) await saveArchivePreferences(stores.preferences, id, preferences);
     };
 }

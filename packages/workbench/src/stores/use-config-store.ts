@@ -7,7 +7,7 @@ import { toast } from "sonner";
 
 import { createSettingsWriter } from "@workbench/utils/settings-writer";
 import { channels } from "@workbench/services/channels/runtime";
-import { gatewayMember } from "@workbench/services/tuhui";
+import { gatewayGroup, gatewayId, scopedStorageKey } from "@workbench/services/tuhui";
 import { defaultCallScriptId } from "@workbench/lib/model-utils";
 import { defaultGenerationOptions, normalizeGenerationOptions, type GenerationOptions } from "@workbench/lib/generation-options";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
@@ -51,7 +51,8 @@ export type AiConfig = {
     generationOptions: GenerationOptions;
 };
 
-export const CONFIG_STORE_KEY = "infinite-canvas-v1:ai_config_store" + (gatewayMember ? ":tuhui:" + gatewayMember.id : "");
+const BASE_CONFIG_STORE_KEY = "infinite-canvas-v1:ai_config_store";
+export const CONFIG_STORE_KEY = scopedStorageKey(BASE_CONFIG_STORE_KEY);
 const GROUP_MODEL_SEPARATOR = "::";
 const OPENAI_BASE_URL = "https://api.openai.com";
 export const LOCAL_PROXY_PACKAGE = "@basketikun/canvas-proxy";
@@ -183,7 +184,14 @@ export const useConfigStore = create<ConfigStore>()(persist(
     }),
     {
         name: CONFIG_STORE_KEY,
-        storage: createJSONStorage(() => localStorage),
+        storage: createJSONStorage(() => {
+            const store = localStorage;
+            return {
+                getItem: () => store.getItem(scopedStorageKey(BASE_CONFIG_STORE_KEY)),
+                setItem: (_name: string, value: string) => store.setItem(scopedStorageKey(BASE_CONFIG_STORE_KEY), value),
+                removeItem: () => store.removeItem(scopedStorageKey(BASE_CONFIG_STORE_KEY)),
+            };
+        }),
         version: 3,
         partialize: (state) => ({ config: { ...state.config, channels: [], models: [], apiKey: "", baseUrl: "" } }),
         merge: (persisted, current) => ({ ...current, config: { ...defaultConfig, ...(persisted as Pick<ConfigStore, "config"> | undefined)?.config, channels: [], models: [] } }),
@@ -290,29 +298,54 @@ export async function loadChannelConfig() {
     void importChannelFromUrl();
 }
 
+/** 校验 URL 渠道导入的服务地址，仅允许 http/https，且禁止与图绘网关地址碰撞。 */
+export function parseChannelImportBaseUrl(rawBaseUrl: string, currentChannels: ModelChannel[], origin?: string) {
+    const baseUrl = rawBaseUrl.trim().replace(/\/+$/, "");
+    let parsed: URL;
+    try {
+        parsed = new URL(baseUrl);
+    } catch {
+        return { ok: false as const, error: "链接中的服务地址无效，需要以 http:// 或 https:// 开头。" };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return { ok: false as const, error: "链接中的服务地址无效，需要以 http:// 或 https:// 开头。" };
+    }
+    const normalized = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+    const gatewayChannel = currentChannels.find((item) => item.id === gatewayId);
+    const gatewayOriginPrefix = origin ? `${origin}/tuhui` : undefined;
+    if (
+        (gatewayChannel && normalized === gatewayChannel.baseUrl.replace(/\/+$/, ""))
+        || (gatewayOriginPrefix && (normalized === gatewayOriginPrefix || normalized.startsWith(`${gatewayOriginPrefix}/`)))
+    ) {
+        return { ok: false as const, error: "图绘网关渠道由管理员分发，不能通过链接导入或修改。" };
+    }
+    return { ok: true as const, baseUrl, hostname: parsed.hostname };
+}
+
 /** 地址栏带 baseUrl 与 apiKey 时补齐渠道与分组，读取后立即从地址栏移除；模型由渠道设置面板自动拉取。 */
 async function importChannelFromUrl() {
+    if (typeof location === "undefined") return;
     const params = new URLSearchParams(location.search);
-    const baseUrl = (params.get("baseUrl") ?? params.get("baseurl"))?.replace(/\/+$/, "");
+    const rawBaseUrl = params.get("baseUrl") ?? params.get("baseurl");
     const apiKey = params.get("apiKey") ?? params.get("apikey");
-    if (!baseUrl) return;
+    if (!rawBaseUrl) return;
     ["baseUrl", "baseurl", "apiKey", "apikey"].forEach((key) => params.delete(key));
     history.replaceState(null, "", `${location.pathname}${params.size ? `?${params}` : ""}${location.hash}`);
     if (apiKey) toast.warning("温馨提示：您的密钥出现在了网页地址中，建议使用完后轮换密钥，避免泄漏。", { ...workbenchMessageOptions.warning, duration: 15000 });
     const current = useConfigStore.getState().config.channels;
-    const existing = current.find((item) => item.baseUrl.replace(/\/+$/, "") === baseUrl);
-    const sameKey = existing?.groups.find((item) => item.apiKey === apiKey);
+    const validated = parseChannelImportBaseUrl(rawBaseUrl, current, location.origin);
+    if (!validated.ok) {
+        toast.error(validated.error, workbenchMessageOptions.error);
+        return;
+    }
+    const { baseUrl, hostname } = validated;
+    const existing = current.find((item) => item.id !== gatewayId && item.baseUrl.replace(/\/+$/, "") === baseUrl);
+    const sameKey = existing?.groups.find((item) => !gatewayGroup(item.id) && item.apiKey === apiKey);
     if (existing && (!apiKey || sameKey)) {
         useConfigStore.setState({ isConfigOpen: true, configSelection: { tab: "builtin:channels", channelId: existing.id, groupId: sameKey?.id ?? existing.groups[0]?.id } });
         return;
     }
-    let host: string[];
-    try {
-        host = new URL(baseUrl).hostname.split(".");
-    } catch {
-        toast.error("链接中的服务地址无效，需要以 http:// 或 https:// 开头。", workbenchMessageOptions.error);
-        return;
-    }
+    const host = hostname.split(".");
     const channel = existing ?? createModelChannel({ name: host.at(-2) ?? host[0], baseUrl });
     const group = createModelGroup({ name: `分组 ${channel.groups.length + 1}`, apiKey: apiKey ?? "", hasApiKey: Boolean(apiKey) });
     const next = { ...channel, groups: [...channel.groups, group] };
@@ -326,7 +359,7 @@ export function updateChannels(value: ModelChannel[]) {
     return channelWrites.save(value);
 }
 
-function withChannels(config: AiConfig, channels: ModelChannel[]): AiConfig {
+export function withChannels(config: AiConfig, channels: ModelChannel[]): AiConfig {
     const next: AiConfig = {
         ...config,
         channels,
@@ -334,6 +367,7 @@ function withChannels(config: AiConfig, channels: ModelChannel[]): AiConfig {
     };
     return {
         ...next,
+        model: cleanGatewayModelSelection(next, config.model),
         generationOptions: normalizeGenerationOptions(config.generationOptions),
         imageModel: pickDefaultModel(next, "image", config.imageModel),
         videoModel: pickDefaultModel(next, "video", config.videoModel),
@@ -342,9 +376,24 @@ function withChannels(config: AiConfig, channels: ModelChannel[]): AiConfig {
     };
 }
 
+function cleanGatewayModelSelection(config: AiConfig, current: string) {
+    if (!current) return "";
+    const decoded = decodeGroupModel(current);
+    if (decoded && gatewayGroup(decoded.groupId) && !config.models.includes(current)) {
+        return "";
+    }
+    return current;
+}
+
 function pickDefaultModel(config: AiConfig, capability: ModelCapability, current: string) {
     const options = selectableModelsByCapability(config, capability);
     const normalized = normalizeModelOptionValue(current, config.channels);
-    return current ? normalized : options[0] || "";
+    if (!current) return options[0] || "";
+    const decoded = decodeGroupModel(normalized);
+    // 图绘网关模型由管理员分发；当已选网关模型被移除、停用或变更类型时，自动切换到当前可用首个模型。
+    if (decoded && gatewayGroup(decoded.groupId) && !options.includes(normalized)) {
+        return options[0] || "";
+    }
+    return normalized;
 }
 

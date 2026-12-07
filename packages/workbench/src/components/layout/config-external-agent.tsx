@@ -4,6 +4,7 @@ import { Copy } from "lucide-react";
 
 import { AgentBeam } from "@workbench/components/agent/agent-beam";
 import { storage } from "@workbench/services/storage/runtime";
+import { gatewayMember } from "@workbench/services/tuhui";
 import { useCopyText } from "@workbench/hooks/use-copy-text";
 import { useCanvasMcpStore } from "@workbench/stores/use-canvas-mcp-store";
 import "./config-network.css";
@@ -24,6 +25,11 @@ export function ConfigExternalAgent() {
     if (storage.kind !== "server") return (
         <div className="agent-connection settings-network generation-workspace-controls flex flex-col gap-4">
             <AgentBeam />
+            {gatewayMember ? (
+                <p className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs leading-5 text-muted-foreground">
+                    当前正在使用图绘网关网页版，外部 MCP Agent 无法直接连接当前网页会话，也不会共享当前图绘账号的作品与渠道配置。
+                </p>
+            ) : null}
             <p className="text-muted-foreground">Codex、Claude Code 等 AI 助手只能操作本地版画布。在本机终端运行以下命令，打开它显示的地址，再到该页面的「设置 → Agent配置」完成配置。</p>
             <div className="flex min-w-0 items-start gap-1">
                 <span className="min-w-0"><code className="break-all">{agentCommand}</code></span>

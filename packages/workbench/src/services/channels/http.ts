@@ -2,7 +2,7 @@ import type { ChannelSnapshot } from "@infinite-canvas/shared/channels";
 import { ModelExecutionError, modelErrorMessages } from "@infinite-canvas/shared/model-http";
 import { StorageError } from "@infinite-canvas/shared/storage-data";
 import { requestStorage } from "@workbench/lib/storage-request";
-import type { ChannelAdapter } from "./runtime";
+import { sanitizeLocalChannels, type ChannelAdapter } from "./runtime";
 
 export function createHttpChannels(): ChannelAdapter {
     const clientId = crypto.randomUUID();
@@ -12,7 +12,8 @@ export function createHttpChannels(): ChannelAdapter {
             return result?.channels ?? null;
         },
         async save(channels) {
-            const result = await (await requestStorage("/api/channels", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ channels, clientId }) })).json() as ChannelSnapshot;
+            const local = sanitizeLocalChannels(channels);
+            const result = await (await requestStorage("/api/channels", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ channels: local, clientId }) })).json() as ChannelSnapshot;
             return result.channels;
         },
         async listModels(channel, group, format, signal) {

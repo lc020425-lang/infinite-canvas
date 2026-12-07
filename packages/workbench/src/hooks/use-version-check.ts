@@ -1,4 +1,5 @@
 import { network } from "@workbench/services/network/runtime";
+import { isTuhuiGateway } from "@workbench/services/tuhui";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
@@ -10,7 +11,7 @@ const latestVersionUrl = "https://raw.githubusercontent.com/basketikun/infinite-
 const latestChangelogUrl = "https://raw.githubusercontent.com/basketikun/infinite-canvas/main/CHANGELOG.md";
 
 function readLocalReleases(): ReleaseInfo[] {
-    return __APP_RELEASES__ || [];
+    return (typeof __APP_RELEASES__ !== "undefined" ? __APP_RELEASES__ : null) || [];
 }
 
 function toVersionParts(version: string) {
@@ -72,6 +73,7 @@ export function useVersionCheck() {
     );
 
     useEffect(() => {
+        if (isTuhuiGateway()) return;
         const controller = new AbortController();
         void checkLatestVersion(controller.signal);
         return () => controller.abort();
@@ -79,7 +81,7 @@ export function useVersionCheck() {
 
     const openReleaseModal = useCallback(() => {
         setOpen(true);
-        void checkLatestRelease();
+        if (!isTuhuiGateway()) void checkLatestRelease();
     }, [checkLatestRelease]);
 
     return {

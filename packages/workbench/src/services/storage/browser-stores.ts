@@ -1,4 +1,4 @@
-import { appDatabase } from "@workbench/utils/indexed-db";
+import { getAppDatabase } from "@workbench/utils/indexed-db";
 import { StorageError } from "@infinite-canvas/shared/storage-data";
 
 export const pluginVideoTaskStore = "plugin_video_tasks";
@@ -17,25 +17,40 @@ export function pluginOwnerStore(owner: string) {
 }
 
 const fixedStores = [...Object.values(browserStores), "workspace_config", "channels", pluginVideoTaskStore, localforageBlobProbe];
+const BLOCKED_UPGRADE_TIMEOUT_MS = 3000;
 
 /** 在 localforage 开始业务读取前完成结构升级，避免创建另一张表时关闭正在使用的连接。 */
 export async function prepareBrowserStorage() {
+    const databaseName = getAppDatabase();
     function open(version?: number) {
         return new Promise<number | undefined>((resolve, reject) => {
-            const request = indexedDB.open(appDatabase, version);
+            let settled = false;
+            let blockedTimer: ReturnType<typeof setTimeout> | undefined;
+            const finish = (action: () => void) => {
+                if (settled) return;
+                settled = true;
+                if (blockedTimer !== undefined) clearTimeout(blockedTimer);
+                action();
+            };
+            const request = indexedDB.open(databaseName, version);
             request.onupgradeneeded = () => {
                 const db = request.result;
                 for (const store of fixedStores) if (!db.objectStoreNames.contains(store)) {
                     db.createObjectStore(store);
                 }
             };
-            request.onerror = () => reject(new StorageError("STORAGE_UNAVAILABLE"));
-            request.onsuccess = () => {
+            request.onblocked = () => {
+                if (blockedTimer !== undefined) return;
+                blockedTimer = setTimeout(() => finish(() => reject(new StorageError("STORAGE_UNAVAILABLE"))), BLOCKED_UPGRADE_TIMEOUT_MS);
+            };
+            request.onerror = () => finish(() => reject(new StorageError("STORAGE_UNAVAILABLE")));
+            request.onsuccess = () => finish(() => {
                 const db = request.result;
+                db.onversionchange = () => db.close();
                 const missing = fixedStores.some((store) => !db.objectStoreNames.contains(store));
                 db.close();
                 resolve(missing ? db.version + 1 : undefined);
-            };
+            });
         });
     }
     const next = await open();

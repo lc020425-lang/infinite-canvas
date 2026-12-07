@@ -6,6 +6,53 @@ import { network } from "@workbench/services/network/runtime";
 
 type BrowserPlugin = InstalledPlugin & { sourceId?: string };
 
+const PLUGIN_ARCHIVE_MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
+const PLUGIN_ICON_MAX_BYTES = 2 * 1024 * 1024;
+const DISALLOWED_CLIENT_FILE_EXT = /\.(?:html?|xhtml|shtml|svgz?|xml)$/i;
+const DISALLOWED_CLIENT_MIME = new Set(["text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"]);
+
+function isAllowedClientFile(file: string, contentType: string) {
+    return !DISALLOWED_CLIENT_FILE_EXT.test(file) && !DISALLOWED_CLIENT_MIME.has(contentType.split(";")[0].trim().toLowerCase());
+}
+
+function encodeBase64(bytes: Uint8Array) {
+    let binary = "";
+    const step = 0x8000;
+    for (let offset = 0; offset < bytes.byteLength; offset += step) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + step));
+    }
+    return btoa(binary);
+}
+
+async function gunzipBounded(bytes: Uint8Array, maxBytes: number, signal?: AbortSignal) {
+    const stream = new Blob([new Uint8Array(bytes)]).stream().pipeThrough(new DecompressionStream("gzip"));
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+        while (true) {
+            signal?.throwIfAborted();
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > maxBytes) {
+                await reader.cancel().catch(() => {});
+                throw new PluginError("PLUGIN_PACKAGE_TOO_LARGE");
+            }
+            chunks.push(value);
+        }
+    } finally {
+        reader.releaseLock();
+    }
+    const output = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        output.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return output.buffer;
+}
+
 function sourceKey(record: BrowserPlugin) {
     return `source:${record.package.infiniteCanvas.id}:${record.sourceId ?? record.package.version}`;
 }
@@ -43,7 +90,7 @@ export function createBrowserPlugins(): PluginAdapter {
         signal?.throwIfAborted();
         let files: Map<string, Uint8Array>;
         try {
-            const tar = await new Response(new Blob([new Uint8Array(bytes)]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+            const tar = await gunzipBounded(bytes, PLUGIN_ARCHIVE_MAX_UNCOMPRESSED_BYTES, signal);
             files = pluginArchiveFiles(await unpackTar(tar));
         } catch (error) {
             throw error instanceof PluginError ? error : new PluginError("PLUGIN_PACKAGE_INVALID", { cause: error });
@@ -65,14 +112,24 @@ export function createBrowserPlugins(): PluginAdapter {
             if (file === entry) continue;
             const data = archive.get(file);
             if (!data) throw new PluginError("PLUGIN_INVALID");
-            files.set(file, new Blob([new Uint8Array(data)], { type: mime.getType(file) || "application/octet-stream" }));
+            const type = mime.getType(file) || "application/octet-stream";
+            if (!isAllowedClientFile(file, type)) throw new PluginError("PLUGIN_INVALID");
+            files.set(file, new Blob([new Uint8Array(data)], { type }));
         }
         record.assets = {};
         for (const kind of ["icon", "readme"] as const) {
             const file = pkg.infiniteCanvas[kind];
             if (!file) continue;
-            const asset = archive.get(file)!;
-            record.assets[kind] = kind === "readme" ? new TextDecoder().decode(asset) : `data:${mime.getType(file)};base64,${btoa(Array.from(asset, (byte) => String.fromCharCode(byte)).join(""))}`;
+            const asset = archive.get(file);
+            if (!asset) continue;
+            if (kind === "readme") {
+                record.assets.readme = new TextDecoder().decode(asset);
+            } else {
+                const iconMime = mime.getType(file);
+                if (iconMime && iconMime.startsWith("image/") && asset.byteLength <= PLUGIN_ICON_MAX_BYTES) {
+                    record.assets.icon = `data:${iconMime};base64,${encodeBase64(asset)}`;
+                }
+            }
         }
         return { record, files, source };
     };
@@ -156,7 +213,7 @@ export function createBrowserPlugins(): PluginAdapter {
                 return new Blob([source], { type: "text/javascript" });
             }
             const file = await collection.getItem<Blob>(`${sourceKey(record)}:${path}`);
-            if (!(file instanceof Blob)) throw new PluginError("PLUGIN_NOT_FOUND");
+            if (!(file instanceof Blob) || !isAllowedClientFile(path, file.type || "application/octet-stream")) throw new PluginError("PLUGIN_NOT_FOUND");
             return file;
         },
         asset: async (id, version, kind, generation) => {

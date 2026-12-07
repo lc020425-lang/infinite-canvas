@@ -110,6 +110,9 @@ async function checkCase(script: CallScript, sample: Case) {
                     return source === videoUrl ? videoBlob : source === audioUrl ? audioBlob : imageBlob;
                 },
                 toDataUrl: async (source: string) => {
+                    if (source === root + "/v1/uploads/result.png?sig=ok" || source === "https://cdn.example/signed.png?sig=1") return imageData;
+                    if (source === root + "/v1/uploads/not-image.png") return "data:text/html;base64,PGh0bWw+";
+                    if (source === "data:oversized") return "data:image/png;base64," + "A".repeat(24 * 1024 * 1024);
                     assert.ok([imageUrl, lastImageUrl, imageData, "blob:image", "blob:video", "blob:audio"].includes(source), "未知素材输入");
                     return source === "blob:video" ? videoData : source === "blob:audio" ? audioData : imageData;
                 },
@@ -133,7 +136,7 @@ async function checkCase(script: CallScript, sample: Case) {
         const data = actual.data instanceof FormData
             ? await Promise.all([...actual.data].map(async ([key, value]) => [key, typeof value === "string" ? value : { name: value.name, type: value.type, text: await value.text() }]))
             : actual.data;
-        if (script.id === "tuhui-image" && actual.method === "post") {
+        if ((script.id === "tuhui-image" || script.id === "tuhui-video") && actual.method === "post") {
             const body = data as Record<string, unknown>;
             assert.match(String(body.idempotencyKey), /^[0-9a-f-]{36}$/);
             delete body.idempotencyKey;
@@ -904,8 +907,63 @@ const gatewayInput = { groupId: "tuhui:logical", images: [imageUrl], model: "pos
 fixtures.push({ id: "tuhui-image", cases: [
     { name: "图绘参考图、成员鉴权、一次提交和异步结果", input: gatewayInput,
         steps: [gatewaySubmit, { ...gatewayStatus, response: { status: "running" } }, { ...gatewayStatus, response: { status: "completed", imageUrl: imageData } }], result: [imageData] },
-    { name: "图绘异步失败显示网关错误", input: gatewayInput, steps: [gatewaySubmit, { ...gatewayStatus, response: { status: "failed", error: "渠道不可用" } }], error: /渠道不可用/ },
+    { name: "图绘异步失败优先显示 publicError 不暴露原始 error", input: gatewayInput,
+        steps: [gatewaySubmit, { ...gatewayStatus, response: { status: "failed", publicError: "触发安全策略", error: "internal raw upstream detail" } }], error: /^触发安全策略$/ },
+    { name: "图绘异步失败回退显示网关错误", input: gatewayInput, steps: [gatewaySubmit, { ...gatewayStatus, response: { status: "failed", error: "渠道不可用" } }], error: /渠道不可用/ },
+    { name: "图绘 2K 2:3 像素比例归一为标准 2:3", input: { ...gatewayInput, options: { size: "1360x2048", ratio: "1360:2048", resolution: "2K" } },
+        steps: [{ ...gatewaySubmit, data: { ...gatewaySubmit.data, aspectRatio: "2:3", resolution: "2k" } }, { ...gatewayStatus, response: { status: "completed", imageUrl: "/uploads/result.png?sig=ok" } }], result: [imageData] },
+    { name: "图绘 4K 4:3 与 21:9 像素比例正确归一", input: { ...gatewayInput, options: { size: "3312x2480", ratio: "3312:2480", resolution: "4K" } },
+        steps: [{ ...gatewaySubmit, data: { ...gatewaySubmit.data, aspectRatio: "4:3", resolution: "4k" } }, { ...gatewayStatus, response: { status: "completed", imageUrl: "https://cdn.example/signed.png?sig=1" } }], result: [imageData] },
+    { name: "图绘小数比例约分为整比例避免浮点畸变", input: { ...gatewayInput, options: { size: undefined, ratio: "2.39:1", resolution: "2K" } },
+        steps: [{ ...gatewaySubmit, data: { provider: "logical", model: "poster", prompt: "测试提示词", resolution: "2k", customAspectRatio: "239:100", quality: "high", background: "transparent", sourceImages: [imageData] } }, { ...gatewayStatus, response: { status: "completed", imageUrl: imageData } }], result: [imageData] },
+    { name: "图绘 AUTO 或非法比例安全忽略不输出 NaN", input: { ...gatewayInput, options: { size: undefined, ratio: "AUTO", resolution: "1K" } },
+        steps: [{ ...gatewaySubmit, data: { provider: "logical", model: "poster", prompt: "测试提示词", resolution: "1k", quality: "high", background: "transparent", sourceImages: [imageData] } }, { ...gatewayStatus, response: { status: "completed", imageUrl: imageData } }], result: [imageData] },
+    { name: "图绘返回 HTML 等非图片 MIME 被拒绝", input: gatewayInput,
+        steps: [gatewaySubmit, { ...gatewayStatus, response: { status: "completed", imageUrl: "/uploads/not-image.png" } }], error: /不是有效图片/ },
+    { name: "图绘返回非 http/https 协议地址被拒绝", input: gatewayInput,
+        steps: [gatewaySubmit, { ...gatewayStatus, response: { status: "completed", imageUrl: "javascript:alert(1)" } }], error: /图片地址无效/ },
+    { name: "图绘多图部分成功保留已扣费结果", input: { ...gatewayInput, options: { count: 2 } },
+        steps: [
+            { ...gatewaySubmit, response: { id: "task-1", status: "pending" } },
+            { ...gatewaySubmit, response: { id: "task-2", status: "pending" } },
+            { ...gatewayStatus, response: { status: "completed", imageUrl: imageData } },
+            { method: "get", url: root + "/v1/api/generate/status/task-2", headers: bearer, response: { status: "failed", publicError: "额度不足" } },
+        ], result: [imageData] },
+    { name: "图绘超过 24MB 限制在提交前拦截", input: { ...gatewayInput, images: ["data:oversized"] },
+        steps: [], error: /24MB/ },
 ] });
+
+const gatewayVideoInput = { groupId: "tuhui:flow2api", images: [imageUrl], model: "veo_3_1_i2v_s_fast_fl" };
+const gatewayVideoSubmit = {
+    method: "post",
+    url: root + "/v1/api/video/generate",
+    headers: bearer,
+    data: {
+        provider: "flow2api",
+        model: "veo_3_1_i2v_s_fast_fl",
+        prompt: "测试提示词",
+        images: [imageData],
+        mode: "frames",
+        seconds: "6",
+        size: "1280x720",
+        resolution: "720p",
+        ratio: "16:9",
+        generateAudio: true,
+        watermark: false,
+    },
+    response: { id: "vjob-1", status: "pending" },
+};
+const gatewayVideoStatus = { method: "get", url: root + "/v1/api/video/status/vjob-1", headers: bearer };
+fixtures.push({
+    id: "tuhui-video",
+    cases: [
+        { name: "图绘视频提交任务携带参考图与参数", input: gatewayVideoInput, steps: [gatewayVideoSubmit], result: { id: "vjob-1" } },
+        { name: "图绘视频查询进行中返回 pending", input: { groupId: "tuhui:flow2api", taskId: "vjob-1" }, steps: [{ ...gatewayVideoStatus, response: { status: "running" } }], result: { status: "pending" } },
+        { name: "图绘视频查询完成返回成片地址", input: { groupId: "tuhui:flow2api", taskId: "vjob-1" }, steps: [{ ...gatewayVideoStatus, response: { status: "completed", videoUrl: "/uploads/vid_1.mp4", mimeType: "video/mp4" } }], result: { status: "completed", result: { url: root + "/v1/uploads/vid_1.mp4", mimeType: "video/mp4" } } },
+        { name: "图绘视频查询失败优先返回 publicError", input: { groupId: "tuhui:flow2api", taskId: "vjob-1" }, steps: [{ ...gatewayVideoStatus, response: { status: "failed", publicError: "视频额度不足", error: "internal" } }], result: { status: "failed", publicError: "视频额度不足", error: "视频额度不足" } },
+        { name: "图绘视频提交返回业务错误被拒绝", input: gatewayVideoInput, steps: [{ ...gatewayVideoSubmit, response: { error: "视频渠道不可用" } }], error: /video request failed: 视频渠道不可用/ },
+    ],
+});
 
 test("每个内置脚本都有独立输入输出样例，且 ID 不重复", () => {
     const actual = builtinCallScripts.map((script) => script.id).sort();

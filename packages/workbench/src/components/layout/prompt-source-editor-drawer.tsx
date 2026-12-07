@@ -6,7 +6,7 @@ import { toast } from "sonner";
 
 import { Sheet, SheetClose, SheetContent, SheetHeader, SheetTitle } from "@workbench/components/ui/sheet";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
-import type { PromptSource } from "@workbench/services/api/prompt-source-presets";
+import { isHttpUrl, type PromptSource } from "@workbench/services/api/prompt-source-presets";
 import { SettingsNetworkSwitch } from "./settings-network-controls";
 
 const fields = [
@@ -72,12 +72,4 @@ export function PromptSourceEditorDrawer({ open, source, trigger, signal, onSave
             </SheetContent>
         </Sheet>
     );
-}
-
-function isHttpUrl(value: string) {
-    try {
-        return ["http:", "https:"].includes(new URL(value).protocol);
-    } catch {
-        return false;
-    }
 }

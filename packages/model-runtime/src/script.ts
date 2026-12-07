@@ -19,7 +19,7 @@ export type PluginHttp = {
     get: (path: string, options?: PluginHttpOptions) => Promise<unknown>;
 };
 
-export type PluginPollOptions = { intervalMs?: number; timeoutMs?: number };
+export type PluginPollOptions = { intervalMs?: number; timeoutMs?: number; maxRetries?: number };
 
 export type ScriptArgs = {
     capability: ModelCapability;
@@ -60,7 +60,7 @@ function pluginHeaders(extra?: Record<string, string>, hasJsonBody = false): Rec
     return { ...headers, ...extra };
 }
 
-const secretName = /authorization|api-key|apikey|token|secret|^key$/i;
+const secretName = /authorization|api-key|apikey|token|secret|^key$|^sig$|signature|x-amz-credential|ossaccesskeyid|cookie/i;
 
 function kilobytes(bytes: number) {
     return `${Math.max(1, Math.round(bytes / 1024))} KB`;
@@ -90,9 +90,14 @@ function traceValue(value: unknown): unknown {
 }
 
 function traceUrl(url: string) {
-    const parsed = new URL(url);
-    for (const name of [...parsed.searchParams.keys()]) if (secretName.test(name)) parsed.searchParams.set(name, "***");
-    return parsed.toString();
+    try {
+        const relative = !/^[a-z][a-z0-9+.-]*:/i.test(url);
+        const parsed = new URL(url, relative ? "http://local.invalid" : undefined);
+        for (const name of [...parsed.searchParams.keys()]) if (secretName.test(name)) parsed.searchParams.set(name, "***");
+        return relative ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.toString();
+    } catch {
+        return url;
+    }
 }
 
 function traceHeaders(headers: unknown) {
@@ -143,11 +148,12 @@ function createPluginHttp(config: ModelExecutionConfig, host: ScriptHost, option
 
 /** Raw request with no automatic auth header — the script controls method, url, headers, body entirely. */
 function createPluginRequest(config: ModelExecutionConfig, host: ScriptHost, options?: RequestOptions) {
-    return async (requestConfig: AxiosRequestConfig & { url: string }) => {
-        const url = /^https?:/i.test(requestConfig.url) ? requestConfig.url : config.baseUrl.replace(/\/+$/, "") + "/" + requestConfig.url.replace(/^\//, "");
-        const response = await traceRequest({ ...requestConfig, responseType: requestConfig.responseType === "blob" ? "arraybuffer" : requestConfig.responseType, url: host.mapUrl(url), signal: options?.signal }, options?.onUpstream);
-        if (response.data?.error) throw new axios.AxiosError("Model request failed", undefined, response.config, response.request, response);
-        return requestConfig.responseType === "blob" && !(response.data instanceof Blob) ? new Blob([response.data], { type: response.headers["content-type"] as string }) : response.data;
+    return async (requestConfig: AxiosRequestConfig & { url: string; allowErrorBody?: boolean }) => {
+        const { allowErrorBody, ...axiosConfig } = requestConfig;
+        const url = /^https?:/i.test(axiosConfig.url) ? axiosConfig.url : config.baseUrl.replace(/\/+$/, "") + "/" + axiosConfig.url.replace(/^\//, "");
+        const response = await traceRequest({ ...axiosConfig, responseType: axiosConfig.responseType === "blob" ? "arraybuffer" : axiosConfig.responseType, url: host.mapUrl(url), signal: options?.signal }, options?.onUpstream);
+        if (!allowErrorBody && response.data?.error) throw new axios.AxiosError("Model request failed", undefined, response.config, response.request, response);
+        return axiosConfig.responseType === "blob" && !(response.data instanceof Blob) ? new Blob([response.data], { type: response.headers["content-type"] as string }) : response.data;
     };
 }
 
@@ -155,21 +161,33 @@ type ScriptStreamOptions = { url: string; headers?: Record<string, string>; data
 
 async function streamModelEvents(config: ModelExecutionConfig, host: ScriptHost, options: ScriptStreamOptions, onEvent: (event: Record<string, unknown>) => void, { signal, onUpstream }: RequestOptions) {
     const url = /^https?:/i.test(options.url) ? options.url : config.baseUrl.replace(/\/+$/, "") + "/" + options.url.replace(/^\//, "");
+    const mappedUrl = host.mapUrl(url);
     const headers = { "Content-Type": "application/json", Accept: "text/event-stream", ...options.headers };
-    const entry: ModelCallUpstream = { method: "POST", url: traceUrl(host.mapUrl(url)), headers: traceHeaders(headers), body: traceValue(options.data) };
+    const entry: ModelCallUpstream | undefined = onUpstream
+        ? { method: "POST", url: traceUrl(mappedUrl), headers: traceHeaders(headers), body: traceValue(options.data) }
+        : undefined;
     let response: Response;
     try {
-        response = await fetch(host.mapUrl(url), { method: "POST", headers, body: JSON.stringify(options.data), signal });
+        response = await fetch(mappedUrl, { method: "POST", headers, body: JSON.stringify(options.data), signal });
     } catch (error) {
-        onUpstream?.({ ...entry, error: error instanceof Error ? error.message : String(error) });
+        if (entry) onUpstream?.({ ...entry, error: error instanceof Error ? error.message : String(error) });
         throw error;
     }
     if (!response.ok) {
-        const data = response.headers.get("content-type")?.includes("json") ? await response.json() : undefined;
-        onUpstream?.({ ...entry, status: response.status, response: traceValue(data) });
+        const contentType = response.headers.get("content-type") ?? "";
+        const text = await response.text().catch(() => "");
+        let data: unknown;
+        if (text) {
+            if (contentType.includes("json")) {
+                try { data = JSON.parse(text); } catch { data = text; }
+            } else {
+                data = text;
+            }
+        }
+        if (entry) onUpstream?.({ ...entry, status: response.status, response: traceValue(data) });
         throw new Error("Stream request failed", { cause: { status: response.status, data } });
     }
-    onUpstream?.({ ...entry, status: response.status });
+    if (entry) onUpstream?.({ ...entry, status: response.status });
     const emitEvent = (event: Record<string, unknown>) => {
         const nested = event.response as { error?: unknown } | undefined;
         if (event.error || nested?.error || event.type === "error") {
@@ -178,12 +196,22 @@ async function streamModelEvents(config: ModelExecutionConfig, host: ScriptHost,
         onEvent(event);
     };
     if (!response.headers.get("content-type")?.includes("text/event-stream")) {
-        emitEvent(await response.json());
+        const text = await response.text();
+        let payload: Record<string, unknown>;
+        try { payload = JSON.parse(text); } catch { throw new Error("Stream request failed", { cause: { status: response.status, data: text } }); }
+        emitEvent(payload);
         return;
     }
     const reader = response.body!.getReader();
     const decoder = new TextDecoder();
-    const parser = createParser({ onEvent: ({ data }) => { if (data && data !== "[DONE]") emitEvent(JSON.parse(data)); } });
+    const parser = createParser({
+        onEvent: ({ data }) => {
+            if (!data || data === "[DONE]") return;
+            let event: Record<string, unknown>;
+            try { event = JSON.parse(data); } catch { return; }
+            emitEvent(event);
+        },
+    });
     try {
         for (;;) {
             const { done, value } = await reader.read();
@@ -193,7 +221,7 @@ async function streamModelEvents(config: ModelExecutionConfig, host: ScriptHost,
         parser.feed(decoder.decode());
         parser.reset({ consume: true });
     } finally {
-        await reader.cancel();
+        await reader.cancel().catch(() => undefined);
         reader.releaseLock();
     }
 }
@@ -210,16 +238,40 @@ function sleep(ms: number, signal?: AbortSignal) {
     });
 }
 
+function isTransientPollError(error: unknown) {
+    if (axios.isAxiosError(error)) {
+        if (axios.isCancel(error)) return false;
+        const status = error.response?.status;
+        if (!status) return true;
+        return status === 429 || status === 502 || status === 503 || status === 504;
+    }
+    return false;
+}
+
 function createPoll(signal?: AbortSignal) {
     return async function poll<T, R>(request: () => Promise<T>, extract: (value: T) => R | null | undefined | false, options?: PluginPollOptions): Promise<R> {
         const intervalMs = options?.intervalMs ?? 2500;
         const timeoutMs = options?.timeoutMs ?? 300000;
+        const maxRetries = options?.maxRetries ?? 3;
         const deadline = performance.now() + timeoutMs;
+        let consecutiveErrors = 0;
         for (;;) {
             if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-            const result = extract(await request());
+            let payload: T;
+            try {
+                payload = await request();
+                consecutiveErrors = 0;
+            } catch (error) {
+                if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+                if (!isTransientPollError(error) || consecutiveErrors >= maxRetries || performance.now() >= deadline) throw error;
+                consecutiveErrors += 1;
+                const backoff = Math.min(intervalMs * consecutiveErrors, Math.max(0, deadline - performance.now()));
+                await sleep(backoff, signal);
+                continue;
+            }
+            const result = extract(payload);
             if (result !== null && result !== undefined && result !== false) return result;
-            if (performance.now() >= deadline) throw new Error("插件轮询超时，请检查调用脚本或稍后重试");
+            if (performance.now() >= deadline) throw new ModelExecutionError("MODEL_TIMEOUT", "插件轮询超时，请检查调用脚本或稍后重试");
             await sleep(intervalMs, signal);
         }
     };

@@ -11,12 +11,25 @@ export type PromptSource = {
 
 const PROMPT_REGISTRY_SOURCE_BASE = "https://raw.githubusercontent.com/yukkcat/image-prompts/main/dist/sources";
 
+export function isHttpUrl(value: string) {
+    try {
+        return ["http:", "https:"].includes(new URL(value).protocol);
+    } catch {
+        return false;
+    }
+}
+
+export function sanitizeHttpUrl(value?: string) {
+    const trimmed = value?.trim() || "";
+    return trimmed && isHttpUrl(trimmed) ? trimmed : "";
+}
+
 export function createPromptSource(source?: Partial<PromptSource>): PromptSource {
     return {
         id: source?.id?.trim() || nanoid(),
         name: source?.name?.trim() || "",
-        url: source?.url?.trim() || "",
-        homepage: source?.homepage?.trim() || "",
+        url: sanitizeHttpUrl(source?.url),
+        homepage: sanitizeHttpUrl(source?.homepage),
         enabled: source?.enabled ?? true,
         builtIn: source?.builtIn ?? false,
     };

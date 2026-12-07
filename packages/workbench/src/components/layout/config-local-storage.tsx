@@ -5,6 +5,7 @@ import { toast } from "sonner";
 
 import type { StorageUsage } from "@infinite-canvas/shared/storage-inspection";
 import { storageInspection } from "@workbench/services/storage-inspection/runtime";
+import { gatewayMember } from "@workbench/services/tuhui";
 import { formatStorageBytes } from "@workbench/lib/local-storage-utils";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { ChannelRemoveConfirmation } from "./channel-remove-confirmation";
@@ -63,8 +64,8 @@ export function ConfigLocalStorage({ signal }: { signal: AbortSignal }) {
         { label: "其他", bytes: otherBytes, percent: otherPercent, color: otherColor },
     ];
     const metrics = usage ? [
-        { label: "占用空间", value: usage.contentBytes, total: null },
-        { label: "已使用", value: usage.usedBytes, total: usage.totalBytes },
+        { label: gatewayMember ? "当前账号占用" : "占用空间", value: usage.contentBytes, total: null },
+        { label: gatewayMember ? "浏览器已使用" : "已使用", value: usage.usedBytes, total: usage.totalBytes },
         { label: "剩余空间", value: usage.availableBytes, total: null },
     ] : [];
 
@@ -119,6 +120,7 @@ export function ConfigLocalStorage({ signal }: { signal: AbortSignal }) {
                             ))}
                         </div>
                     </div>
+                    {gatewayMember ? <p className="m-0 mt-5 text-xs text-(--storage-secondary)">当前账号占用与清理仅作用于当前图绘账号的数据；浏览器已使用空间可能包含同一浏览器下其他账号的本地数据。</p> : null}
                 </section>
             ) : null}
         </div>

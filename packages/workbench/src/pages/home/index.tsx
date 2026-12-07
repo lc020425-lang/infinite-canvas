@@ -42,9 +42,14 @@ export default function HomePage() {
     const projects = useCanvasStore((state) => state.projects);
     const hydrated = useCanvasStore((state) => state.hydrated);
     const [mode, setMode] = useState<HomeMode>("create");
-    const [type, setType] = useState<CreateMode>("agent");
+    const typeTouched = useRef(false);
+    const [type, setType] = useState<CreateMode>(() => (config.imageModel && !config.textModel ? "image" : "agent"));
     const [prompt, setPrompt] = useState("");
     const [preparing, setPreparing] = useState(false);
+
+    useEffect(() => {
+        if (!typeTouched.current && config.imageModel && !config.textModel && type === "agent") setType("image");
+    }, [config.imageModel, config.textModel, type]);
     const [promptDialogOpen, setPromptDialogOpen] = useState(false);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const { query: promptsQuery, items: prompts } = usePromptList({ keyword: "", tags: [], category: ALL_PROMPTS_OPTION });
@@ -127,7 +132,7 @@ export default function HomePage() {
                 {mode === "create" ? <CreateComposer
                     inline
                     type={type}
-                    onTypeChange={setType}
+                    onTypeChange={(next) => { typeTouched.current = true; setType(next); }}
                     prompt={prompt}
                     onPromptChange={setPrompt}
                     references={references}

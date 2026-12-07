@@ -10,8 +10,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@infinite-canvas/plugi
 import { ArrowLeft, ChevronRight, Copy, Download, Puzzle, RefreshCw, Settings2, Trash2, Upload } from "lucide-react";
 import { DEFAULT_PLUGIN_REGISTRY, PLUGIN_PACKAGE_MAX_BYTES, pluginDisplayVersion, getPluginErrorMessage, PluginError, pluginErrorMessages, type InstalledPlugin } from "@infinite-canvas/shared/plugins";
 import { installPlugin, installPluginPackage, refreshPlugins, reloadDevelopmentPlugin, setPluginEnabled, uninstallPlugin } from "@workbench/lib/plugins/manager";
+import { isServiceWorkerUnavailable, SERVICE_WORKER_UNAVAILABLE_HINT } from "@workbench/lib/plugins/client-files";
 import { plugins as adapter } from "@workbench/services/plugins/runtime";
 import { network } from "@workbench/services/network/runtime";
+import { gatewayMember } from "@workbench/services/tuhui";
+import { isHttpUrl } from "@workbench/services/api/prompt-source-presets";
 import { useCopyText } from "@workbench/hooks/use-copy-text";
 import { pluginAiPrompt } from "@workbench/lib/plugins/ai-prompt";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
@@ -35,6 +38,7 @@ export function ConfigPlugins({ signal }: { signal: AbortSignal }) {
     const [busy, setBusy] = useState<Record<string, number>>({});
     const actionSequence = useRef(0);
     const [error, setError] = useState<string | null>(null);
+    const [pendingInstall, setPendingInstall] = useState<{ kind: "url"; url: string } | { kind: "file"; file: File } | null>(null);
     const copyText = useCopyText();
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [activeTab, setActiveTab] = useState("details");
@@ -49,30 +53,64 @@ export function ConfigPlugins({ signal }: { signal: AbortSignal }) {
         ]).catch((error) => { if (active && !signal.aborted) setError(getPluginErrorMessage(error)); });
         return () => { active = false; };
     }, [signal]);
+    const formatPluginError = (reason: unknown) => {
+        if (reason instanceof PluginError && reason.code === "PLUGIN_LOAD_FAILED" && isServiceWorkerUnavailable()) {
+            return `${pluginErrorMessages.PLUGIN_LOAD_FAILED} ${SERVICE_WORKER_UNAVAILABLE_HINT}`;
+        }
+        return getPluginErrorMessage(reason);
+    };
     const run = async (id: string, action: () => Promise<unknown>, success: string) => {
         if (signal.aborted) return;
         const sequence = ++actionSequence.current;
         setBusy((current) => ({ ...current, [id]: sequence }));
         setError(null);
         try { await action(); if (!signal.aborted) toast.success(success); }
-        catch (error) { if (!signal.aborted && !(error instanceof PluginError && error.code === "PLUGIN_INACTIVE")) setError(getPluginErrorMessage(error)); }
+        catch (error) { if (!signal.aborted && !(error instanceof PluginError && error.code === "PLUGIN_INACTIVE")) setError(formatPluginError(error)); }
         finally { if (!signal.aborted) setBusy((current) => { if (current[id] !== sequence) return current; const next = { ...current }; delete next[id]; return next; }); }
     };
-    const install = () => run("install", async () => {
-        const response = await fetch(network.url(spec));
-        if (!response.ok) throw new PluginError("PLUGIN_DOWNLOAD_FAILED");
-        await installPluginPackage(new Uint8Array(await response.arrayBuffer()));
-        if (!signal.aborted) setSpec("");
-    }, "插件已安装");
-    const uploadPackage = (file: File) => {
+    const requestInstallUrl = () => {
+        const trimmed = spec.trim();
+        if (!trimmed) return;
+        if (!isHttpUrl(trimmed)) {
+            setError("请输入以 http:// 或 https:// 开头的插件包地址。");
+            return;
+        }
+        setError(null);
+        setPendingInstall({ kind: "url", url: trimmed });
+    };
+    const requestUploadPackage = (file: File) => {
         if (file.size > PLUGIN_PACKAGE_MAX_BYTES) { setError(pluginErrorMessages.PLUGIN_PACKAGE_TOO_LARGE); return; }
+        setError(null);
+        setPendingInstall({ kind: "file", file });
+    };
+    const confirmInstall = () => {
+        const target = pendingInstall;
+        if (!target) return;
+        setPendingInstall(null);
+        if (target.kind === "url") {
+            void run("install", async () => {
+                const response = await fetch(network.url(target.url), { signal });
+                if (!response.ok) throw new PluginError("PLUGIN_DOWNLOAD_FAILED");
+                const contentLength = Number(response.headers.get("content-length"));
+                if (Number.isFinite(contentLength) && contentLength > PLUGIN_PACKAGE_MAX_BYTES) throw new PluginError("PLUGIN_PACKAGE_TOO_LARGE");
+                const bytes = await readBoundedResponse(response, PLUGIN_PACKAGE_MAX_BYTES, signal);
+                await installPluginPackage(bytes, signal);
+                if (!signal.aborted) setSpec("");
+            }, "插件已安装");
+            return;
+        }
+        if (target.file.size > PLUGIN_PACKAGE_MAX_BYTES) {
+            setError(pluginErrorMessages.PLUGIN_PACKAGE_TOO_LARGE);
+            return;
+        }
         void run("install", async () => {
-            await installPluginPackage(new Uint8Array(await file.arrayBuffer()));
+            if (target.file.size > PLUGIN_PACKAGE_MAX_BYTES) throw new PluginError("PLUGIN_PACKAGE_TOO_LARGE");
+            await installPluginPackage(new Uint8Array(await target.file.arrayBuffer()), signal);
         }, "插件已安装");
     };
     const setEnabled = (record: InstalledPlugin, enabled: boolean) => void run(record.package.infiniteCanvas.id, () => setPluginEnabled(record, enabled), enabled ? "已保存启用设置" : "已保存停用设置");
     const pluginTabs = (id: string) => [...pluginRegistry.getSnapshot(settings), ...pluginRegistry.getSnapshot(syncTransports)].filter((entry) => entry.pluginId === id).map((entry) => ({ entry, title: entry.value.title }));
-    const statusMessage = (id: string) => states[id]?.error ? <p role="alert" className="text-xs">{pluginErrorMessages[states[id].error!]}</p> : null;
+    const statusMessage = (id: string) => states[id]?.error ? <p role="alert" className="text-xs text-destructive">{states[id].error === "PLUGIN_LOAD_FAILED" && isServiceWorkerUnavailable() ? `${pluginErrorMessages.PLUGIN_LOAD_FAILED} ${SERVICE_WORKER_UNAVAILABLE_HINT}` : pluginErrorMessages[states[id].error!]}</p> : null;
     const controls = (record: InstalledPlugin, detail = false) => {
         const id = record.package.infiniteCanvas.id;
         const status = states[id]?.status;
@@ -165,17 +203,67 @@ export function ConfigPlugins({ signal }: { signal: AbortSignal }) {
             </TabsContent>
             <TabsContent value="install" className="space-y-6">
         <div className="flex flex-wrap gap-2">
-            <Input aria-label="插件包地址" className="min-w-48 flex-1" disabled={Boolean(busy.install)} placeholder="输入插件包地址，例如 https://example.com/canvas-plugin-xxx-1.0.0.tgz" value={spec} onChange={(event) => setSpec(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && spec && !busy.install) void install(); }} />
-            <Button disabled={!spec || Boolean(busy.install)} onClick={() => void install()}><Download className="size-4" />{busy.install ? "正在安装…" : "安装"}</Button>
+            <Input aria-label="插件包地址" className="min-w-48 flex-1" disabled={Boolean(busy.install)} placeholder="输入插件包地址，例如 https://example.com/canvas-plugin-xxx-1.0.0.tgz" value={spec} onChange={(event) => setSpec(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && spec.trim() && !busy.install) requestInstallUrl(); }} />
+            <Button disabled={!spec.trim() || Boolean(busy.install)} onClick={requestInstallUrl}><Download className="size-4" />{busy.install ? "正在安装…" : "安装"}</Button>
             <input ref={uploadInput} type="file" accept=".tgz,.tar.gz,application/gzip" className="hidden" onChange={(event) => {
                 const file = event.target.files?.[0];
                 event.target.value = "";
-                if (file) uploadPackage(file);
+                if (file) requestUploadPackage(file);
             }} />
             <Button variant="outline" title="支持 .tgz 插件文件，最大 30 MB" disabled={Boolean(busy.install)} onClick={() => uploadInput.current?.click()}><Upload className="size-4" />上传插件包</Button>
         </div>
                 <PluginMarket key={sourceRevision} />
             </TabsContent>
         </Tabs>
+        <AlertDialog open={Boolean(pendingInstall)} onOpenChange={(open) => { if (!open) setPendingInstall(null); }}>
+            <AlertDialogContent>
+                <AlertDialogHeader>
+                    <AlertDialogTitle>仅安装来源可信的插件</AlertDialogTitle>
+                    <AlertDialogDescription>
+                        {gatewayMember
+                            ? "插件代码将在当前同源网页环境中执行，可能读取图绘账号会话并调用生图接口消耗成员额度，同时可访问本地渠道与画布数据。请确认该插件来自可信作者。"
+                            : "插件代码将在当前同源网页环境中执行，可访问画布内容、本地存储及网络请求。请确认该插件来自你信任的作者。"}
+                    </AlertDialogDescription>
+                </AlertDialogHeader>
+                {pendingInstall ? <p className="m-0 break-all rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">{pendingInstall.kind === "url" ? pendingInstall.url : pendingInstall.file.name}</p> : null}
+                <AlertDialogFooter>
+                    <AlertDialogCancel>取消</AlertDialogCancel>
+                    <AlertDialogAction onClick={confirmInstall}>确认安装</AlertDialogAction>
+                </AlertDialogFooter>
+            </AlertDialogContent>
+        </AlertDialog>
     </div>;
+}
+
+async function readBoundedResponse(response: Response, maxBytes: number, signal?: AbortSignal) {
+    if (!response.body) {
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (bytes.byteLength > maxBytes) throw new PluginError("PLUGIN_PACKAGE_TOO_LARGE");
+        return bytes;
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+        while (true) {
+            signal?.throwIfAborted();
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > maxBytes) {
+                await reader.cancel().catch(() => {});
+                throw new PluginError("PLUGIN_PACKAGE_TOO_LARGE");
+            }
+            chunks.push(value);
+        }
+    } finally {
+        reader.releaseLock();
+    }
+    const output = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        output.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return output;
 }

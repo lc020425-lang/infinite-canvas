@@ -1,0 +1,1018 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { decryptApiKey, encryptApiKey, generateHexSecret, hashPassword, maskApiKey } from "./auth.ts";
+import type {
+    AuthMember,
+    ChannelCategory,
+    ChannelProtocol,
+    ConcurrencySnapshot,
+    GatewayDefaults,
+    GatewaySettings,
+    GenerationLog,
+    JobStatus,
+    LogKind,
+    PersistedState,
+    PublicChannel,
+    PublicUser,
+    StoredChannel,
+    StoredUser,
+    UserRole,
+} from "./types.ts";
+
+const MAX_LOGS = 5000;
+
+export const PROTOCOL_CATEGORY_MAP: Record<ChannelProtocol, ChannelCategory> = {
+    "openai-chat-text": "text",
+    "openai-responses-text": "text",
+    "anthropic-messages": "text",
+    "gemini-text": "text",
+    "openai-image": "image",
+    "openai-chat": "image",
+    "gemini-image": "image",
+    "tuhui-upstream": "image",
+    "flow2api-video": "video",
+    "openai-video": "video",
+    "grok-video": "video",
+    "gemini-video": "video",
+    "kling-video": "video",
+    "hailuo-video": "video",
+    "seedance-video": "video",
+    "vidu-video": "video",
+    "wan-video": "video",
+};
+
+const VALID_CATEGORIES: readonly ChannelCategory[] = ["text", "image", "video"];
+
+const MIME_TO_EXT: Record<string, string> = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "video/quicktime": "mov",
+};
+
+export function isChannelCategory(value: unknown): value is ChannelCategory {
+    return typeof value === "string" && (VALID_CATEGORIES as readonly string[]).includes(value);
+}
+
+export function isChannelProtocol(value: unknown): value is ChannelProtocol {
+    return typeof value === "string" && Object.hasOwn(PROTOCOL_CATEGORY_MAP, value);
+}
+
+export function inferChannelCategory(protocol: unknown): ChannelCategory {
+    if (isChannelProtocol(protocol)) return PROTOCOL_CATEGORY_MAP[protocol];
+    return "image";
+}
+
+function defaultGatewayDefaults(): GatewayDefaults {
+    return {
+        textProvider: "",
+        textModel: "",
+        imageProvider: "",
+        imageModel: "",
+        videoProvider: "",
+        videoModel: "",
+    };
+}
+
+export function normalizeBaseUrl(raw: string): string {
+    const trimmed = raw.trim().replace(/\/+$/, "");
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw new StoreError(400, "服务地址格式无效，需要以 http:// 或 https:// 开头");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new StoreError(400, "服务地址仅支持 http:// 或 https:// 协议");
+    }
+    return trimmed;
+}
+
+export function normalizeModelsList(input: unknown): string[] {
+    const raw = Array.isArray(input)
+        ? input.map((item) => String(item))
+        : typeof input === "string"
+            ? input.split(/[\r\n,]+/)
+            : [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of raw) {
+        const name = item.trim();
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        out.push(name);
+    }
+    return out;
+}
+
+export class StoreError extends Error {
+    readonly status: number;
+    constructor(status: number, message: string) {
+        super(message);
+        this.status = status;
+    }
+}
+
+export type StoreInitOptions = {
+    dataDir: string;
+    adminUsername?: string;
+    adminPassword?: string;
+    jwtSecretEnv?: string;
+    encryptionKeyEnv?: string;
+};
+
+export class GatewayStore {
+    readonly dataDir: string;
+    readonly uploadsDir: string;
+    private readonly statePath: string;
+    private readonly logsPath: string;
+    private readonly jwtSecretEnv: string;
+    private readonly encryptionKeyEnv: string;
+    private readonly seedAdminUsername: string;
+    private readonly seedAdminPassword: string;
+
+    private state!: PersistedState;
+    private logs: GenerationLog[] = [];
+    private stateWriteChain: Promise<void> = Promise.resolve();
+    private logsWriteChain: Promise<void> = Promise.resolve();
+
+    constructor(options: StoreInitOptions) {
+        this.dataDir = path.resolve(options.dataDir);
+        this.uploadsDir = path.join(this.dataDir, "uploads");
+        this.statePath = path.join(this.dataDir, "state.json");
+        this.logsPath = path.join(this.dataDir, "logs.json");
+        this.jwtSecretEnv = (options.jwtSecretEnv ?? "").trim();
+        this.encryptionKeyEnv = (options.encryptionKeyEnv ?? "").trim();
+        this.seedAdminUsername = (options.adminUsername ?? "admin").trim() || "admin";
+        this.seedAdminPassword = options.adminPassword ?? "admin123";
+    }
+
+    async init(): Promise<void> {
+        await fs.mkdir(this.uploadsDir, { recursive: true });
+        let loadedState = await this.readJson<PersistedState>(this.statePath);
+        let stateDirty = false;
+
+        if (!loadedState || loadedState.schemaVersion !== 1 || !Array.isArray(loadedState.users) || !Array.isArray(loadedState.channels)) {
+            loadedState = {
+                schemaVersion: 1,
+                secrets: {
+                    jwtSecret: generateHexSecret(32),
+                    encryptionKey: generateHexSecret(32),
+                },
+                settings: {
+                    concurrencyLimit: 4,
+                    defaults: defaultGatewayDefaults(),
+                },
+                users: [],
+                channels: [],
+            };
+            stateDirty = true;
+        }
+        if (!loadedState.secrets?.jwtSecret) {
+            loadedState.secrets = {
+                jwtSecret: generateHexSecret(32),
+                encryptionKey: loadedState.secrets?.encryptionKey || generateHexSecret(32),
+            };
+            stateDirty = true;
+        }
+        if (!loadedState.secrets.encryptionKey) {
+            loadedState.secrets.encryptionKey = generateHexSecret(32);
+            stateDirty = true;
+        }
+        if (!loadedState.settings) {
+            loadedState.settings = { concurrencyLimit: 4, defaults: defaultGatewayDefaults() };
+            stateDirty = true;
+        }
+        const mergedDefaults = { ...defaultGatewayDefaults(), ...(loadedState.settings.defaults ?? {}) };
+        if (JSON.stringify(mergedDefaults) !== JSON.stringify(loadedState.settings.defaults)) {
+            loadedState.settings.defaults = mergedDefaults;
+            stateDirty = true;
+        }
+
+        // Backfill category for legacy channels saved prior to multi-capability support
+        for (const ch of loadedState.channels) {
+            if (!isChannelCategory(ch.category)) {
+                ch.category = inferChannelCategory(ch.protocol);
+                stateDirty = true;
+            }
+        }
+
+        if (loadedState.users.length === 0) {
+            const now = new Date().toISOString();
+            loadedState.users.push({
+                id: `usr_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+                username: this.seedAdminUsername,
+                role: "admin",
+                enabled: true,
+                passwordHash: hashPassword(this.seedAdminPassword),
+                quotaLimit: 0,
+                quotaRemaining: 0,
+                totalRequests: 0,
+                succeededRequests: 0,
+                createdAt: now,
+                updatedAt: now,
+                lastLoginAt: null,
+            });
+            stateDirty = true;
+        }
+
+        this.state = loadedState;
+        if (this.reconcileDefaults()) {
+            stateDirty = true;
+        }
+        if (stateDirty) {
+            await this.persistState();
+        }
+
+        const loadedLogs = await this.readJson<GenerationLog[]>(this.logsPath);
+        if (Array.isArray(loadedLogs)) {
+            let logsDirty = false;
+            const now = new Date().toISOString();
+            this.logs = loadedLogs.slice(0, MAX_LOGS).map((item) => {
+                const normalizedKind: LogKind = isChannelCategory(item.kind) ? item.kind : "image";
+                const mediaUrl = item.mediaUrl ?? item.videoUrl ?? item.imageUrl;
+                if (item.kind !== normalizedKind || item.mediaUrl !== mediaUrl) {
+                    logsDirty = true;
+                }
+                if (item.status === "queued" || item.status === "running") {
+                    logsDirty = true;
+                    return {
+                        ...item,
+                        kind: normalizedKind,
+                        ...(mediaUrl ? { mediaUrl } : {}),
+                        status: "failed" as JobStatus,
+                        updatedAt: now,
+                        finishedAt: now,
+                        publicError: "服务重启，任务已中断，请重新提交",
+                        error: "Interrupted by gateway restart",
+                    };
+                }
+                return {
+                    ...item,
+                    kind: normalizedKind,
+                    ...(mediaUrl ? { mediaUrl } : {}),
+                };
+            });
+            if (logsDirty) await this.persistLogs();
+        } else {
+            this.logs = [];
+            await this.persistLogs();
+        }
+    }
+
+    async flush(): Promise<void> {
+        await Promise.all([this.stateWriteChain, this.logsWriteChain]);
+    }
+
+    getJwtSecret(): string {
+        return this.jwtSecretEnv || this.state.secrets.jwtSecret;
+    }
+
+    getEncryptionKey(): string {
+        return this.encryptionKeyEnv || this.state.secrets.encryptionKey;
+    }
+
+    private async readJson<T>(filePath: string): Promise<T | null> {
+        try {
+            const raw = await fs.readFile(filePath, "utf8");
+            return JSON.parse(raw) as T;
+        } catch {
+            return null;
+        }
+    }
+
+    private async writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+        const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`;
+        const payload = JSON.stringify(data, null, 2);
+        try {
+            await fs.writeFile(tmpPath, payload, "utf8");
+            await fs.rename(tmpPath, filePath);
+        } catch (error) {
+            await fs.unlink(tmpPath).catch(() => undefined);
+            throw error;
+        }
+    }
+
+    private persistState(): Promise<void> {
+        const snapshot = structuredClone(this.state);
+        const task = this.stateWriteChain
+            .catch(() => undefined)
+            .then(() => this.writeJsonAtomic(this.statePath, snapshot));
+        this.stateWriteChain = task;
+        return task;
+    }
+
+    private persistLogs(): Promise<void> {
+        const snapshot = structuredClone(this.logs);
+        const task = this.logsWriteChain
+            .catch(() => undefined)
+            .then(() => this.writeJsonAtomic(this.logsPath, snapshot));
+        this.logsWriteChain = task;
+        return task;
+    }
+
+    // ---- Users ----
+
+    toAuthMember(user: StoredUser): AuthMember {
+        return {
+            id: user.id,
+            username: user.username,
+            role: user.role,
+            quota: {
+                remaining: user.quotaRemaining,
+                limit: user.quotaLimit,
+            },
+            permissions: {
+                canUseWorkspace: true,
+                canUseProductSuite: true,
+            },
+        };
+    }
+
+    toPublicUser(user: StoredUser): PublicUser {
+        return {
+            id: user.id,
+            username: user.username,
+            role: user.role,
+            enabled: user.enabled,
+            quota: {
+                remaining: user.quotaRemaining,
+                limit: user.quotaLimit,
+            },
+            totalRequests: user.totalRequests,
+            succeededRequests: user.succeededRequests,
+            createdAt: user.createdAt,
+            lastLoginAt: user.lastLoginAt,
+        };
+    }
+
+    findUserById(id: string): StoredUser | undefined {
+        return this.state.users.find((u) => u.id === id);
+    }
+
+    findUserByUsername(username: string): StoredUser | undefined {
+        const lower = username.trim().toLowerCase();
+        return this.state.users.find((u) => u.username.toLowerCase() === lower);
+    }
+
+    listUsers(): PublicUser[] {
+        return this.state.users.map((u) => this.toPublicUser(u));
+    }
+
+    private countActiveAdmins(excludeId?: string): number {
+        return this.state.users.filter((u) => u.role === "admin" && u.enabled && u.id !== excludeId).length;
+    }
+
+    async recordUserLogin(userId: string): Promise<void> {
+        const user = this.findUserById(userId);
+        if (!user) return;
+        user.lastLoginAt = new Date().toISOString();
+        await this.persistState();
+    }
+
+    async recordUserRequest(userId: string): Promise<void> {
+        const user = this.findUserById(userId);
+        if (!user) return;
+        user.totalRequests += 1;
+        await this.persistState();
+    }
+
+    async recordUserTextSuccess(userId: string): Promise<void> {
+        const user = this.findUserById(userId);
+        if (!user) return;
+        user.succeededRequests += 1;
+        await this.persistState();
+    }
+
+    async consumeUserQuota(userId: string): Promise<void> {
+        const user = this.findUserById(userId);
+        if (!user) return;
+        user.succeededRequests += 1;
+        if (user.quotaLimit > 0) {
+            user.quotaRemaining = Math.max(0, user.quotaRemaining - 1);
+        }
+        await this.persistState();
+    }
+
+    async createUser(input: {
+        username: string;
+        password: string;
+        role?: UserRole;
+        quotaLimit?: number;
+        enabled?: boolean;
+    }): Promise<PublicUser> {
+        const username = input.username.trim();
+        if (!username || username.length > 64) {
+            throw new StoreError(400, "用户名长度需在 1-64 个字符之间");
+        }
+        if (this.findUserByUsername(username)) {
+            throw new StoreError(409, `用户名「${username}」已存在`);
+        }
+        if (typeof input.password !== "string" || input.password.length < 4) {
+            throw new StoreError(400, "密码长度不能少于 4 位");
+        }
+        const role: UserRole = input.role === "admin" ? "admin" : "member";
+        const quotaLimit = Number.isFinite(Number(input.quotaLimit)) ? Math.max(0, Math.floor(Number(input.quotaLimit))) : 0;
+        const now = new Date().toISOString();
+        const user: StoredUser = {
+            id: `usr_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+            username,
+            role,
+            enabled: input.enabled ?? true,
+            passwordHash: hashPassword(input.password),
+            quotaLimit,
+            quotaRemaining: quotaLimit,
+            totalRequests: 0,
+            succeededRequests: 0,
+            createdAt: now,
+            updatedAt: now,
+            lastLoginAt: null,
+        };
+        this.state.users.push(user);
+        await this.persistState();
+        return this.toPublicUser(user);
+    }
+
+    async updateUser(
+        id: string,
+        patch: {
+            password?: string;
+            role?: UserRole;
+            enabled?: boolean;
+            quotaLimit?: number;
+            quotaRemaining?: number;
+        },
+    ): Promise<PublicUser> {
+        const user = this.findUserById(id);
+        if (!user) throw new StoreError(404, "用户不存在");
+
+        const nextRole = patch.role !== undefined ? (patch.role === "admin" ? "admin" : "member") : user.role;
+        const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : user.enabled;
+        if (user.role === "admin" && user.enabled && (nextRole !== "admin" || !nextEnabled)) {
+            if (this.countActiveAdmins(user.id) === 0) {
+                throw new StoreError(400, "不能停用或降级最后一个启用的管理员账号");
+            }
+        }
+        if (patch.password !== undefined && patch.password !== "") {
+            if (patch.password.length < 4) throw new StoreError(400, "密码长度不能少于 4 位");
+            user.passwordHash = hashPassword(patch.password);
+        }
+        user.role = nextRole;
+        user.enabled = nextEnabled;
+        if (patch.quotaLimit !== undefined) {
+            const limit = Math.max(0, Math.floor(Number(patch.quotaLimit) || 0));
+            user.quotaLimit = limit;
+            if (limit === 0 && patch.quotaRemaining === undefined) {
+                user.quotaRemaining = 0;
+            }
+        }
+        if (patch.quotaRemaining !== undefined) {
+            user.quotaRemaining = Math.max(0, Math.floor(Number(patch.quotaRemaining) || 0));
+        }
+        user.updatedAt = new Date().toISOString();
+        await this.persistState();
+        return this.toPublicUser(user);
+    }
+
+    async deleteUser(id: string, actorUserId: string): Promise<void> {
+        if (id === actorUserId) {
+            throw new StoreError(400, "不能删除当前登录的账号");
+        }
+        const index = this.state.users.findIndex((u) => u.id === id);
+        if (index < 0) throw new StoreError(404, "用户不存在");
+        const target = this.state.users[index];
+        if (target.role === "admin" && target.enabled && this.countActiveAdmins(target.id) === 0) {
+            throw new StoreError(400, "不能删除最后一个启用的管理员账号");
+        }
+        this.state.users.splice(index, 1);
+        await this.persistState();
+    }
+
+    // ---- Channels & Settings ----
+
+    toPublicChannel(channel: StoredChannel): PublicChannel {
+        return {
+            id: channel.id,
+            name: channel.name,
+            category: channel.category,
+            protocol: channel.protocol,
+            baseUrl: channel.baseUrl,
+            hasApiKey: Boolean(channel.apiKeyEncrypted),
+            apiKeyMasked: channel.apiKeyMasked,
+            models: [...channel.models],
+            enabled: channel.enabled,
+            createdAt: channel.createdAt,
+            updatedAt: channel.updatedAt,
+        };
+    }
+
+    listChannels(): PublicChannel[] {
+        return this.state.channels.map((c) => this.toPublicChannel(c));
+    }
+
+    getChannelById(id: string): StoredChannel | undefined {
+        return this.state.channels.find((c) => c.id === id);
+    }
+
+    getDecryptedApiKey(channel: StoredChannel): string {
+        if (!channel.apiKeyEncrypted) return "";
+        return decryptApiKey(channel.apiKeyEncrypted, this.getEncryptionKey());
+    }
+
+    getSettings(): GatewaySettings {
+        return {
+            concurrencyLimit: this.state.settings.concurrencyLimit,
+            defaults: { ...this.state.settings.defaults },
+        };
+    }
+
+    /** 清理指向已删除/已停用渠道、跨类型变更或已移除模型的失效默认配置；显式留空（自动选择）保持不变。 */
+    private reconcileDefaults(): boolean {
+        let changed = false;
+        const pairs: Array<[ChannelCategory, keyof GatewayDefaults, keyof GatewayDefaults]> = [
+            ["text", "textProvider", "textModel"],
+            ["image", "imageProvider", "imageModel"],
+            ["video", "videoProvider", "videoModel"],
+        ];
+        for (const [category, provKey, modelKey] of pairs) {
+            const curProv = this.state.settings.defaults[provKey];
+            const curModel = this.state.settings.defaults[modelKey];
+            if (!curProv && !curModel) continue;
+            const enabledCatChannels = this.state.channels.filter(
+                (c) => c.enabled && c.category === category && c.models.length > 0,
+            );
+            const exactMatch = enabledCatChannels.find((c) => c.id === curProv && c.models.includes(curModel));
+            if (exactMatch) continue;
+            const sameChannel = enabledCatChannels.find((c) => c.id === curProv);
+            if (sameChannel) {
+                this.state.settings.defaults[provKey] = sameChannel.id;
+                this.state.settings.defaults[modelKey] = sameChannel.models[0];
+            } else {
+                const fallback = enabledCatChannels[0];
+                this.state.settings.defaults[provKey] = fallback ? fallback.id : "";
+                this.state.settings.defaults[modelKey] = fallback ? fallback.models[0] : "";
+            }
+            changed = true;
+        }
+        return changed;
+    }
+
+    async updateSettings(patch: {
+        concurrencyLimit?: number;
+        defaults?: Partial<GatewayDefaults>;
+    }): Promise<GatewaySettings> {
+        if (patch.concurrencyLimit !== undefined) {
+            const limit = Math.floor(Number(patch.concurrencyLimit));
+            if (!Number.isFinite(limit) || limit < 1 || limit > 64) {
+                throw new StoreError(400, "并发上限需为 1-64 之间的整数");
+            }
+            this.state.settings.concurrencyLimit = limit;
+        }
+        if (patch.defaults !== undefined) {
+            for (const key of ["textProvider", "textModel", "imageProvider", "imageModel", "videoProvider", "videoModel"] as const) {
+                if (patch.defaults[key] !== undefined) {
+                    this.state.settings.defaults[key] = String(patch.defaults[key]).trim();
+                }
+            }
+        }
+        this.reconcileDefaults();
+        await this.persistState();
+        return this.getSettings();
+    }
+
+    async createChannel(input: {
+        name: string;
+        category?: ChannelCategory;
+        protocol: ChannelProtocol;
+        baseUrl: string;
+        apiKey?: string;
+        models: unknown;
+        enabled?: boolean;
+    }): Promise<PublicChannel> {
+        const name = input.name.trim();
+        if (!name || name.length > 80) throw new StoreError(400, "渠道名称不能为空且不超过 80 字");
+        if (!isChannelProtocol(input.protocol)) throw new StoreError(400, "不支持的上游协议类型");
+        const inferred = PROTOCOL_CATEGORY_MAP[input.protocol];
+        if (input.category !== undefined && input.category !== inferred) {
+            throw new StoreError(400, "上游协议与模型类型不匹配");
+        }
+        const category = inferred;
+        const baseUrl = normalizeBaseUrl(input.baseUrl);
+        const models = normalizeModelsList(input.models);
+        const rawKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
+        const now = new Date().toISOString();
+        const channel: StoredChannel = {
+            id: `ch_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+            name,
+            category,
+            protocol: input.protocol,
+            baseUrl,
+            apiKeyEncrypted: rawKey ? encryptApiKey(rawKey, this.getEncryptionKey()) : "",
+            apiKeyMasked: rawKey ? maskApiKey(rawKey) : "",
+            models,
+            enabled: input.enabled ?? true,
+            createdAt: now,
+            updatedAt: now,
+        };
+        this.state.channels.push(channel);
+        if (channel.enabled && channel.models.length > 0) {
+            if (category === "text" && !this.state.settings.defaults.textProvider) {
+                this.state.settings.defaults.textProvider = channel.id;
+                this.state.settings.defaults.textModel = channel.models[0];
+            } else if (category === "image" && !this.state.settings.defaults.imageProvider) {
+                this.state.settings.defaults.imageProvider = channel.id;
+                this.state.settings.defaults.imageModel = channel.models[0];
+            } else if (category === "video" && !this.state.settings.defaults.videoProvider) {
+                this.state.settings.defaults.videoProvider = channel.id;
+                this.state.settings.defaults.videoModel = channel.models[0];
+            }
+        }
+        await this.persistState();
+        return this.toPublicChannel(channel);
+    }
+
+    async updateChannel(
+        id: string,
+        patch: {
+            name?: string;
+            category?: ChannelCategory;
+            protocol?: ChannelProtocol;
+            baseUrl?: string;
+            apiKey?: string;
+            models?: unknown;
+            enabled?: boolean;
+        },
+    ): Promise<PublicChannel> {
+        const channel = this.getChannelById(id);
+        if (!channel) throw new StoreError(404, "渠道不存在");
+        if (patch.name !== undefined) {
+            const name = patch.name.trim();
+            if (!name || name.length > 80) throw new StoreError(400, "渠道名称不能为空且不超过 80 字");
+            channel.name = name;
+        }
+        const nextProtocol = patch.protocol !== undefined ? patch.protocol : channel.protocol;
+        if (!isChannelProtocol(nextProtocol)) throw new StoreError(400, "不支持的上游协议类型");
+        const expectedCategory = PROTOCOL_CATEGORY_MAP[nextProtocol];
+        if (patch.category !== undefined && patch.category !== expectedCategory) {
+            throw new StoreError(400, "上游协议与模型类型不匹配");
+        }
+        channel.protocol = nextProtocol;
+        channel.category = expectedCategory;
+        if (patch.baseUrl !== undefined) {
+            channel.baseUrl = normalizeBaseUrl(patch.baseUrl);
+        }
+        if (patch.apiKey !== undefined) {
+            const rawKey = patch.apiKey.trim();
+            channel.apiKeyEncrypted = rawKey ? encryptApiKey(rawKey, this.getEncryptionKey()) : "";
+            channel.apiKeyMasked = rawKey ? maskApiKey(rawKey) : "";
+        }
+        if (patch.models !== undefined) {
+            channel.models = normalizeModelsList(patch.models);
+        }
+        if (patch.enabled !== undefined) {
+            channel.enabled = Boolean(patch.enabled);
+        }
+        channel.updatedAt = new Date().toISOString();
+        this.reconcileDefaults();
+        await this.persistState();
+        return this.toPublicChannel(channel);
+    }
+
+    async deleteChannel(id: string): Promise<void> {
+        const index = this.state.channels.findIndex((c) => c.id === id);
+        if (index < 0) throw new StoreError(404, "渠道不存在");
+        this.state.channels.splice(index, 1);
+        const defaults = this.state.settings.defaults;
+        if (defaults.textProvider === id) {
+            defaults.textProvider = "";
+            defaults.textModel = "";
+        }
+        if (defaults.imageProvider === id) {
+            defaults.imageProvider = "";
+            defaults.imageModel = "";
+        }
+        if (defaults.videoProvider === id) {
+            defaults.videoProvider = "";
+            defaults.videoModel = "";
+        }
+        this.reconcileDefaults();
+        await this.persistState();
+    }
+
+    getChannelCounts(): { enabledChannels: number; totalChannels: number } {
+        const totalChannels = this.state.channels.length;
+        const enabledChannels = this.state.channels.filter((c) => c.enabled).length;
+        return { enabledChannels, totalChannels };
+    }
+
+    getCatalog(): {
+        defaults: GatewayDefaults;
+        models: { provider: string; providerLabel: string; model: string; group: ChannelCategory; protocol: ChannelProtocol }[];
+    } {
+        const enabled = this.state.channels.filter((c) => c.enabled && c.models.length > 0);
+        const models: { provider: string; providerLabel: string; model: string; group: ChannelCategory; protocol: ChannelProtocol }[] = [];
+        for (const ch of enabled) {
+            for (const model of ch.models) {
+                models.push({
+                    provider: ch.id,
+                    providerLabel: ch.name,
+                    model,
+                    group: ch.category,
+                    protocol: ch.protocol,
+                });
+            }
+        }
+        const defaults: GatewayDefaults = { ...this.state.settings.defaults };
+        const ensureDefault = (group: ChannelCategory, provKey: keyof GatewayDefaults, modelKey: keyof GatewayDefaults) => {
+            const groupModels = models.filter((m) => m.group === group);
+            const ok = groupModels.some((m) => m.provider === defaults[provKey] && m.model === defaults[modelKey]);
+            if (!ok) {
+                defaults[provKey] = groupModels[0]?.provider ?? "";
+                defaults[modelKey] = groupModels[0]?.model ?? "";
+            }
+        };
+        ensureDefault("text", "textProvider", "textModel");
+        ensureDefault("image", "imageProvider", "imageModel");
+        ensureDefault("video", "videoProvider", "videoModel");
+        return { defaults, models };
+    }
+
+    resolveChannelForCategory(category: ChannelCategory, model: string, provider?: string): StoredChannel | undefined {
+        const enabled = this.state.channels.filter((c) => c.enabled && c.category === category);
+        if (provider) {
+            return enabled.find((c) => c.id === provider && c.models.includes(model));
+        }
+        const defaultProvider = category === "text"
+            ? this.state.settings.defaults.textProvider
+            : category === "video"
+                ? this.state.settings.defaults.videoProvider
+                : this.state.settings.defaults.imageProvider;
+        if (defaultProvider) {
+            const preferred = enabled.find((c) => c.id === defaultProvider && c.models.includes(model));
+            if (preferred) return preferred;
+        }
+        return enabled.find((c) => c.models.includes(model));
+    }
+
+    resolveChannelForGeneration(model: string, provider?: string): StoredChannel | undefined {
+        return this.resolveChannelForCategory("image", model, provider);
+    }
+
+    // ---- Uploads (images + videos) ----
+
+    async saveUploadMedia(bytes: Uint8Array, mimeType: string): Promise<{ filename: string; url: string; mimeType: string }> {
+        const cleanMime = mimeType.split(";")[0].trim().toLowerCase();
+        const isVideo = cleanMime.startsWith("video/");
+        const ext = MIME_TO_EXT[cleanMime] ?? (isVideo ? "mp4" : "png");
+        const prefix = isVideo ? "vid" : "img";
+        const filename = `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString("hex")}.${ext}`;
+        const filePath = path.join(this.uploadsDir, filename);
+        await fs.writeFile(filePath, bytes);
+        return { filename, url: `/tuhui/uploads/${filename}`, mimeType: cleanMime || (isVideo ? "video/mp4" : "image/png") };
+    }
+
+    async saveUploadImage(bytes: Uint8Array, mimeType: string): Promise<{ filename: string; imageUrl: string }> {
+        const saved = await this.saveUploadMedia(bytes, mimeType);
+        return { filename: saved.filename, imageUrl: saved.url };
+    }
+
+    // ---- Logs & Overview ----
+
+    async addLog(entry: GenerationLog): Promise<void> {
+        this.logs.unshift(entry);
+        if (this.logs.length > MAX_LOGS) {
+            this.logs.length = MAX_LOGS;
+        }
+        await this.persistLogs();
+    }
+
+    async updateLog(id: string, patch: Partial<GenerationLog>): Promise<GenerationLog | undefined> {
+        const item = this.logs.find((log) => log.id === id);
+        if (!item) return undefined;
+        Object.assign(item, patch, { updatedAt: new Date().toISOString() });
+        if (!item.mediaUrl) {
+            const mediaUrl = item.videoUrl ?? item.imageUrl;
+            if (mediaUrl) item.mediaUrl = mediaUrl;
+        }
+        await this.persistLogs();
+        return item;
+    }
+
+    getLogById(id: string): GenerationLog | undefined {
+        return this.logs.find((log) => log.id === id);
+    }
+
+    findLogByIdempotency(userId: string, idempotencyKey: string, kind?: LogKind): GenerationLog | undefined {
+        return this.logs.find(
+            (log) => log.userId === userId && log.idempotencyKey === idempotencyKey && (!kind || log.kind === kind),
+        );
+    }
+
+    queryLogs(filters: {
+        kind?: string;
+        status?: string;
+        provider?: string;
+        model?: string;
+        username?: string;
+        q?: string;
+        page?: number;
+        pageSize?: number;
+    }): { total: number; page: number; pageSize: number; items: GenerationLog[] } {
+        const kindFilter = (filters.kind ?? "").trim().toLowerCase();
+        const rawStatus = (filters.status ?? "").trim().toLowerCase();
+        const statusFilter = rawStatus === "pending" ? "queued" : rawStatus === "completed" ? "succeeded" : rawStatus;
+        const providerFilter = (filters.provider ?? "").trim();
+        const modelFilter = (filters.model ?? "").trim().toLowerCase();
+        const usernameFilter = (filters.username ?? "").trim().toLowerCase();
+        const q = (filters.q ?? "").trim().toLowerCase();
+
+        const filtered = this.logs.filter((item) => {
+            if (kindFilter && kindFilter !== "all" && item.kind !== kindFilter) return false;
+            if (statusFilter && statusFilter !== "all" && item.status !== statusFilter) return false;
+            if (providerFilter && item.provider !== providerFilter) return false;
+            if (modelFilter && !item.model.toLowerCase().includes(modelFilter)) return false;
+            if (usernameFilter && !item.username.toLowerCase().includes(usernameFilter)) return false;
+            if (q) {
+                const haystack = `${item.id} ${item.kind} ${item.username} ${item.providerLabel} ${item.model} ${item.prompt} ${item.publicError ?? ""} ${item.error ?? ""}`.toLowerCase();
+                if (!haystack.includes(q)) return false;
+            }
+            return true;
+        });
+
+        const pageSize = Math.max(1, Math.min(100, Math.floor(filters.pageSize || 20)));
+        const page = Math.max(1, Math.floor(filters.page || 1));
+        const start = (page - 1) * pageSize;
+        return {
+            total: filtered.length,
+            page,
+            pageSize,
+            items: filtered.slice(start, start + pageSize),
+        };
+    }
+
+    async clearCompletedLogs(): Promise<{ cleared: number }> {
+        const before = this.logs.length;
+        this.logs = this.logs.filter((item) => item.status === "queued" || item.status === "running");
+        const cleared = before - this.logs.length;
+        if (cleared > 0) await this.persistLogs();
+        return { cleared };
+    }
+
+    getOverview(daysParam: number, concurrency: ConcurrencySnapshot, appVersion: string) {
+        const days = [1, 7, 14, 30].includes(daysParam) ? daysParam : 7;
+        const now = new Date();
+        const endDate = new Date(now);
+        endDate.setHours(23, 59, 59, 999);
+        const startDate = new Date(now);
+        startDate.setHours(0, 0, 0, 0);
+        startDate.setDate(startDate.getDate() - (days - 1));
+
+        const formatDay = (d: Date) => {
+            const y = d.getFullYear();
+            const m = String(d.getMonth() + 1).padStart(2, "0");
+            const day = String(d.getDate()).padStart(2, "0");
+            return `${y}-${m}-${day}`;
+        };
+
+        const todayKey = formatDay(now);
+        const fromMs = startDate.getTime();
+        const toMs = endDate.getTime();
+
+        const dailyMap = new Map<string, { date: string; total: number; succeeded: number; failed: number }>();
+        for (let i = 0; i < days; i++) {
+            const cursor = new Date(startDate);
+            cursor.setDate(startDate.getDate() + i);
+            const key = formatDay(cursor);
+            dailyMap.set(key, { date: key, total: 0, succeeded: 0, failed: 0 });
+        }
+
+        let totalRequests = 0;
+        let succeededCount = 0;
+        let failedCount = 0;
+        let todaySucceeded = 0;
+        let textCount = 0;
+        let imageCount = 0;
+        let videoCount = 0;
+
+        const modelMap = new Map<
+            string,
+            {
+                kind: LogKind;
+                provider: string;
+                providerLabel: string;
+                model: string;
+                total: number;
+                succeeded: number;
+                failed: number;
+                latencySum: number;
+                latencyCount: number;
+            }
+        >();
+
+        for (const log of this.logs) {
+            const ts = Date.parse(log.createdAt);
+            if (!Number.isFinite(ts)) continue;
+            const dayKey = formatDay(new Date(ts));
+            if (dayKey === todayKey && log.status === "succeeded") {
+                todaySucceeded += 1;
+            }
+            if (ts < fromMs || ts > toMs) continue;
+
+            totalRequests += 1;
+            if (log.kind === "text") textCount += 1;
+            else if (log.kind === "video") videoCount += 1;
+            else imageCount += 1;
+
+            if (log.status === "succeeded") succeededCount += 1;
+            if (log.status === "failed") failedCount += 1;
+
+            const bucket = dailyMap.get(dayKey);
+            if (bucket) {
+                bucket.total += 1;
+                if (log.status === "succeeded") bucket.succeeded += 1;
+                if (log.status === "failed") bucket.failed += 1;
+            }
+
+            const modelKey = `${log.kind}::${log.provider}::${log.model}`;
+            let stat = modelMap.get(modelKey);
+            if (!stat) {
+                stat = {
+                    kind: log.kind,
+                    provider: log.provider,
+                    providerLabel: log.providerLabel,
+                    model: log.model,
+                    total: 0,
+                    succeeded: 0,
+                    failed: 0,
+                    latencySum: 0,
+                    latencyCount: 0,
+                };
+                modelMap.set(modelKey, stat);
+            }
+            stat.total += 1;
+            if (log.status === "succeeded") stat.succeeded += 1;
+            if (log.status === "failed") stat.failed += 1;
+            if (log.durationMs > 0 && (log.status === "succeeded" || log.status === "failed")) {
+                stat.latencySum += log.durationMs;
+                stat.latencyCount += 1;
+            }
+        }
+
+        const completedCount = succeededCount + failedCount;
+        const successRate = completedCount > 0 ? Math.round((succeededCount / completedCount) * 1000) / 10 : 0;
+        const { enabledChannels, totalChannels } = this.getChannelCounts();
+
+        const modelStats = [...modelMap.values()]
+            .sort((a, b) => b.total - a.total)
+            .map((item) => ({
+                kind: item.kind,
+                provider: item.provider,
+                providerLabel: item.providerLabel,
+                model: item.model,
+                total: item.total,
+                succeeded: item.succeeded,
+                failed: item.failed,
+                avgLatencyMs: item.latencyCount > 0 ? Math.round(item.latencySum / item.latencyCount) : 0,
+            }));
+
+        return {
+            range: {
+                days,
+                from: formatDay(startDate),
+                to: formatDay(endDate),
+            },
+            kpis: {
+                totalRequests,
+                succeededCount,
+                failedCount,
+                activeCount: concurrency.running,
+                queuedCount: concurrency.queued,
+                successRate,
+                textCount,
+                imageCount,
+                videoCount,
+            },
+            runtime: {
+                mode: "standalone",
+                version: appVersion,
+                nodeVersion: process.version,
+                uptimeSec: Math.floor(process.uptime()),
+                memoryRssMb: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
+                concurrencyLimit: concurrency.limit,
+                runningJobs: concurrency.running,
+                queuedJobs: concurrency.queued,
+                enabledChannels,
+                totalChannels,
+                todaySucceeded,
+                health: "healthy",
+            },
+            dailyTrend: [...dailyMap.values()],
+            modelStats,
+        };
+    }
+}

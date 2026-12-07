@@ -11,13 +11,16 @@ import { Shimmer } from "@workbench/components/ai-elements/shimmer";
 import { Tool, ToolHeader } from "@workbench/components/ai-elements/tool";
 
 import { ModelPicker } from "@workbench/components/model-picker";
+import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { getAgentUsage } from "@workbench/lib/agent/agent-chat-usage";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
-import { findGroupModel, useConfigStore } from "@workbench/stores/use-config-store";
+import { findGroupModel, getModelConfigIssue, useConfigStore } from "@workbench/stores/use-config-store";
 import { useAgentStore } from "@workbench/stores/use-agent-store";
 import { holdChatDraft, useAgentChatStore, type ChatSubmission } from "@workbench/stores/use-agent-chat-store";
 import { createChatSubmission, sendAgentMessage } from "@workbench/services/api/agent-chat";
+import { gatewayId, gatewayMember } from "@workbench/services/tuhui";
+import { toast } from "sonner";
 import { AgentChatSettings } from "./agent-chat-settings";
 import { AgentChatImages } from "./agent-chat-images";
 import { useAgentImages } from "./use-agent-images";
@@ -79,9 +82,27 @@ export function AgentChat() {
         setPrompt("");
     }, [projectId, draftThread]);
 
+    const openTextChannelConfig = (shouldPromptContinue: boolean) => {
+        const currentConfig = useConfigStore.getState().config;
+        const issue = getModelConfigIssue(currentConfig, currentConfig.textModel);
+        useConfigStore.getState().openConfigDialog(shouldPromptContinue, "builtin:channels", currentConfig.textModel || undefined);
+        const customChannel = currentConfig.channels.find((channel) => channel.id !== gatewayId);
+        if (customChannel && !issue?.channelId) {
+            useConfigStore.setState({ configSelection: { tab: "builtin:channels", channelId: customChannel.id, groupId: customChannel.groups[0]?.id } });
+        }
+        if (gatewayMember && !currentConfig.textModel) {
+            toast.info("图绘网关仅提供图片模型，使用画布助手请先在渠道设置中添加支持文本模型的自定义渠道。", workbenchMessageOptions.info);
+        }
+    };
+
     const send = () => {
         const history = useAgentChatStore.getState();
         if ((!prompt && !images.length) || busy || adding || !ready || history.run || history.receiving.has(threadId) || history.deletions.has(threadId) || history.activeThreadIds[projectId] !== threadId) return;
+        const currentConfig = useConfigStore.getState().config;
+        if (getModelConfigIssue(currentConfig, currentConfig.textModel)) {
+            openTextChannelConfig(true);
+            return;
+        }
         const batch = capture();
         if (!batch) return;
         const previous = pending.current;
@@ -173,7 +194,7 @@ export function AgentChat() {
                         <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(event) => { void addImages(Array.from(event.target.files!)); event.target.value = ""; }} />
                         <Button type="button" variant="ghost" size="icon-sm" className="agent-panel-action" aria-label="添加参考图" title="添加参考图，也可粘贴或拖入" disabled={busy || threadLocked || adding || !ready || storageError} onClick={() => fileRef.current?.click()}><ImagePlus className="size-4" /></Button>
                         <AgentChatSettings />
-                        <div className="min-w-0 flex-1"><ModelPicker config={config} capability="text" value={config.textModel} onChange={(model) => updateConfig("textModel", model)} className="!min-w-0 !border-0 !px-1 !shadow-none" /></div>
+                        <div className="min-w-0 flex-1"><ModelPicker config={config} capability="text" value={config.textModel} onChange={(model) => updateConfig("textModel", model)} onMissingConfig={() => openTextChannelConfig(false)} className="!min-w-0 !border-0 !px-1 !shadow-none" /></div>
                         <Button key={actionKey} type="button" variant="ghost" size="icon-sm" className="agent-panel-action" aria-label={saving ? "取消发送" : localRun ? "停止回复" : saveError && pending.current ? "重试发送" : "发送消息"} disabled={!localRun && (busy || (!prompt && !images.length) || adding || !ready || threadLocked)} onClick={localRun ? () => {
                             const history = useAgentChatStore.getState();
                             if (history.run === localRun && history.activeThreadIds[projectId] === threadId && useAgentStore.getState().canvasContext?.snapshot.projectId === projectId) localRun.controller.abort();

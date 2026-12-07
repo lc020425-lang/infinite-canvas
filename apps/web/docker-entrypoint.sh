@@ -15,11 +15,19 @@ GA4_ID=$(sanitize_id "${ANALYTICS_GA4_ID:-}")
 BAIDU_ID=$(sanitize_id "${ANALYTICS_BAIDU_ID:-}")
 GATEWAY=0
 if [ -n "${TUHUI_API_ORIGIN:-}" ]; then
-    if ! printf '%s\n' "$TUHUI_API_ORIGIN" | grep -Eq '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
+    if ! printf '%s\n' "$TUHUI_API_ORIGIN" | grep -Eq '^https?://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\])(:[0-9]+)?$'; then
         echo 'TUHUI_API_ORIGIN 需要 http(s)://主机[:端口]' >&2
         exit 1
     fi
-    sed "s|__TUHUI_ORIGIN__|$TUHUI_API_ORIGIN|g" /etc/nginx/tuhui.conf.template > /etc/nginx/conf.d/tuhui-routes.inc
+    TUHUI_HOST=$(printf '%s' "$TUHUI_API_ORIGIN" | sed -E 's|^https?://||')
+    RESOLVERS=$(awk '$1 == "nameserver" && $2 != "" { if ($2 ~ /:/) printf "[%s] ", $2; else printf "%s ", $2 }' /etc/resolv.conf 2>/dev/null | sed 's/[[:space:]]*$//')
+    if [ -z "$RESOLVERS" ]; then
+        RESOLVERS="127.0.0.11"
+    fi
+    sed -e "s|__TUHUI_ORIGIN__|$TUHUI_API_ORIGIN|g" \
+        -e "s|__TUHUI_HOST__|$TUHUI_HOST|g" \
+        -e "s|__TUHUI_RESOLVER__|$RESOLVERS|g" \
+        /etc/nginx/tuhui.conf.template > /etc/nginx/conf.d/tuhui-routes.inc
     GATEWAY=1
 else
     : > /etc/nginx/conf.d/tuhui-routes.inc

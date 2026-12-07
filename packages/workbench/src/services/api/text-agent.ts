@@ -1,3 +1,4 @@
+import { createParser } from "eventsource-parser";
 import { network } from "@workbench/services/network/runtime";
 import { ToolLoopAgent, wrapLanguageModel, type ModelMessage } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
@@ -8,6 +9,7 @@ import { models } from "./models/runtime";
 import { modelCallMiddleware } from "./models/observe-text";
 import type { TextAgentProtocol } from "@infinite-canvas/shared/model-execution";
 import { isChatImageKey } from "@infinite-canvas/shared/chat";
+import { gatewayBase, gatewayGroup } from "@workbench/services/tuhui";
 import type { RunPluginArgs } from "./model-plugin";
 import { compactAgentContext } from "./agent-context";
 import { getImageBlob } from "@workbench/services/image-storage";
@@ -40,33 +42,30 @@ function forwardReasoning(response: Response, onDelta: (text: string) => void) {
     void (async () => {
         const reader = monitor.getReader();
         const decoder = new TextDecoder();
-        let buffer = "";
+        const parser = createParser({
+            onEvent: ({ data }) => {
+                const payload = data.trim();
+                if (!payload || payload === "[DONE]") return;
+                try {
+                    const event = JSON.parse(payload) as { type?: unknown; delta?: unknown };
+                    // DeepSeek 的 Responses 用 response.reasoning_text.delta 返回思考正文，AI SDK 只处理摘要事件，会丢掉它。
+                    const text = event.type === "response.reasoning_text.delta" && typeof event.delta === "string" ? event.delta : reasoningText(event);
+                    if (text) onDelta(text);
+                } catch { /* 忽略非 JSON 心跳 */ }
+            },
+        });
         try {
             while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
-                buffer += decoder.decode(value, { stream: true });
-                let index = buffer.indexOf("\n\n");
-                while (index >= 0) {
-                    const event = buffer.slice(0, index);
-                    buffer = buffer.slice(index + 2);
-                    for (const line of event.split("\n")) {
-                        if (!line.startsWith("data:")) continue;
-                        const payload = line.slice(5).trim();
-                        if (!payload || payload === "[DONE]") continue;
-                        try {
-                            const event = JSON.parse(payload) as { type?: unknown; delta?: unknown };
-                            // DeepSeek 的 Responses 用 response.reasoning_text.delta 返回思考正文，AI SDK 只处理摘要事件，会丢掉它。
-                            const text = event.type === "response.reasoning_text.delta" && typeof event.delta === "string" ? event.delta : reasoningText(event);
-                            if (text) onDelta(text);
-                        } catch { /* 忽略非 JSON 心跳 */ }
-                    }
-                    index = buffer.indexOf("\n\n");
-                }
+                parser.feed(decoder.decode(value, { stream: true }));
             }
+            parser.feed(decoder.decode());
+            parser.reset({ consume: true });
         } catch (error) {
             if (!(error instanceof DOMException && error.name === "AbortError")) console.error("[text-agent] reasoning stream", error);
         } finally {
+            await reader.cancel().catch(() => undefined);
             reader.releaseLock();
         }
     })();
@@ -78,11 +77,16 @@ function forwardReasoning(response: Response, onDelta: (text: string) => void) {
  */
 export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginArgs, settings: TextAgentSettings = {}): Promise<TextAgentResult> {
     const { config, signal } = args;
-    const address = new URL(config.baseUrl);
+    const groupId = config.groupId ?? "";
+    const managed = Boolean(groupId && gatewayGroup(groupId));
+    const baseInput = managed
+        ? `${gatewayBase()}/api/text/proxy/${encodeURIComponent(groupId.slice("tuhui:".length))}`
+        : config.baseUrl;
+    const address = new URL(baseInput);
     const version = protocol === "gemini" ? "v1beta" : "v1";
     if (!/\/v1(?:beta)?\/?$/.test(address.pathname)) address.pathname += `${address.pathname.endsWith("/") ? "" : "/"}${version}`;
     const options = {
-        apiKey: config.apiKey,
+        apiKey: managed ? "gateway" : config.apiKey,
         baseURL: address.href.replace(/\/$/, ""),
         fetch: async (url: RequestInfo | URL, init?: RequestInit) => {
             const response = await models.fetchText(config, protocol, String(url), init);

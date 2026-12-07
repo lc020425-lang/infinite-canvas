@@ -13,11 +13,18 @@ export async function fetchChannelModels(baseUrl: string, apiKey: string, format
             headers: format === "gemini" ? { "x-goog-api-key": apiKey, "Content-Type": "application/json" } : { Authorization: `Bearer ${apiKey}` },
             signal,
         });
+        const contentType = String(response.headers?.["content-type"] ?? "").toLowerCase();
+        if (!response.data || typeof response.data !== "object" || contentType.includes("text/html")) {
+            throw new ModelExecutionError("MODEL_LIST_FAILED");
+        }
         if (response.data.error) throw new axios.AxiosError("Model list failed", undefined, response.config, response.request, response);
-        const names = format === "gemini" ? (response.data.models || []).map((item: { name?: string }) => item.name?.replace(/^models\//, "")) : (response.data.data || []).map((item: { id?: string }) => item.id);
+        const list = format === "gemini" ? response.data.models : response.data.data;
+        if (!Array.isArray(list)) throw new ModelExecutionError("MODEL_LIST_FAILED");
+        const names = format === "gemini" ? list.map((item: { name?: string }) => item.name?.replace(/^models\//, "")) : list.map((item: { id?: string }) => item.id);
         return names.filter((name: string | undefined): name is string => Boolean(name)).sort((a: string, b: string) => a.localeCompare(b));
     } catch (error) {
         signal?.throwIfAborted();
+        if (error instanceof ModelExecutionError) throw error;
         if (axios.isCancel(error)) throw error;
         if (axios.isAxiosError(error)) {
             const status = error.response?.status;

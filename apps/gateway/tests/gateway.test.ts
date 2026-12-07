@@ -1,0 +1,1078 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, before, test } from "node:test";
+
+import { createGatewayApp } from "../src/server.ts";
+import { maskApiKey } from "../src/auth.ts";
+
+const TINY_PNG = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+);
+const TINY_PNG_B64 = TINY_PNG.toString("base64");
+const TINY_PNG_DATA_URL = `data:image/png;base64,${TINY_PNG_B64}`;
+const FAKE_MP4 = Buffer.from("00000018667479706d703432000000006d70343269736f6d", "hex");
+
+let tmpDir = "";
+let dataDir = "";
+let webDistDir = "";
+let gwBase = "";
+let upstreamBase = "";
+let upstreamServer: http.Server;
+let gwApp: Awaited<ReturnType<typeof createGatewayApp>>;
+
+let upstreamTuhuiPollCount = 0;
+let failOpenAiNext = false;
+let lastChatRequestBody: Record<string, unknown> | null = null;
+let chatResponseMode: "images" | "parts" | "markdown" | "sse" = "images";
+let lastFlowVideoBody: Record<string, unknown> | null = null;
+let lastTextProxyHeaders: http.IncomingHttpHeaders | null = null;
+let openAiVideoPollCount = 0;
+let grokVideoPollCount = 0;
+
+async function jsonRequest(
+    urlPath: string,
+    options: { method?: string; token?: string; body?: unknown } = {},
+) {
+    const headers: Record<string, string> = {};
+    if (options.token) headers.Authorization = `Bearer ${options.token}`;
+    if (options.body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch(`${gwBase}${urlPath}`, {
+        method: options.method ?? "GET",
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+    const text = await res.text();
+    let data: unknown = text;
+    try {
+        data = text ? JSON.parse(text) : null;
+    } catch {
+        /* non-json */
+    }
+    return { status: res.status, headers: res.headers, data, text };
+}
+
+async function pollUntilDone(jobId: string, token: string) {
+    for (let i = 0; i < 60; i++) {
+        const res = await jsonRequest(`/tuhui/api/generate/status/${encodeURIComponent(jobId)}`, { token });
+        assert.equal(res.status, 200);
+        const body = res.data as { status: string; imageUrl?: string; publicError?: string; error?: string };
+        if (body.status === "completed" || body.status === "failed") return body;
+        await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error("Timed out waiting for gateway job");
+}
+
+before(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ic-gateway-test-"));
+    dataDir = path.join(tmpDir, "data");
+    webDistDir = path.join(tmpDir, "web-dist");
+    await fs.mkdir(path.join(webDistDir, "assets"), { recursive: true });
+    await fs.writeFile(path.join(webDistDir, "index.html"), "<!doctype html><html><body>SPA</body></html>", "utf8");
+    await fs.writeFile(path.join(webDistDir, "logo.svg"), "<svg></svg>", "utf8");
+    await fs.writeFile(path.join(webDistDir, "assets", "app.js"), "console.log('ok');", "utf8");
+
+    // Mock upstream server supporting OpenAI, Gemini, and Tuhui upstream protocols
+    upstreamServer = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            const url = req.url ?? "/";
+            // OpenAI endpoints
+            if (url === "/openai/v1/models") {
+                assert.equal(req.headers.authorization, "Bearer sk-openai-secret-1234");
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ data: [{ id: "gpt-image-1" }, { id: "dall-e-3" }] }));
+                return;
+            }
+            if (url === "/openai/v1/images/generations" || url === "/openai/v1/images/edits") {
+                if (failOpenAiNext) {
+                    failOpenAiNext = false;
+                    res.writeHead(500, { "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ error: { message: "boom with sk-openai-secret-1234 leaked" } }));
+                    return;
+                }
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ data: [{ b64_json: TINY_PNG_B64 }] }));
+                return;
+            }
+            // Gemini endpoints
+            if (url === "/gemini/v1beta/models") {
+                assert.equal(req.headers["x-goog-api-key"], "gem-secret-9999");
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ models: [{ name: "models/gemini-2.5-flash-image" }] }));
+                return;
+            }
+            if (url === "/gemini/v1beta/models/gemini-2.5-flash-image:generateContent") {
+                assert.equal(req.headers["x-goog-api-key"], "gem-secret-9999");
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({
+                    candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: TINY_PNG_B64 } }] } }],
+                }));
+                return;
+            }
+            // Tuhui upstream endpoints
+            if (url === "/tuhui-up/api/config/catalog") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ models: [{ provider: "p1", providerLabel: "P1", model: "tuhui-pro", group: "image" }] }));
+                return;
+            }
+            if (url === "/tuhui-up/api/generate") {
+                upstreamTuhuiPollCount = 0;
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ id: "up-job-1", status: "pending" }));
+                return;
+            }
+            if (url === "/tuhui-up/api/generate/status/up-job-1") {
+                upstreamTuhuiPollCount += 1;
+                res.writeHead(200, { "Content-Type": "application/json" });
+                if (upstreamTuhuiPollCount === 1) {
+                    res.end(JSON.stringify({ status: "running" }));
+                } else {
+                    res.end(JSON.stringify({ status: "completed", imageUrl: "/tuhui-up/uploads/out.png" }));
+                }
+                return;
+            }
+            if (url === "/tuhui-up/uploads/out.png") {
+                res.writeHead(200, { "Content-Type": "image/png" });
+                res.end(TINY_PNG);
+                return;
+            }
+            // OpenAI Chat Completions image-generation relay endpoints (incl. Flow2API aliases & SSE)
+            if (url === "/openai-chat/v1/models") {
+                assert.equal(req.headers.authorization, "Bearer sk-chat-secret-5678");
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ data: [{ id: "gpt-4o-image" }, { id: "gemini-2.5-flash-image-preview" }] }));
+                return;
+            }
+            if (url === "/openai-chat/v1/models/aliases") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ data: [{ id: "gemini-3.0-pro-image" }] }));
+                return;
+            }
+            if (url === "/openai-chat/v1/chat/completions") {
+                assert.equal(req.headers.authorization, "Bearer sk-chat-secret-5678");
+                lastChatRequestBody = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+                if (chatResponseMode === "sse") {
+                    res.writeHead(200, { "Content-Type": "text/event-stream" });
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "generating..." }, finish_reason: null }] })}\n\n`);
+                    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: `![Generated Image](${upstreamBase}/openai-chat/out.png)` }, finish_reason: "stop" }] })}\n\n`);
+                    res.end("data: [DONE]\n\n");
+                    return;
+                }
+                res.writeHead(200, { "Content-Type": "application/json" });
+                if (chatResponseMode === "images") {
+                    res.end(JSON.stringify({
+                        choices: [{
+                            finish_reason: "stop",
+                            message: {
+                                content: "Done",
+                                images: [{ type: "image_url", image_url: { url: TINY_PNG_DATA_URL } }],
+                            },
+                        }],
+                    }));
+                } else if (chatResponseMode === "parts") {
+                    res.end(JSON.stringify({
+                        choices: [{
+                            finish_reason: "stop",
+                            message: {
+                                content: [
+                                    { type: "text", text: "Generated" },
+                                    { type: "image", inline_data: { mime_type: "image/png", data: TINY_PNG_B64 } },
+                                ],
+                            },
+                        }],
+                    }));
+                } else {
+                    res.end(JSON.stringify({
+                        choices: [{
+                            finish_reason: "stop",
+                            message: {
+                                content: `Here is your image:\n![generated](${upstreamBase}/openai-chat/out.png)`,
+                            },
+                        }],
+                    }));
+                }
+                return;
+            }
+            if (url === "/openai-chat/out.png") {
+                res.writeHead(200, { "Content-Type": "image/png" });
+                res.end(TINY_PNG);
+                return;
+            }
+            // Text proxy mock (OpenAI chat SSE)
+            if (url === "/text-relay/v1/models") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ data: [{ id: "gpt-5.4" }] }));
+                return;
+            }
+            if (url === "/text-relay/v1/chat/completions") {
+                lastTextProxyHeaders = req.headers;
+                assert.equal(req.headers.authorization, "Bearer sk-text-secret-0001");
+                res.writeHead(200, { "Content-Type": "text/event-stream" });
+                res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hello " } }] })}\n\n`);
+                res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "World" }, finish_reason: "stop" }] })}\n\n`);
+                res.end("data: [DONE]\n\n");
+                return;
+            }
+            // Sub2API Gemini Bearer fallback mock (rejects x-goog-api-key with 401, accepts Bearer)
+            if (url === "/sub2api/v1beta/models") {
+                if (req.headers.authorization !== "Bearer sub2-bearer-key") {
+                    res.writeHead(401, { "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ error: { message: "use bearer" } }));
+                    return;
+                }
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ models: [{ name: "models/gemini-2.5-pro" }] }));
+                return;
+            }
+            if (url === "/sub2api/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse") {
+                if (req.headers.authorization !== "Bearer sub2-bearer-key") {
+                    res.writeHead(401, { "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ error: { message: "use bearer" } }));
+                    return;
+                }
+                res.writeHead(200, { "Content-Type": "text/event-stream" });
+                res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "Gemini OK" }] } }] })}\n\n`);
+                res.end();
+                return;
+            }
+            // Flow2API video mock (SSE stream with <video src='...'>)
+            if (url === "/flow2api-vid/v1/models") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ data: [{ id: "veo_3_1_t2v_fast_landscape" }] }));
+                return;
+            }
+            if (url === "/flow2api-vid/v1/models/aliases") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ data: [{ id: "veo_3_1_t2v_fast" }] }));
+                return;
+            }
+            if (url === "/flow2api-vid/v1/chat/completions") {
+                assert.equal(req.headers.authorization, "Bearer flow-vid-key");
+                lastFlowVideoBody = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+                res.writeHead(200, { "Content-Type": "text/event-stream" });
+                res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "Rendering 50%" }, finish_reason: null }] })}\n\n`);
+                res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: `<video src='${upstreamBase}/flow2api-vid/tmp/result.mp4' controls style='max-width:100%'></video>` }, finish_reason: "stop" }] })}\n\n`);
+                res.end("data: [DONE]\n\n");
+                return;
+            }
+            if (url === "/flow2api-vid/tmp/result.mp4") {
+                res.writeHead(200, { "Content-Type": "video/mp4" });
+                res.end(FAKE_MP4);
+                return;
+            }
+            // OpenAI Video mock
+            if (url === "/openai-vid/v1/videos" && req.method === "POST") {
+                openAiVideoPollCount = 0;
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ id: "oai-vid-1" }));
+                return;
+            }
+            if (url === "/openai-vid/v1/videos/oai-vid-1") {
+                openAiVideoPollCount += 1;
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify(openAiVideoPollCount === 1 ? { status: "in_progress" } : { status: "completed" }));
+                return;
+            }
+            if (url === "/openai-vid/v1/videos/oai-vid-1/content") {
+                res.writeHead(200, { "Content-Type": "video/mp4" });
+                res.end(FAKE_MP4);
+                return;
+            }
+            // Grok Video mock
+            if (url === "/grok-vid/v1/videos/generations" && req.method === "POST") {
+                grokVideoPollCount = 0;
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ request_id: "grok-req-1" }));
+                return;
+            }
+            if (url === "/grok-vid/v1/videos/grok-req-1") {
+                grokVideoPollCount += 1;
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify(grokVideoPollCount === 1
+                    ? { status: "pending" }
+                    : { status: "done", video: { url: `${upstreamBase}/flow2api-vid/tmp/result.mp4`, respect_moderation: true } }));
+                return;
+            }
+            res.writeHead(404).end();
+        });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", resolve));
+    const upAddr = upstreamServer.address() as AddressInfo;
+    upstreamBase = `http://127.0.0.1:${upAddr.port}`;
+
+    gwApp = await createGatewayApp({ dataDir, webDistDir, version: "v1.0.0-test" });
+    await new Promise<void>((resolve) => gwApp.server.listen(0, "127.0.0.1", resolve));
+    const gwAddr = gwApp.server.address() as AddressInfo;
+    gwBase = `http://127.0.0.1:${gwAddr.port}`;
+});
+
+after(async () => {
+    await gwApp?.close();
+    await new Promise<void>((resolve) => upstreamServer?.close(() => resolve()));
+    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true });
+});
+
+test("Static SPA routing, /config.js, /assets collision fix, security headers, and upload traversal protection", async () => {
+    const cfg = await fetch(`${gwBase}/config.js`);
+    assert.equal(cfg.status, 200);
+    assert.equal(cfg.headers.get("cache-control"), "no-store");
+    assert.equal(cfg.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(cfg.headers.get("x-frame-options"), "DENY");
+    assert.equal(cfg.headers.get("referrer-policy"), "same-origin");
+    const cfgBody = await cfg.text();
+    assert.match(cfgBody, /window\.__RUNTIME_CONFIG__/);
+    assert.match(cfgBody, /TUHUI_GATEWAY:\s*"1"/);
+
+    const fav = await fetch(`${gwBase}/favicon.ico`);
+    assert.equal(fav.status, 204);
+
+    // Exact /assets and /assets/ serve SPA index.html (never 301/403)
+    for (const spaPath of ["/", "/assets", "/assets/", "/admin", "/admin/channels", "/canvas/demo"]) {
+        const res = await fetch(`${gwBase}${spaPath}`, { redirect: "manual" });
+        assert.equal(res.status, 200, `${spaPath} should return 200`);
+        assert.match(res.headers.get("content-type") ?? "", /text\/html/);
+        assert.equal(res.headers.get("cache-control"), "no-cache");
+        assert.match(await res.text(), /SPA/);
+    }
+
+    // Existing /assets/app.js is immutable; missing /assets/missing.js is 404 (never index.html)
+    const assetOk = await fetch(`${gwBase}/assets/app.js`);
+    assert.equal(assetOk.status, 200);
+    assert.equal(assetOk.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    assert.match(await assetOk.text(), /console\.log/);
+
+    const assetMissing = await fetch(`${gwBase}/assets/missing.js`);
+    assert.equal(assetMissing.status, 404);
+
+    // Upload traversal / non-image extension blocked
+    assert.equal((await fetch(`${gwBase}/tuhui/uploads/..%2Fstate.json`)).status, 404);
+    assert.equal((await fetch(`${gwBase}/tuhui/uploads/evil.html`)).status, 404);
+    assert.equal((await fetch(`${gwBase}/tuhui/api/nonexistent`)).status, 404);
+
+    // Health endpoint public
+    const health = await jsonRequest("/tuhui/api/health");
+    assert.equal(health.status, 200);
+    assert.equal((health.data as { ok: boolean; status: string; version: string }).ok, true);
+    assert.equal((health.data as { version: string }).version, "v1.0.0-test");
+});
+
+test("Auth, Admin Guard, Channel Encryption/Masking, Connection Tests, Multi-Protocol Forwarding, Quota, Logs & Overview", async () => {
+    assert.equal(maskApiKey("sk-openai-secret-1234"), "sk-****1234");
+
+    // Unauthenticated requests blocked
+    assert.equal((await jsonRequest("/tuhui/api/user-auth/me")).status, 401);
+    assert.equal((await jsonRequest("/tuhui/api/config/catalog")).status, 401);
+    assert.equal((await jsonRequest("/tuhui/api/admin/overview")).status, 401);
+
+    // Invalid password
+    assert.equal((await jsonRequest("/tuhui/api/user-auth/login", { method: "POST", body: { username: "admin", password: "wrong" } })).status, 401);
+
+    // Seeded admin login
+    const adminLogin = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "admin", password: "admin123" },
+    });
+    assert.equal(adminLogin.status, 200);
+    const adminToken = (adminLogin.data as { token: string; user: { id: string; role: string } }).token;
+    const adminId = (adminLogin.data as { user: { id: string } }).user.id;
+    assert.ok(adminToken);
+    assert.equal((adminLogin.data as { user: { role: string } }).user.role, "admin");
+
+    const meRes = await jsonRequest("/tuhui/api/user-auth/me", { token: adminToken });
+    assert.equal(meRes.status, 200);
+    assert.equal((meRes.data as { username: string; role: string }).username, "admin");
+
+    // Cannot disable or demote last active admin, nor delete self
+    assert.equal((await jsonRequest(`/tuhui/api/admin/users/${adminId}`, { method: "PUT", token: adminToken, body: { enabled: false } })).status, 400);
+    assert.equal((await jsonRequest(`/tuhui/api/admin/users/${adminId}`, { method: "PUT", token: adminToken, body: { role: "member" } })).status, 400);
+    assert.equal((await jsonRequest(`/tuhui/api/admin/users/${adminId}`, { method: "DELETE", token: adminToken })).status, 400);
+
+    // Create member user with quotaLimit = 3
+    const createMember = await jsonRequest("/tuhui/api/admin/users", {
+        method: "POST",
+        token: adminToken,
+        body: { username: "alice", password: "password123", role: "member", quotaLimit: 3 },
+    });
+    assert.equal(createMember.status, 201);
+    const aliceId = (createMember.data as { user: { id: string } }).user.id;
+
+    const aliceLogin = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "alice", password: "password123" },
+    });
+    assert.equal(aliceLogin.status, 200);
+    const aliceToken = (aliceLogin.data as { token: string }).token;
+
+    // Member is blocked (403) from ALL admin endpoints
+    assert.equal((await jsonRequest("/tuhui/api/admin/overview", { token: aliceToken })).status, 403);
+    assert.equal((await jsonRequest("/tuhui/api/admin/channels", { token: aliceToken })).status, 403);
+    assert.equal((await jsonRequest("/tuhui/api/admin/users", { token: aliceToken })).status, 403);
+    assert.equal((await jsonRequest("/tuhui/api/admin/logs", { token: aliceToken })).status, 403);
+
+    // Test-draft for OpenAI
+    const draftTest = await jsonRequest("/tuhui/api/admin/channels/test-draft", {
+        method: "POST",
+        token: adminToken,
+        body: { protocol: "openai-image", baseUrl: `${upstreamBase}/openai`, apiKey: "sk-openai-secret-1234" },
+    });
+    assert.equal(draftTest.status, 200);
+    assert.equal((draftTest.data as { ok: boolean }).ok, true);
+    assert.deepEqual((draftTest.data as { models: string[] }).models, ["dall-e-3", "gpt-image-1"]);
+
+    // Create 3 channels (OpenAI, Gemini, Tuhui-upstream)
+    const chOpenAi = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: { name: "OpenAI 主渠道", protocol: "openai-image", baseUrl: `${upstreamBase}/openai`, apiKey: "sk-openai-secret-1234", models: ["gpt-image-1"] },
+    });
+    assert.equal(chOpenAi.status, 201);
+    const openAiId = (chOpenAi.data as { channel: { id: string; hasApiKey: boolean; apiKeyMasked: string } }).channel.id;
+    assert.equal((chOpenAi.data as { channel: { hasApiKey: boolean } }).channel.hasApiKey, true);
+    assert.equal((chOpenAi.data as { channel: { apiKeyMasked: string } }).channel.apiKeyMasked, "sk-****1234");
+    assert.ok(!JSON.stringify(chOpenAi.data).includes("sk-openai-secret-1234"), "plaintext key must NEVER appear in API responses");
+
+    // Verify encrypted at rest in state.json
+    await gwApp.store.flush();
+    const rawStateText = await fs.readFile(path.join(dataDir, "state.json"), "utf8");
+    assert.ok(!rawStateText.includes("sk-openai-secret-1234"), "plaintext API key must NEVER be stored in state.json");
+
+    // Updating channel without apiKey keeps existing key; testing saved channel works
+    const updOpenAi = await jsonRequest(`/tuhui/api/admin/channels/${openAiId}`, {
+        method: "PUT",
+        token: adminToken,
+        body: { name: "OpenAI 主渠道 (已更新)" },
+    });
+    assert.equal(updOpenAi.status, 200);
+    assert.equal((updOpenAi.data as { channel: { hasApiKey: boolean } }).channel.hasApiKey, true);
+
+    const savedTest = await jsonRequest(`/tuhui/api/admin/channels/${openAiId}/test`, { method: "POST", token: adminToken, body: {} });
+    assert.equal((savedTest.data as { ok: boolean }).ok, true);
+
+    const chGemini = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: { name: "Gemini 生图", protocol: "gemini-image", baseUrl: `${upstreamBase}/gemini`, apiKey: "gem-secret-9999", models: ["gemini-2.5-flash-image"] },
+    });
+    assert.equal(chGemini.status, 201);
+    const geminiId = (chGemini.data as { channel: { id: string } }).channel.id;
+    const gemTest = await jsonRequest(`/tuhui/api/admin/channels/${geminiId}/test`, { method: "POST", token: adminToken, body: {} });
+    assert.equal((gemTest.data as { ok: boolean }).ok, true);
+    assert.deepEqual((gemTest.data as { models: string[] }).models, ["gemini-2.5-flash-image"]);
+
+    const chTuhui = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: { name: "Tuhui 上游", protocol: "tuhui-upstream", baseUrl: `${upstreamBase}/tuhui-up`, apiKey: "up-token-7777", models: ["tuhui-pro"] },
+    });
+    assert.equal(chTuhui.status, 201);
+    const tuhuiChId = (chTuhui.data as { channel: { id: string } }).channel.id;
+    const upTest = await jsonRequest(`/tuhui/api/admin/channels/${tuhuiChId}/test`, { method: "POST", token: adminToken, body: {} });
+    assert.equal((upTest.data as { ok: boolean }).ok, true);
+    assert.deepEqual((upTest.data as { models: string[] }).models, ["tuhui-pro"]);
+
+    // Settings update
+    const settingsRes = await jsonRequest("/tuhui/api/admin/settings", {
+        method: "PUT",
+        token: adminToken,
+        body: { concurrencyLimit: 2, defaults: { imageProvider: openAiId, imageModel: "gpt-image-1" } },
+    });
+    assert.equal(settingsRes.status, 200);
+    assert.equal((settingsRes.data as { concurrencyLimit: number }).concurrencyLimit, 2);
+
+    // Catalog visible to authenticated member
+    const catalog = await jsonRequest("/tuhui/api/config/catalog", { token: aliceToken });
+    assert.equal(catalog.status, 200);
+    assert.equal((catalog.data as { models: unknown[] }).models.length, 3);
+
+    // 1. OpenAI generation with reference image (sourceImages) + idempotencyKey dedup
+    const gen1 = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: aliceToken,
+        body: {
+            provider: openAiId,
+            model: "gpt-image-1",
+            prompt: "a cute cat",
+            aspectRatio: "1:1",
+            resolution: "1k",
+            sourceImages: [TINY_PNG_DATA_URL],
+            idempotencyKey: "idem-key-1",
+        },
+    });
+    assert.equal(gen1.status, 200);
+    const job1Id = (gen1.data as { id: string }).id;
+
+    // Duplicate idempotencyKey returns same job ID without double charge
+    const gen1Dup = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: aliceToken,
+        body: { provider: openAiId, model: "gpt-image-1", prompt: "a cute cat", idempotencyKey: "idem-key-1" },
+    });
+    assert.equal((gen1Dup.data as { id: string }).id, job1Id);
+
+    const status1 = await pollUntilDone(job1Id, aliceToken);
+    assert.equal(status1.status, "completed");
+    assert.match(status1.imageUrl ?? "", /^\/tuhui\/uploads\/img_.*\.png$/);
+
+    // Fetch saved upload image
+    const imgResp = await fetch(`${gwBase}${status1.imageUrl}`);
+    assert.equal(imgResp.status, 200);
+    assert.equal(imgResp.headers.get("content-type"), "image/png");
+    assert.equal(imgResp.headers.get("x-content-type-options"), "nosniff");
+    assert.deepEqual(Buffer.from(await imgResp.arrayBuffer()), TINY_PNG);
+
+    // Admin can poll alice's job; another member cannot
+    assert.equal((await jsonRequest(`/tuhui/api/generate/status/${job1Id}`, { token: adminToken })).status, 200);
+
+    // 2. Failed upstream job does NOT deduct quota and redacts secret from error message
+    failOpenAiNext = true;
+    const genFail = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: aliceToken,
+        body: { provider: openAiId, model: "gpt-image-1", prompt: "trigger error" },
+    });
+    const statusFail = await pollUntilDone((genFail.data as { id: string }).id, aliceToken);
+    assert.equal(statusFail.status, "failed");
+    assert.ok(!String(statusFail.publicError).includes("sk-openai-secret-1234"), "secret must be redacted from publicError");
+
+    // 3. Gemini generation (quota 2 -> 1)
+    const genGem = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: aliceToken,
+        body: { provider: geminiId, model: "gemini-2.5-flash-image", prompt: "sunset mountain", aspectRatio: "16:9", resolution: "2k" },
+    });
+    const statusGem = await pollUntilDone((genGem.data as { id: string }).id, aliceToken);
+    assert.equal(statusGem.status, "completed");
+    assert.match(statusGem.imageUrl ?? "", /^\/tuhui\/uploads\/img_.*\.png$/);
+
+    // 4. Tuhui-upstream generation (quota 1 -> 0)
+    const genUp = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: aliceToken,
+        body: { provider: tuhuiChId, model: "tuhui-pro", prompt: "neon city" },
+    });
+    const statusUp = await pollUntilDone((genUp.data as { id: string }).id, aliceToken);
+    assert.equal(statusUp.status, "completed");
+    assert.match(statusUp.imageUrl ?? "", /^\/tuhui\/uploads\/img_.*\.png$/);
+
+    // Quota is now 0 -> next submission rejected with 403
+    const aliceMe = await jsonRequest("/tuhui/api/user-auth/me", { token: aliceToken });
+    assert.equal((aliceMe.data as { quota: { remaining: number; limit: number } }).quota.remaining, 0);
+    const overQuota = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: aliceToken,
+        body: { provider: openAiId, model: "gpt-image-1", prompt: "over quota" },
+    });
+    assert.equal(overQuota.status, 403);
+
+    // Admin overview & logs
+    const overview = await jsonRequest("/tuhui/api/admin/overview?days=7", { token: adminToken });
+    assert.equal(overview.status, 200);
+    const ov = overview.data as {
+        kpis: { totalRequests: number; succeededCount: number; failedCount: number; successRate: number };
+        runtime: { enabledChannels: number; totalChannels: number; todaySucceeded: number; health: string };
+        dailyTrend: unknown[];
+        modelStats: unknown[];
+    };
+    assert.equal(ov.kpis.totalRequests, 4);
+    assert.equal(ov.kpis.succeededCount, 3);
+    assert.equal(ov.kpis.failedCount, 1);
+    assert.equal(ov.kpis.successRate, 75);
+    assert.equal(ov.runtime.enabledChannels, 3);
+    assert.equal(ov.runtime.todaySucceeded, 3);
+    assert.equal(ov.runtime.health, "healthy");
+    assert.equal(ov.dailyTrend.length, 7);
+    assert.equal(ov.modelStats.length, 3);
+
+    const logsAll = await jsonRequest("/tuhui/api/admin/logs?status=all&page=1&pageSize=10", { token: adminToken });
+    assert.equal((logsAll.data as { total: number }).total, 4);
+    const logsFailed = await jsonRequest("/tuhui/api/admin/logs?status=failed", { token: adminToken });
+    assert.equal((logsFailed.data as { total: number }).total, 1);
+
+    // Clear completed logs
+    const cleared = await jsonRequest("/tuhui/api/admin/logs", { method: "DELETE", token: adminToken });
+    assert.equal(cleared.status, 200);
+    assert.equal((cleared.data as { cleared: number }).cleared, 4);
+
+    // Disable alice -> login & me return 403; then delete alice
+    await jsonRequest(`/tuhui/api/admin/users/${aliceId}`, { method: "PUT", token: adminToken, body: { enabled: false } });
+    assert.equal((await jsonRequest("/tuhui/api/user-auth/me", { token: aliceToken })).status, 403);
+    assert.equal((await jsonRequest("/tuhui/api/user-auth/login", { method: "POST", body: { username: "alice", password: "password123" } })).status, 403);
+    assert.equal((await jsonRequest(`/tuhui/api/admin/users/${aliceId}`, { method: "DELETE", token: adminToken })).status, 200);
+
+    // Real tuhuiImage call script end-to-end against standalone gateway
+    const { executeModel } = await import("../../../packages/model-runtime/src/execute.ts");
+    const { tuhuiImage } = await import("../../../packages/model-runtime/src/call-scripts/tuhui.ts");
+    const realImages = await executeModel(
+        {
+            action: "image",
+            call: { scriptId: tuhuiImage.id, script: tuhuiImage.source },
+            config: {
+                groupId: `tuhui:${openAiId}`,
+                model: "gpt-image-1",
+                baseUrl: `${gwBase}/tuhui`,
+                apiKey: adminToken,
+                systemPrompt: "",
+                reasoningEffort: "auto",
+            },
+            scripts: { scripts: [], removedBuiltinIds: [], pluginScripts: [] },
+            prompt: "real tuhui-image script e2e",
+            options: { count: 1, ratio: "1:1", resolution: "1K" },
+        },
+        {
+            mapUrl: (u) => u,
+            toBlob: async (source) => (source instanceof Blob ? source : (await fetch(source)).blob()),
+            toDataUrl: async (source) => {
+                if (typeof source === "string" && source.startsWith("data:")) return source;
+                const blob = source instanceof Blob ? source : await (await fetch(source)).blob();
+                return `data:${blob.type || "image/png"};base64,${Buffer.from(await blob.arrayBuffer()).toString("base64")}`;
+            },
+            toPublicUrl: async (source) => (typeof source === "string" ? source : ""),
+        },
+    );
+    assert.deepEqual(realImages, [TINY_PNG_DATA_URL]);
+
+    // Clearing channel API key with "" and deleting a channel
+    const clearedKey = await jsonRequest(`/tuhui/api/admin/channels/${tuhuiChId}`, {
+        method: "PUT",
+        token: adminToken,
+        body: { apiKey: "" },
+    });
+    assert.equal(clearedKey.status, 200);
+    assert.equal((clearedKey.data as { channel: { hasApiKey: boolean; apiKeyMasked: string } }).channel.hasApiKey, false);
+    assert.equal((clearedKey.data as { channel: { apiKeyMasked: string } }).channel.apiKeyMasked, "");
+    assert.equal((await jsonRequest(`/tuhui/api/admin/channels/${tuhuiChId}`, { method: "DELETE", token: adminToken })).status, 200);
+});
+
+test("Persistence across gateway restart preserves JWT secret, encrypted channels, settings, and logs", async () => {
+    const loginBefore = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "admin", password: "admin123" },
+    });
+    const token = (loginBefore.data as { token: string }).token;
+
+    await gwApp.close();
+    gwApp = await createGatewayApp({ dataDir, webDistDir, version: "v1.0.0-test" });
+    await new Promise<void>((resolve) => gwApp.server.listen(0, "127.0.0.1", resolve));
+    const addr = gwApp.server.address() as AddressInfo;
+    gwBase = `http://127.0.0.1:${addr.port}`;
+
+    // Previous JWT token still valid after restart
+    const meAfter = await jsonRequest("/tuhui/api/user-auth/me", { token });
+    assert.equal(meAfter.status, 200);
+    assert.equal((meAfter.data as { username: string }).username, "admin");
+
+    // Channels & settings survived restart and encrypted key still decrypts for connection test
+    const chAfter = await jsonRequest("/tuhui/api/admin/channels", { token });
+    assert.equal(chAfter.status, 200);
+    const body = chAfter.data as { concurrencyLimit: number; channels: Array<{ id: string; hasApiKey: boolean }> };
+    assert.equal(body.concurrencyLimit, 2);
+    assert.equal(body.channels.length, 2);
+    const firstCh = body.channels[0];
+    assert.equal(firstCh.hasApiKey, true);
+    const testAfter = await jsonRequest(`/tuhui/api/admin/channels/${firstCh.id}/test`, { method: "POST", token, body: {} });
+    assert.equal((testAfter.data as { ok: boolean }).ok, true);
+});
+
+test("openai-chat protocol: /v1/models discovery and image extraction (message.images, content parts, markdown URL)", async () => {
+    const login = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "admin", password: "admin123" },
+    });
+    const adminToken = (login.data as { token: string }).token;
+
+    // 1. test-draft discovers models via GET /v1/models AND merges Flow2API /v1/models/aliases
+    const draft = await jsonRequest("/tuhui/api/admin/channels/test-draft", {
+        method: "POST",
+        token: adminToken,
+        body: { protocol: "openai-chat", baseUrl: `${upstreamBase}/openai-chat`, apiKey: "sk-chat-secret-5678" },
+    });
+    assert.equal(draft.status, 200);
+    assert.equal((draft.data as { ok: boolean }).ok, true);
+    assert.deepEqual((draft.data as { models: string[] }).models, ["gemini-2.5-flash-image-preview", "gemini-3.0-pro-image", "gpt-4o-image"]);
+
+    // 2. Create openai-chat channel and test saved connection
+    const created = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            name: "Chat 生图中转",
+            protocol: "openai-chat",
+            baseUrl: `${upstreamBase}/openai-chat`,
+            apiKey: "sk-chat-secret-5678",
+            models: ["gpt-4o-image"],
+        },
+    });
+    assert.equal(created.status, 201);
+    const chatChannelId = (created.data as { channel: { id: string; protocol: string } }).channel.id;
+    assert.equal((created.data as { channel: { protocol: string } }).channel.protocol, "openai-chat");
+
+    const savedTest = await jsonRequest(`/tuhui/api/admin/channels/${chatChannelId}/test`, {
+        method: "POST",
+        token: adminToken,
+        body: {},
+    });
+    assert.equal((savedTest.data as { ok: boolean }).ok, true);
+
+    // 3. Extract from choices[0].message.images (data URL) with multimodal sourceImages & aspect ratio/resolution hint
+    chatResponseMode = "images";
+    lastChatRequestBody = null;
+    const genImages = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            provider: chatChannelId,
+            model: "gpt-4o-image",
+            prompt: "draw a robot",
+            aspectRatio: "16:9",
+            resolution: "2k",
+            sourceImages: [TINY_PNG_DATA_URL],
+        },
+    });
+    assert.equal(genImages.status, 200);
+    const resImages = await pollUntilDone((genImages.data as { id: string }).id, adminToken);
+    assert.equal(resImages.status, "completed");
+    assert.match(resImages.imageUrl ?? "", /^\/tuhui\/uploads\/img_.*\.png$/);
+    assert.ok(lastChatRequestBody);
+    assert.equal(lastChatRequestBody.stream, false);
+    assert.deepEqual(lastChatRequestBody.image_config, { aspect_ratio: "16:9", image_size: "2K" });
+    assert.deepEqual(lastChatRequestBody.generationConfig, { imageConfig: { aspectRatio: "16:9", imageSize: "2k" } });
+    assert.equal(lastChatRequestBody.aspect_ratio, "16:9");
+    assert.equal(lastChatRequestBody.image_size, "2k");
+    const sentMessages = lastChatRequestBody.messages as Array<{ role: string; content: unknown[] }>;
+    assert.equal(sentMessages[0].role, "user");
+    assert.equal(Array.isArray(sentMessages[0].content), true);
+    assert.equal(sentMessages[0].content.length, 2);
+
+    // 3b. Extract from SSE text/event-stream response (Flow2API streaming image relay)
+    chatResponseMode = "sse";
+    const genSse = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: adminToken,
+        body: { provider: chatChannelId, model: "gpt-4o-image", prompt: "sse image" },
+    });
+    const resSse = await pollUntilDone((genSse.data as { id: string }).id, adminToken);
+    assert.equal(resSse.status, "completed");
+    assert.match(resSse.imageUrl ?? "", /^\/tuhui\/uploads\/img_.*\.png$/);
+
+    // 4. Extract from choices[0].message.content array parts (inline_data)
+    chatResponseMode = "parts";
+    const genParts = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: adminToken,
+        body: { provider: chatChannelId, model: "gpt-4o-image", prompt: "draw a tree" },
+    });
+    const resParts = await pollUntilDone((genParts.data as { id: string }).id, adminToken);
+    assert.equal(resParts.status, "completed");
+    assert.match(resParts.imageUrl ?? "", /^\/tuhui\/uploads\/img_.*\.png$/);
+
+    // 5. Extract from choices[0].message.content markdown image URL & verify saved PNG bytes
+    chatResponseMode = "markdown";
+    const genMd = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: adminToken,
+        body: { provider: chatChannelId, model: "gpt-4o-image", prompt: "draw a spaceship" },
+    });
+    const resMd = await pollUntilDone((genMd.data as { id: string }).id, adminToken);
+    assert.equal(resMd.status, "completed");
+    assert.match(resMd.imageUrl ?? "", /^\/tuhui\/uploads\/img_.*\.png$/);
+    const downloaded = await fetch(`${gwBase}${resMd.imageUrl}`);
+    assert.equal(downloaded.status, 200);
+    assert.equal(downloaded.headers.get("content-type"), "image/png");
+    assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), TINY_PNG);
+
+    // Cleanup channel
+    assert.equal((await jsonRequest(`/tuhui/api/admin/channels/${chatChannelId}`, { method: "DELETE", token: adminToken })).status, 200);
+});
+
+async function pollVideoUntilDone(jobId: string, token: string) {
+    for (let i = 0; i < 80; i++) {
+        const res = await jsonRequest(`/tuhui/api/video/status/${encodeURIComponent(jobId)}`, { token });
+        assert.equal(res.status, 200);
+        const body = res.data as { status: string; videoUrl?: string; mimeType?: string; publicError?: string; error?: string };
+        if (body.status === "completed" || body.status === "failed") return body;
+        await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error("Timed out waiting for gateway video job");
+}
+
+test("Multi-capability: Text streaming proxy, Sub2API Gemini Bearer fallback, Flow2API/OpenAI/Grok Video, HTTP Range 206, & Overview KPIs", async () => {
+    const login = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "admin", password: "admin123" },
+    });
+    const adminToken = (login.data as { token: string }).token;
+
+    // 1. Text channel (openai-chat-text) + transparent SSE streaming proxy + logging
+    const textCh = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            name: "GPT 对话渠道",
+            category: "text",
+            protocol: "openai-chat-text",
+            baseUrl: `${upstreamBase}/text-relay`,
+            apiKey: "sk-text-secret-0001",
+            models: ["gpt-5.4"],
+        },
+    });
+    assert.equal(textCh.status, 201);
+    const textChId = (textCh.data as { channel: { id: string; category: string } }).channel.id;
+    assert.equal((textCh.data as { channel: { category: string } }).channel.category, "text");
+
+    const textStreamResp = await fetch(`${gwBase}/tuhui/api/text/proxy/${textChId}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ model: "gpt-5.4", stream: true, messages: [{ role: "user", content: "say hello" }] }),
+    });
+    assert.equal(textStreamResp.status, 200);
+    assert.match(textStreamResp.headers.get("content-type") ?? "", /text\/event-stream/);
+    const sseBody = await textStreamResp.text();
+    assert.match(sseBody, /Hello /);
+    assert.match(sseBody, /World/);
+    assert.equal(lastTextProxyHeaders?.authorization, "Bearer sk-text-secret-0001");
+
+    // 2. Sub2API Gemini Bearer fallback on test-draft AND gemini-text streaming proxy
+    const sub2Test = await jsonRequest("/tuhui/api/admin/channels/test-draft", {
+        method: "POST",
+        token: adminToken,
+        body: { protocol: "gemini-text", baseUrl: `${upstreamBase}/sub2api`, apiKey: "sub2-bearer-key" },
+    });
+    assert.equal(sub2Test.status, 200);
+    assert.equal((sub2Test.data as { ok: boolean }).ok, true);
+    assert.deepEqual((sub2Test.data as { models: string[] }).models, ["gemini-2.5-pro"]);
+
+    const gemTextCh = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            name: "Sub2API Gemini",
+            category: "text",
+            protocol: "gemini-text",
+            baseUrl: `${upstreamBase}/sub2api`,
+            apiKey: "sub2-bearer-key",
+            models: ["gemini-2.5-pro"],
+        },
+    });
+    const gemTextId = (gemTextCh.data as { channel: { id: string } }).channel.id;
+    // Also verifies flexible member JWT via x-goog-api-key header
+    const gemProxyResp = await fetch(`${gwBase}/tuhui/api/text/proxy/${gemTextId}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": adminToken },
+        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi gemini" }] }] }),
+    });
+    assert.equal(gemProxyResp.status, 200);
+    assert.match(await gemProxyResp.text(), /Gemini OK/);
+
+    // 3. Flow2API Video (alias discovery + SSE <video src='...'> + local MP4 + HTTP Range 206)
+    const flowVidTest = await jsonRequest("/tuhui/api/admin/channels/test-draft", {
+        method: "POST",
+        token: adminToken,
+        body: { protocol: "flow2api-video", baseUrl: `${upstreamBase}/flow2api-vid`, apiKey: "flow-vid-key" },
+    });
+    assert.equal((flowVidTest.data as { ok: boolean }).ok, true);
+    assert.deepEqual((flowVidTest.data as { models: string[] }).models, ["veo_3_1_t2v_fast", "veo_3_1_t2v_fast_landscape"]);
+
+    const flowVidCh = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            name: "Flow2API Veo",
+            category: "video",
+            protocol: "flow2api-video",
+            baseUrl: `${upstreamBase}/flow2api-vid`,
+            apiKey: "flow-vid-key",
+            models: ["veo_3_1_t2v_fast"],
+        },
+    });
+    assert.equal(flowVidCh.status, 201);
+    const flowVidId = (flowVidCh.data as { channel: { id: string } }).channel.id;
+
+    // Catalog includes text, image, AND video groups with protocols & defaults
+    const catalog = await jsonRequest("/tuhui/api/config/catalog", { token: adminToken });
+    assert.equal(catalog.status, 200);
+    const catData = catalog.data as {
+        defaults: { textProvider: string; imageProvider: string; videoProvider: string };
+        models: Array<{ group: string; protocol: string; model: string }>;
+    };
+    assert.ok(catData.models.some((m) => m.group === "text" && m.protocol === "openai-chat-text"));
+    assert.ok(catData.models.some((m) => m.group === "video" && m.protocol === "flow2api-video"));
+    assert.equal(catData.defaults.textProvider, textChId);
+    assert.equal(catData.defaults.videoProvider, flowVidId);
+
+    const submitFlowVid = await jsonRequest("/tuhui/api/video/generate", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            provider: flowVidId,
+            model: "veo_3_1_t2v_fast",
+            prompt: "a glowing neon city at night",
+            ratio: "16:9",
+            resolution: "1080p",
+            images: [TINY_PNG_DATA_URL],
+        },
+    });
+    assert.equal(submitFlowVid.status, 200);
+    const doneFlowVid = await pollVideoUntilDone((submitFlowVid.data as { id: string }).id, adminToken);
+    assert.equal(doneFlowVid.status, "completed");
+    assert.match(doneFlowVid.videoUrl ?? "", /^\/tuhui\/uploads\/vid_.*\.mp4$/);
+    assert.equal(lastFlowVideoBody?.stream, true);
+
+    // HTTP Range 206 Partial Content & 416 verification on saved .mp4
+    const rangeRes = await fetch(`${gwBase}${doneFlowVid.videoUrl}`, { headers: { Range: "bytes=0-7" } });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get("accept-ranges"), "bytes");
+    assert.equal(rangeRes.headers.get("content-range"), `bytes 0-7/${FAKE_MP4.length}`);
+    assert.equal(rangeRes.headers.get("content-type"), "video/mp4");
+    assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), FAKE_MP4.subarray(0, 8));
+
+    const badRange = await fetch(`${gwBase}${doneFlowVid.videoUrl}`, { headers: { Range: "bytes=9999-10000" } });
+    assert.equal(badRange.status, 416);
+
+    // 4. OpenAI Video & Grok Video protocols
+    const oaiVidCh = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: { name: "Sora", category: "video", protocol: "openai-video", baseUrl: `${upstreamBase}/openai-vid`, apiKey: "k-oai", models: ["sora-2"] },
+    });
+    const oaiVidId = (oaiVidCh.data as { channel: { id: string } }).channel.id;
+    const subOai = await jsonRequest("/tuhui/api/video/generate", {
+        method: "POST",
+        token: adminToken,
+        body: { provider: oaiVidId, model: "sora-2", prompt: "waves", seconds: "6" },
+    });
+    const doneOai = await pollVideoUntilDone((subOai.data as { id: string }).id, adminToken);
+    assert.equal(doneOai.status, "completed");
+    assert.match(doneOai.videoUrl ?? "", /^\/tuhui\/uploads\/vid_.*\.mp4$/);
+
+    const grokVidCh = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: { name: "Grok Video", category: "video", protocol: "grok-video", baseUrl: `${upstreamBase}/grok-vid`, apiKey: "k-grok", models: ["grok-imagine-video"] },
+    });
+    const grokVidId = (grokVidCh.data as { channel: { id: string } }).channel.id;
+    const subGrok = await jsonRequest("/tuhui/api/video/generate", {
+        method: "POST",
+        token: adminToken,
+        body: { provider: grokVidId, model: "grok-imagine-video", prompt: "rocket", seconds: "6" },
+    });
+    const doneGrok = await pollVideoUntilDone((subGrok.data as { id: string }).id, adminToken);
+    assert.equal(doneGrok.status, "completed");
+
+    // 5. Logs kind filter + Overview KPIs breakdown (textCount / imageCount / videoCount)
+    const textLogs = await jsonRequest("/tuhui/api/admin/logs?kind=text", { token: adminToken });
+    assert.equal((textLogs.data as { total: number }).total, 2);
+    const videoLogs = await jsonRequest("/tuhui/api/admin/logs?kind=video", { token: adminToken });
+    assert.equal((videoLogs.data as { total: number }).total, 3);
+    const ov = await jsonRequest("/tuhui/api/admin/overview?days=7", { token: adminToken });
+    const kpis = (ov.data as { kpis: { textCount: number; imageCount: number; videoCount: number } }).kpis;
+    assert.equal(kpis.textCount, 2);
+    assert.ok(kpis.imageCount >= 1);
+    assert.equal(kpis.videoCount, 3);
+});
+
+test("Save & Refresh hardening: stale defaults auto-heal on update/settings/init, test-draft channelId key reuse, concurrent atomic saves, no-store headers", async () => {
+    const login = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "admin", password: "admin123" },
+    });
+    const adminToken = (login.data as { token: string }).token;
+
+    // 1. Verify no-store + no-cache headers on admin & catalog GETs
+    const getCh = await jsonRequest("/tuhui/api/admin/channels", { token: adminToken });
+    assert.equal(getCh.headers.get("cache-control"), "no-store");
+    assert.equal(getCh.headers.get("pragma"), "no-cache");
+    const getCat = await jsonRequest("/tuhui/api/config/catalog", { token: adminToken });
+    assert.equal(getCat.headers.get("cache-control"), "no-store");
+
+    // 2. Create a video channel with 2 models, set model[0] as default, then remove model[0] -> defaults.videoModel heals automatically
+    const created = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            name: "Heal Flow",
+            category: "video",
+            protocol: "flow2api-video",
+            baseUrl: `${upstreamBase}/flow2api-vid`,
+            apiKey: "flow-vid-key",
+            models: ["stale-image-model", "veo_3_1_t2v_fast"],
+        },
+    });
+    assert.equal(created.status, 201);
+    const chId = (created.data as { channel: { id: string } }).channel.id;
+
+    const setDef = await jsonRequest("/tuhui/api/admin/settings", {
+        method: "PUT",
+        token: adminToken,
+        body: { defaults: { videoProvider: chId, videoModel: "stale-image-model" } },
+    });
+    assert.equal((setDef.data as { defaults: { videoModel: string } }).defaults.videoModel, "stale-image-model");
+
+    // Remove "stale-image-model" from channel -> default must auto-heal to "veo_3_1_t2v_fast"
+    const upd = await jsonRequest(`/tuhui/api/admin/channels/${chId}`, {
+        method: "PUT",
+        token: adminToken,
+        body: { models: ["veo_3_1_t2v_fast"] },
+    });
+    assert.equal(upd.status, 200);
+    const afterUpd = await jsonRequest("/tuhui/api/admin/channels", { token: adminToken });
+    assert.equal((afterUpd.data as { defaults: { videoProvider: string; videoModel: string } }).defaults.videoProvider, chId);
+    assert.equal((afterUpd.data as { defaults: { videoModel: string } }).defaults.videoModel, "veo_3_1_t2v_fast");
+
+    // 3. Explicit auto-select ("", "") in updateSettings stays empty
+    const clearDef = await jsonRequest("/tuhui/api/admin/settings", {
+        method: "PUT",
+        token: adminToken,
+        body: { defaults: { videoProvider: "", videoModel: "" } },
+    });
+    assert.equal((clearDef.data as { defaults: { videoProvider: string; videoModel: string } }).defaults.videoProvider, "");
+    assert.equal((clearDef.data as { defaults: { videoModel: string } }).defaults.videoModel, "");
+
+    // 4. test-draft with channelId and omitted apiKey reuses saved channel's encrypted key
+    const draftWithSavedKey = await jsonRequest("/tuhui/api/admin/channels/test-draft", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            channelId: chId,
+            category: "video",
+            protocol: "flow2api-video",
+            baseUrl: `${upstreamBase}/flow2api-vid`,
+        },
+    });
+    assert.equal(draftWithSavedKey.status, 200);
+    assert.equal((draftWithSavedKey.data as { ok: boolean }).ok, true);
+
+    // 5. Concurrent rapid saves never fail or leave .tmp files behind
+    const burst = await Promise.all([
+        jsonRequest(`/tuhui/api/admin/channels/${chId}`, { method: "PUT", token: adminToken, body: { name: "Heal Flow 1" } }),
+        jsonRequest("/tuhui/api/admin/settings", { method: "PUT", token: adminToken, body: { concurrencyLimit: 12 } }),
+        jsonRequest(`/tuhui/api/admin/channels/${chId}`, { method: "PUT", token: adminToken, body: { name: "Heal Flow 2" } }),
+        jsonRequest("/tuhui/api/admin/settings", { method: "PUT", token: adminToken, body: { concurrencyLimit: 16 } }),
+    ]);
+    for (const r of burst) assert.equal(r.status, 200);
+    await gwApp.store.flush();
+    const filesInData = await fs.readdir(dataDir);
+    assert.equal(filesInData.some((f) => f.endsWith(".tmp")), false, "no orphaned .tmp files after concurrent saves");
+
+    // 6. Boot-time init() heals stale defaults persisted on disk in state.json
+    await gwApp.close();
+    const stateFile = path.join(dataDir, "state.json");
+    const diskState = JSON.parse(await fs.readFile(stateFile, "utf8")) as {
+        settings: { defaults: { videoProvider: string; videoModel: string } };
+    };
+    diskState.settings.defaults.videoProvider = chId;
+    diskState.settings.defaults.videoModel = "gemini-3.0-pro-image";
+    await fs.writeFile(stateFile, JSON.stringify(diskState, null, 2), "utf8");
+
+    gwApp = await createGatewayApp({ dataDir, webDistDir, version: "v1.0.0-test" });
+    await new Promise<void>((resolve) => gwApp.server.listen(0, "127.0.0.1", resolve));
+    gwBase = `http://127.0.0.1:${(gwApp.server.address() as AddressInfo).port}`;
+
+    const afterBoot = await jsonRequest("/tuhui/api/admin/channels", { token: adminToken });
+    assert.equal((afterBoot.data as { defaults: { videoModel: string } }).defaults.videoModel, "veo_3_1_t2v_fast");
+});

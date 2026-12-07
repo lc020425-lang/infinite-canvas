@@ -12,7 +12,7 @@ import { SettingsNetworkSwitch } from "./settings-network-controls";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { fetchPromptSourceStatuses, refreshAllSources, refreshSource } from "@workbench/services/api/prompts";
 import { PROMPT_SOURCE_INTERVALS, usePromptSourceStore } from "@workbench/stores/use-prompt-source-store";
-import type { PromptSource } from "@workbench/services/api/prompt-source-presets";
+import { sanitizeHttpUrl, type PromptSource } from "@workbench/services/api/prompt-source-presets";
 import "./config-network.css";
 
 const STATUS_QUERY_KEY = ["prompt-source-statuses"];
@@ -141,9 +141,14 @@ export function ConfigPromptSources({ signal }: { signal: AbortSignal }) {
                                     {source.builtIn && <span className="generation-wait-tag shrink-0">内置</span>}
                                 </div>
                                 <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                                    <a className="max-w-full truncate hover:text-foreground hover:underline" href={source.homepage || source.url} target="_blank" rel="noreferrer">
-                                        {source.homepage || source.url}
-                                    </a>
+                                    {(() => {
+                                        const href = sanitizeHttpUrl(source.homepage) || sanitizeHttpUrl(source.url);
+                                        return href ? (
+                                            <a className="max-w-full truncate hover:text-foreground hover:underline" href={href} target="_blank" rel="noopener noreferrer">
+                                                {href}
+                                            </a>
+                                        ) : <span className="max-w-full truncate">{source.homepage || source.url}</span>;
+                                    })()}
                                     <span className="tabular-nums">{`${status?.count ?? 0} 条`}</span>
                                     <span className="generation-wait-tag" data-status={status?.lastError ? "error" : status?.lastSuccessAt ? "success" : undefined} title={status?.lastError || undefined}>
                                         {status?.lastError ? "失败" : status?.lastSuccessAt ? "正常" : "未同步"}

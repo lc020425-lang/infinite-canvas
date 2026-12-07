@@ -54,25 +54,24 @@ export async function runModelCall<T = unknown>(args: RunPluginArgs & { config: 
 }
 
 /** 浏览器读取素材、上传公开链接和识别本地代理的方式。 */
-export function createBrowserScriptHost(signal?: AbortSignal): ScriptHost {
-    const toBlob = async (source: string | Blob) => {
-        if (source instanceof Blob) return source;
-        try {
-            const response = await fetch(network.url(source), { signal });
-            if (!response.ok) throw new Error("Media request failed", { cause: response });
-            return await response.blob();
-        } catch (error) {
-            signal?.throwIfAborted();
-            if (error instanceof DOMException && error.name === "AbortError") throw error;
-            throw new Error("SCRIPT_REFERENCE_READ_FAILED", { cause: error });
-        }
-    };
-    return {
-        mapUrl: network.url,
-        toBlob,
+export function createBrowserScriptHost(signal?: AbortSignal, mapUrl: (url: string) => string = network.url): ScriptHost {
+    const host: ScriptHost = {
+        mapUrl,
+        toBlob: async (source: string | Blob) => {
+            if (source instanceof Blob) return source;
+            try {
+                const response = await fetch(host.mapUrl(source), { signal });
+                if (!response.ok) throw new Error("Media request failed", { cause: response });
+                return await response.blob();
+            } catch (error) {
+                signal?.throwIfAborted();
+                if (error instanceof DOMException && error.name === "AbortError") throw error;
+                throw new Error("SCRIPT_REFERENCE_READ_FAILED", { cause: error });
+            }
+        },
         toDataUrl: async (source) => {
             if (typeof source === "string" && source.startsWith("data:")) return source;
-            const blob = await toBlob(source);
+            const blob = await host.toBlob(source);
             return new Promise<string>((resolve, reject) => {
                 const reader = new FileReader();
                 reader.onload = () => resolve(reader.result as string);
@@ -94,6 +93,7 @@ export function createBrowserScriptHost(signal?: AbortSignal): ScriptHost {
             return network.kind === "browser" && Boolean(proxyBase) && url.startsWith(`${proxyBase}/`);
         },
     };
+    return host;
 }
 
 /**
@@ -117,7 +117,7 @@ export async function runModelPlugin<T = unknown>(args: RunPluginArgs): Promise<
 
 export function getPluginAuthoringPrompt(capability: ModelCapability, modelName: string, draft: string) {
     return [
-        `为无限画布编写调用脚本，用途：${modelCapabilityLabels[capability]}，模型：${modelName}。`,
+        `为图绘编写调用脚本，用途：${modelCapabilityLabels[capability]}，模型：${modelName}。`,
         "只定义 async function main(params)，由应用调用，无需手动调用或顶层 return。保留模板中的完整参数注释，按需解构 params；生成设置位于 params.options，辅助方法通过 params.utils 使用。不依赖零散全局变量，不写 import 或 Markdown 围栏，只输出完整源码。\n排版以易读为先：请求配置、请求体等多字段对象逐字段换行，嵌套内容分层缩进；长条件和链式调用分行，条件与循环使用代码块，不把多个字段或处理步骤压在同一行。",
         createCallScriptSource(capability),
         "当前源码（在此基础上修改）",

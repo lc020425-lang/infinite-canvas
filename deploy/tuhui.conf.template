@@ -1,20 +1,75 @@
 # Included inside the static workbench server. Only member-facing image routes are forwarded.
-location ~ ^/tuhui/(api/(user-auth/(login|me)|config/catalog|generate(/status/[a-zA-Z0-9_-]+)?)|uploads/.+)$ {
+resolver __TUHUI_RESOLVER__ valid=30s;
+resolver_timeout 5s;
+set $tuhui_origin "__TUHUI_ORIGIN__";
+
+proxy_http_version 1.1;
+proxy_ssl_server_name on;
+proxy_ssl_verify on;
+proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+proxy_set_header Host "__TUHUI_HOST__";
+proxy_set_header Connection "";
+proxy_set_header Origin "";
+proxy_set_header Cookie "";
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_hide_header Set-Cookie;
+proxy_hide_header X-Content-Type-Options;
+proxy_hide_header X-Frame-Options;
+proxy_hide_header Referrer-Policy;
+# Allow a failed connection to try another address; never enable replay of non-idempotent requests.
+proxy_next_upstream error;
+
+location = /tuhui/api/user-auth/login {
+    limit_except POST { deny all; }
+    client_max_body_size 64k;
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 30s;
+    proxy_read_timeout 30s;
     rewrite ^/tuhui/(.*)$ /$1 break;
-    proxy_pass __TUHUI_ORIGIN__;
-    proxy_ssl_server_name on;
-    proxy_ssl_verify on;
-    proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
-    proxy_set_header Host $proxy_host;
-    proxy_set_header Origin "";
-    proxy_set_header Cookie "";
-    proxy_set_header X-Forwarded-For $remote_addr;
-    proxy_hide_header Set-Cookie;
-    # Private asset links can contain signed query parameters.
-    access_log off;
+    proxy_pass $tuhui_origin;
+}
+
+location ~ ^/tuhui/api/(user-auth/me|config/catalog)$ {
+    limit_except GET HEAD { deny all; }
+    client_max_body_size 16k;
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 30s;
+    proxy_read_timeout 30s;
+    rewrite ^/tuhui/(.*)$ /$1 break;
+    proxy_pass $tuhui_origin;
+}
+
+location = /tuhui/api/generate {
+    limit_except POST { deny all; }
     # The gateway applies its per-endpoint body limits and authorizes each submission.
     client_max_body_size 24m;
-    # Allow a failed connection to try another address; never enable replay of non-idempotent requests.
-    proxy_next_upstream error;
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 60s;
+    proxy_read_timeout 120s;
+    rewrite ^/tuhui/(.*)$ /$1 break;
+    proxy_pass $tuhui_origin;
 }
+
+location ~ ^/tuhui/api/generate/status/[a-zA-Z0-9_-]+$ {
+    limit_except GET HEAD { deny all; }
+    client_max_body_size 16k;
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 30s;
+    proxy_read_timeout 30s;
+    rewrite ^/tuhui/(.*)$ /$1 break;
+    proxy_pass $tuhui_origin;
+}
+
+location ~ ^/tuhui/uploads/.+$ {
+    limit_except GET HEAD { deny all; }
+    # Private asset links can contain signed query parameters.
+    access_log off;
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 30s;
+    proxy_read_timeout 60s;
+    rewrite ^/tuhui/(.*)$ /$1 break;
+    proxy_pass $tuhui_origin;
+}
+
 location /tuhui/ { return 404; }

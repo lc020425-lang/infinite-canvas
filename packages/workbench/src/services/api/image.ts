@@ -66,15 +66,30 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
 export async function requestGeneration(config: AiConfig, prompt: string, options?: ModelRequestOptions, references: ReferenceImage[] = []) {
     await Promise.all([callScriptsReady, channelWrites.flush()]);
     const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
-    const dimensions = parseImageDimensions(config.size);
-    const ratio = dimensions ? `${dimensions.width}:${dimensions.height}` : config.size === "auto" ? undefined : config.size;
-    const resolution = dimensions ? Object.keys(imageSizePresets).find((scale) => Object.values(imageSizePresets[scale]).includes(config.size))?.toUpperCase() : undefined;
+    const rawSize = config.size.trim();
+    const isAutoSize = !rawSize || rawSize.toLowerCase() === "auto";
+    const dimensions = parseImageDimensions(rawSize);
+    const normalizedPixels = dimensions ? `${dimensions.width}x${dimensions.height}` : undefined;
+    let presetScale: string | undefined;
+    let presetRatio: string | undefined;
+    if (normalizedPixels) {
+        for (const [scale, presets] of Object.entries(imageSizePresets)) {
+            const matched = Object.entries(presets).find(([, px]) => px === normalizedPixels);
+            if (matched) {
+                presetScale = scale;
+                presetRatio = matched[0];
+                break;
+            }
+        }
+    }
+    const ratio = presetRatio ?? (dimensions ? `${dimensions.width}:${dimensions.height}` : isAutoSize ? undefined : rawSize);
+    const resolution = presetScale?.toUpperCase();
     const result = await models.generateImages({
         call: requestConfig,
         prompt: config.systemPrompt ? `${config.systemPrompt}\n\n${prompt}` : prompt,
         images: references.map((image) => ({ url: image.url || image.dataUrl, storageKey: image.storageKey })),
         options: {
-            size: resolveRequestSize(config.size),
+            size: resolveRequestSize(rawSize),
             ratio,
             resolution,
             quality: config.quality,

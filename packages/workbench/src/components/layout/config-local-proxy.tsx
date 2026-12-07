@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { useCopyText } from "@workbench/hooks/use-copy-text";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { testLocalProxy } from "@workbench/services/api/local-proxy";
+import { gatewayMember } from "@workbench/services/tuhui";
 import { DEFAULT_LOCAL_PROXY_URL, LOCAL_PROXY_PACKAGE, normalizeLocalProxyUrl, useConfigStore } from "@workbench/stores/use-config-store";
 import { SettingsNetworkSwitch } from "./settings-network-controls";
 import "./config-network.css";
@@ -43,6 +44,11 @@ export function ConfigLocalProxy({ signal }: { signal: AbortSignal }) {
 
     return (
         <div className="settings-network generation-workspace-controls">
+            {gatewayMember ? (
+                <p className="mb-4 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs leading-5 text-muted-foreground">
+                    图绘网关内置的图片模型会直连图绘服务，不经过本地代理；仅当你额外添加了无法从浏览器直连的自定义渠道或 WebDAV 时，才需要启用此开关。
+                </p>
+            ) : null}
             <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                     <div id="local-proxy-title" className="flex items-center gap-2 text-sm font-semibold">

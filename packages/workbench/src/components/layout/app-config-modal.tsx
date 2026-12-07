@@ -10,6 +10,7 @@ import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { network } from "@workbench/services/network/runtime";
 import { exportAppConfig, importAppConfig } from "@workbench/services/config-file";
+import { gatewayId } from "@workbench/services/tuhui";
 import { workspaceConfigWrites } from "@workbench/stores/use-workspace-config-store";
 import { getModelConfigIssue, modelOptionLabel, useConfigStore, channelWrites } from "@workbench/stores/use-config-store";
 import { listCallScripts, useCallScriptStore } from "@workbench/stores/use-call-script-store";
@@ -71,8 +72,11 @@ function AppConfigPanel() {
             if (view.scope.signal.aborted) return;
             useConfigStore.setState({ configSelection: { tab: "builtin:channels" } });
             toast.success("配置与用户偏好已导入", workbenchMessageOptions.success);
-        } catch {
-            if (!view.scope.signal.aborted) toast.error("配置文件读取失败", workbenchMessageOptions.error);
+        } catch (error) {
+            if (!view.scope.signal.aborted) {
+                const message = error instanceof Error && error.message ? error.message : "配置文件读取失败";
+                toast.error(message, workbenchMessageOptions.error);
+            }
         }
     };
 
@@ -109,7 +113,7 @@ function AppConfigPanel() {
                         void exportAppConfig().catch(() => { if (view && !view.scope.signal.aborted) toast.error("配置导出失败，请重试", workbenchMessageOptions.error); });
                     }}><Download aria-hidden className="size-4" /><span className="hidden sm:inline">导出</span></Button>
                 </div>
-                <p className="m-0 hidden pt-2 text-center text-xs leading-5 whitespace-nowrap text-(--channel-tertiary) sm:block">含密钥，请妥善保管</p>
+                <p className="m-0 hidden pt-2 text-center text-xs leading-5 whitespace-nowrap text-(--channel-tertiary) sm:block">{config.channels.some((channel) => channel.id !== gatewayId) ? "含密钥，请妥善保管" : "仅导出偏好与自定义配置"}</p>
             </div>
         </div>
         <Tabs.Content key={activeId} value={activeId} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">

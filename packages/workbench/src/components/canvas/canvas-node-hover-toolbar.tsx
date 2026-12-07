@@ -14,6 +14,24 @@ import type { CanvasNodeToolbarItem, PluginMenuItem } from "@infinite-canvas/plu
 import { CanvasToolbarContent } from "./canvas-toolbar-content";
 import { ImageToolSettingsModal } from "./canvas-image-toolbar-settings-modal";
 import { IMAGE_TOOLBAR_PREFERENCES_KEY, isImageToolbarToolVisible, type ImageToolbarPreferences } from "./canvas-image-toolbar-preferences";
+import { scopedStorageKey } from "@workbench/services/tuhui";
+
+const DEFAULT_IMAGE_TOOLBAR_PREFERENCES: ImageToolbarPreferences = { visibility: {}, showLabels: false };
+
+function readImageToolbarPreferences(): ImageToolbarPreferences {
+    try {
+        const stored = window.localStorage.getItem(scopedStorageKey(IMAGE_TOOLBAR_PREFERENCES_KEY));
+        if (!stored) return DEFAULT_IMAGE_TOOLBAR_PREFERENCES;
+        const parsed = JSON.parse(stored) as Partial<ImageToolbarPreferences> | null;
+        if (!parsed || typeof parsed !== "object") return DEFAULT_IMAGE_TOOLBAR_PREFERENCES;
+        const visibility = parsed.visibility && typeof parsed.visibility === "object" && !Array.isArray(parsed.visibility)
+            ? Object.fromEntries(Object.entries(parsed.visibility).filter(([, value]) => typeof value === "boolean"))
+            : {};
+        return { visibility, showLabels: Boolean(parsed.showLabels) };
+    } catch {
+        return DEFAULT_IMAGE_TOOLBAR_PREFERENCES;
+    }
+}
 
 type CanvasNodeHoverToolbarProps = {
     node: CanvasNodeData | null;
@@ -24,10 +42,7 @@ type CanvasNodeHoverToolbarProps = {
 };
 
 export function CanvasNodeHoverToolbar({ node, viewport, onKeep, onLeave, extraTools = [] }: CanvasNodeHoverToolbarProps) {
-    const [preferences, setPreferences] = useState<ImageToolbarPreferences>(() => {
-        const stored = window.localStorage.getItem(IMAGE_TOOLBAR_PREFERENCES_KEY);
-        return stored ? JSON.parse(stored) : { visibility: {}, showLabels: false };
-    });
+    const [preferences, setPreferences] = useState<ImageToolbarPreferences>(readImageToolbarPreferences);
     const [draftPreferences, setDraftPreferences] = useState(preferences);
     const [imageToolSettingsOpen, setImageToolSettingsOpen] = useState(false);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
@@ -66,7 +81,7 @@ export function CanvasNodeHoverToolbar({ node, viewport, onKeep, onLeave, extraT
 
     const saveImageToolSettings = () => {
         setPreferences(draftPreferences);
-        window.localStorage.setItem(IMAGE_TOOLBAR_PREFERENCES_KEY, JSON.stringify(draftPreferences));
+        try { window.localStorage.setItem(scopedStorageKey(IMAGE_TOOLBAR_PREFERENCES_KEY), JSON.stringify(draftPreferences)); } catch { /* ignore */ }
         closeImageToolSettings();
     };
 

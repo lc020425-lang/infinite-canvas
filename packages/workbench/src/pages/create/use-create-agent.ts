@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { nanoid } from "nanoid";
-import { channelWrites, getModelConfigIssue, resolveModelRequestConfig, type AiConfig } from "@workbench/stores/use-config-store";
+import { toast } from "sonner";
+import { channelWrites, getModelConfigIssue, resolveModelRequestConfig, useConfigStore, type AiConfig } from "@workbench/stores/use-config-store";
 import { callScriptsReady } from "@workbench/stores/use-call-script-store";
 import type { AgentTokenUsage } from "@workbench/lib/agent/agent-chat-usage";
+import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { runModelCall } from "@workbench/services/api/model-plugin";
+import { gatewayId, gatewayMember } from "@workbench/services/tuhui";
 import { hasToolCall, type ModelMessage } from "ai";
 import type { TextAgentResult } from "@workbench/services/api/text-agent";
 import type { ReferenceImage } from "@workbench/types/image";
@@ -11,7 +14,7 @@ import { agentTitle, deleteAgentThread, readAgentThreads, saveAgentThread, type 
 import { createAgentSystemPrompt, createCreateAgentTools } from "./create-agent-tools";
 
 type SendOptions = { references: ReferenceImage[] };
-type RunOptions = SendOptions & { visible?: boolean; notice?: string };
+type RunOptions = SendOptions & { visible?: boolean; notice?: string; onStarted?: () => void };
 
 function usageOf(usage: { inputTokens?: number; outputTokens?: number; outputTokenDetails?: { reasoningTokens?: number }; inputTokenDetails?: { cacheReadTokens?: number } }): AgentTokenUsage {
     return {
@@ -36,7 +39,7 @@ function safeOutput(output: unknown) {
  */
 export function useCreateAgent({ config, openConfigDialog }: {
     config: AiConfig;
-    openConfigDialog: (shouldPromptContinue?: boolean) => void;
+    openConfigDialog: (shouldPromptContinue?: boolean, tab?: string, model?: string) => void;
 }) {
     const [threads, setThreads] = useState<CreateAgentThread[]>([]);
     const [ready, setReady] = useState(false);
@@ -79,6 +82,30 @@ export function useCreateAgent({ config, openConfigDialog }: {
     const send = useCallback(async (sessionId: string, prompt: string, options: RunOptions) => {
         const text = prompt.trim();
         if (!text || runRef.current) return;
+        const controller = new AbortController();
+        runRef.current = controller;
+        const { signal } = controller;
+        try {
+            await Promise.all([callScriptsReady, channelWrites.flush()]);
+            signal.throwIfAborted();
+        } catch {
+            if (runRef.current === controller) runRef.current = null;
+            return;
+        }
+        const liveConfig = { ...useConfigStore.getState().config, ...config, channels: useConfigStore.getState().config.channels };
+        const issue = getModelConfigIssue(liveConfig, liveConfig.textModel);
+        if (issue) {
+            if (runRef.current === controller) runRef.current = null;
+            const customChannel = liveConfig.channels.find((channel) => channel.id !== gatewayId);
+            openConfigDialog(true, "builtin:channels", liveConfig.textModel || undefined);
+            if (customChannel && !issue.channelId) {
+                useConfigStore.setState({ configSelection: { tab: "builtin:channels", channelId: customChannel.id, groupId: customChannel.groups[0]?.id } });
+            }
+            if (gatewayMember && !liveConfig.textModel) {
+                toast.info("图绘网关仅提供图片模型，使用 Agent 对话请先在渠道设置中添加支持文本模型的自定义渠道。", workbenchMessageOptions.info);
+            }
+            return;
+        }
         const current = threadsRef.current.find((item) => item.id === sessionId);
         const entry: CreateAgentItem = options.visible === false
             ? { id: nanoid(), role: "notice", text: options.notice || "继续执行后续步骤。", createdAt: Date.now() }
@@ -101,23 +128,15 @@ export function useCreateAgent({ config, openConfigDialog }: {
             commit(latest, false);
         };
         commit(thread, true);
+        options.onStarted?.();
 
-        const controller = new AbortController();
-        runRef.current = controller;
         setRunningSession(sessionId);
-        const { signal } = controller;
         const toolItemIds = new Map<string, string>();
         let assistantId = "";
         let pendingReasoning = "";
         try {
-            await Promise.all([callScriptsReady, channelWrites.flush()]);
-            signal.throwIfAborted();
-            if (getModelConfigIssue(config, config.textModel)) {
-                openConfigDialog(true);
-                throw new Error("TEXT_CONFIG_MISSING");
-            }
-            const requestConfig = resolveModelRequestConfig(config, config.textModel);
-            requestConfig.reasoningEffort = requestConfig.agentSettings?.reasoningEffort ?? config.reasoningEffort;
+            const requestConfig = resolveModelRequestConfig(liveConfig, liveConfig.textModel);
+            requestConfig.reasoningEffort = requestConfig.agentSettings?.reasoningEffort ?? liveConfig.reasoningEffort;
             const result = await runModelCall<TextAgentResult>({
                 capability: "text",
                 script: requestConfig.script,

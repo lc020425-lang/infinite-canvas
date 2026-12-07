@@ -22,7 +22,7 @@ export function CreateHistory({ sessions, activeId, onSelect, onCreate, onDelete
         <TooltipProvider>
             <aside className={cn("flex h-full min-h-0 flex-col bg-foreground/[0.025] px-3 py-4", className)}>
                 <div className="flex h-10 items-center justify-between px-2">
-                    <h1 className="text-[15px] font-semibold tracking-tight">创作记录</h1>
+                    <h2 className="text-[15px] font-semibold tracking-tight">创作记录</h2>
                     <Tooltip>
                         <TooltipTrigger asChild>
                             <Button variant="ghost" size="icon-sm" aria-label="新建对话" onClick={onCreate}><Plus /></Button>

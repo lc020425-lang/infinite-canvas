@@ -28,11 +28,12 @@ export type ModelResults = {
     "video-query": { status: "pending" } | { status: "completed"; result: VideoScriptResult } | { status: "failed"; message?: string };
 };
 
-/** 读取服务提供的错误说明；纯文本响应直接作为说明，HTML 错误页不展示。 */
+/** 读取服务提供的错误说明；纯文本响应直接作为说明，HTML 错误页不展示。优先返回脱敏后的 publicError。 */
 export function getModelErrorMessage(data: unknown): string | undefined {
-    if (typeof data === "string") return data && !data.startsWith("<") ? data : undefined;
+    if (typeof data === "string") return data && !data.trimStart().startsWith("<") ? data : undefined;
     if (!data || typeof data !== "object") return undefined;
-    const payload = data as { error?: { message?: unknown } | string; message?: unknown };
+    const payload = data as { publicError?: unknown; error?: { message?: unknown } | string; message?: unknown };
+    if (typeof payload.publicError === "string" && payload.publicError) return payload.publicError;
     const message = typeof payload.error === "string" ? payload.error : payload.error?.message ?? payload.message;
     return typeof message === "string" && message ? message : undefined;
 }
@@ -58,14 +59,37 @@ export function toModelError(error: unknown, proxied?: ScriptHost["proxied"]) {
     else if (status === 404) code = "MODEL_NOT_FOUND";
     else if (status === 502) code = "MODEL_BAD_GATEWAY";
     else if (status === 503) code = "MODEL_BUSY";
-    else if (networkCode === "ECONNABORTED" || networkCode === "ETIMEDOUT") code = "MODEL_TIMEOUT";
+    else if (status === 504 || networkCode === "ECONNABORTED" || networkCode === "ETIMEDOUT") code = "MODEL_TIMEOUT";
     else if (axios.isAxiosError(error) && !error.response) code = "MODEL_NETWORK";
-    return new ModelExecutionError(code, getModelErrorMessage(response?.data) ?? (axios.isAxiosError(error) ? error.message : undefined));
+    const parsedDetail = getModelErrorMessage(response?.data);
+    const detail = parsedDetail ?? (status === 413 ? "请求内容过大，请减少或压缩参考图片后重试" : axios.isAxiosError(error) ? error.message : undefined);
+    return new ModelExecutionError(code, detail);
+}
+
+/** 不可删除且不可被自定义/插件覆盖的受保护内置脚本 ID。 */
+export const protectedBuiltinCallScriptIds: ReadonlySet<string> = new Set(["tuhui-image", "tuhui-video"]);
+
+/** 统一脚本去重与优先级：受保护内置脚本不可隐藏或覆盖；其余按 自定义 > 插件 > 内置 解析。 */
+export function resolveCallScripts(saved: SavedCallScripts): CallScript[] {
+    const removed = new Set(saved.removedBuiltinIds.filter((id) => !protectedBuiltinCallScriptIds.has(id)));
+    const byId = new Map<string, CallScript>();
+    for (const script of builtinCallScripts) {
+        if (!removed.has(script.id)) byId.set(script.id, script);
+    }
+    for (const script of saved.pluginScripts) {
+        if (!protectedBuiltinCallScriptIds.has(script.id)) byId.set(script.id, script);
+    }
+    for (const script of saved.scripts) {
+        if (!protectedBuiltinCallScriptIds.has(script.id)) byId.set(script.id, script);
+    }
+    for (const script of builtinCallScripts) {
+        if (protectedBuiltinCallScriptIds.has(script.id)) byId.set(script.id, script);
+    }
+    return [...byId.values()];
 }
 
 export function assertCallScript(saved: SavedCallScripts, call: ModelRun["call"], capability: ModelCapability) {
-    const custom = saved.scripts.find((item) => item.id === call.scriptId) ?? saved.pluginScripts.find((item) => item.id === call.scriptId);
-    const script = custom ?? (saved.removedBuiltinIds.includes(call.scriptId) ? undefined : builtinCallScripts.find((item) => item.id === call.scriptId));
+    const script = resolveCallScripts(saved).find((item) => item.id === call.scriptId);
     if (!script || script.capability !== capability || script.source !== call.script) throw new ModelExecutionError("MODEL_CONFIG_MISSING");
 }
 

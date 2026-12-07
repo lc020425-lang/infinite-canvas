@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
+import { TuhuiLogo } from "@workbench/components/layout/app-sidebar";
 
 const agents = ["claude-color", "codex-color", "cursor", "gemini-color", "cline", "opencode"];
 const BEAM = 60;
@@ -54,7 +55,7 @@ export function AgentBeam() {
                 })}
             </svg>
             <div className="flex flex-col gap-5">{agents.slice(0, 3).map((name, index) => icon(name, index))}</div>
-            <Node className="size-16" ref={(element) => { nodes.current[agents.length] = element; }}><span className="size-9 bg-black" style={{ mask: "url(/logo.svg) center / contain no-repeat" }} /></Node>
+            <Node className="size-16" ref={(element) => { nodes.current[agents.length] = element; }}><TuhuiLogo className="size-9" tone="light" /></Node>
             <div className="flex flex-col gap-5">{agents.slice(3).map((name, index) => icon(name, index + 3))}</div>
         </div>
     );
