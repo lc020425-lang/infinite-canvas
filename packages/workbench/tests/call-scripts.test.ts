@@ -918,6 +918,8 @@ fixtures.push({ id: "tuhui-image", cases: [
         steps: [{ ...gatewaySubmit, data: { provider: "logical", model: "poster", prompt: "测试提示词", resolution: "2k", customAspectRatio: "239:100", quality: "high", background: "transparent", sourceImages: [imageData] } }, { ...gatewayStatus, response: { status: "completed", imageUrl: imageData } }], result: [imageData] },
     { name: "图绘 AUTO 或非法比例安全忽略不输出 NaN", input: { ...gatewayInput, options: { size: undefined, ratio: "AUTO", resolution: "1K" } },
         steps: [{ ...gatewaySubmit, data: { provider: "logical", model: "poster", prompt: "测试提示词", resolution: "1k", quality: "high", background: "transparent", sourceImages: [imageData] } }, { ...gatewayStatus, response: { status: "completed", imageUrl: imageData } }], result: [imageData] },
+    { name: "图绘未设档位仅传尺寸与比例时同时保留 width/height 与 aspectRatio", input: { ...gatewayInput, options: { size: "1024x1536", ratio: "2:3", resolution: undefined } },
+        steps: [{ ...gatewaySubmit, data: { provider: "logical", model: "poster", prompt: "测试提示词", width: 1024, height: 1536, aspectRatio: "2:3", quality: "high", background: "transparent", sourceImages: [imageData] } }, { ...gatewayStatus, response: { status: "completed", imageUrl: imageData } }], result: [imageData] },
     { name: "图绘返回 HTML 等非图片 MIME 被拒绝", input: gatewayInput,
         steps: [gatewaySubmit, { ...gatewayStatus, response: { status: "completed", imageUrl: "/uploads/not-image.png" } }], error: /不是有效图片/ },
     { name: "图绘返回非 http/https 协议地址被拒绝", input: gatewayInput,

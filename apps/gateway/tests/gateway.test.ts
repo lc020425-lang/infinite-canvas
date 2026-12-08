@@ -29,11 +29,14 @@ let gwApp: Awaited<ReturnType<typeof createGatewayApp>>;
 let upstreamTuhuiPollCount = 0;
 let failOpenAiNext = false;
 let lastChatRequestBody: Record<string, unknown> | null = null;
+let lastGeminiImageRequestBody: Record<string, unknown> | null = null;
 let chatResponseMode: "images" | "parts" | "markdown" | "sse" = "images";
 let lastFlowVideoBody: Record<string, unknown> | null = null;
 let lastTextProxyHeaders: http.IncomingHttpHeaders | null = null;
 let openAiVideoPollCount = 0;
 let grokVideoPollCount = 0;
+let omniUploadCount = 0;
+let lastOmniInteractionBody: Record<string, unknown> | null = null;
 
 async function jsonRequest(
     urlPath: string,
@@ -108,8 +111,13 @@ before(async () => {
                 res.end(JSON.stringify({ models: [{ name: "models/gemini-2.5-flash-image" }] }));
                 return;
             }
-            if (url === "/gemini/v1beta/models/gemini-2.5-flash-image:generateContent") {
+            if (
+                url === "/gemini/v1beta/models/gemini-2.5-flash-image:generateContent"
+                || url === "/gemini/v1beta/models/gemini-nano-banana-2.1:generateContent"
+            ) {
                 assert.equal(req.headers["x-goog-api-key"], "gem-secret-9999");
+                const rawBody = Buffer.concat(chunks).toString("utf8");
+                lastGeminiImageRequestBody = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null;
                 res.writeHead(200, { "Content-Type": "application/json" });
                 res.end(JSON.stringify({
                     candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: TINY_PNG_B64 } }] } }],
@@ -298,6 +306,66 @@ before(async () => {
                 res.end(JSON.stringify(grokVideoPollCount === 1
                     ? { status: "pending" }
                     : { status: "done", video: { url: `${upstreamBase}/flow2api-vid/tmp/result.mp4`, respect_moderation: true } }));
+                return;
+            }
+            // Gemini Omni Interactions API mock (resumable Files API + /v1beta/interactions + :download)
+            if (url === "/omni-vid/upload/v1beta/files?uploadType=resumable" && req.method === "POST") {
+                assert.equal(req.headers["x-goog-api-key"], "omni-direct-key");
+                omniUploadCount += 1;
+                res.writeHead(200, {
+                    "Content-Type": "application/json",
+                    "x-goog-upload-url": `${upstreamBase}/omni-vid/upload/v1beta/files?upload_id=u_${omniUploadCount}`,
+                });
+                res.end("{}");
+                return;
+            }
+            if (url.startsWith("/omni-vid/upload/v1beta/files?upload_id=") && req.method === "POST") {
+                assert.equal(req.headers["x-goog-api-key"], "omni-direct-key");
+                const uploadId = url.split("upload_id=")[1] ?? "u_1";
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({
+                    file: {
+                        name: `files/ref_${uploadId}`,
+                        uri: `https://generativelanguage.googleapis.com/v1beta/files/ref_${uploadId}`,
+                        state: "ACTIVE",
+                        mimeType: "image/png",
+                    },
+                }));
+                return;
+            }
+            if (url === "/omni-vid/v1beta/interactions" && req.method === "POST") {
+                assert.equal(req.headers["x-goog-api-key"], "omni-direct-key");
+                lastOmniInteractionBody = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({
+                    id: "v1_omni_test_1",
+                    status: "completed",
+                    steps: [
+                        {
+                            type: "user_input",
+                            content: [
+                                { type: "image", uri: "https://generativelanguage.googleapis.com/files/ref_u_1", mime_type: "image/png" },
+                                { type: "text", text: "showcase flower pots" },
+                            ],
+                        },
+                        {
+                            type: "model_output",
+                            content: [
+                                {
+                                    type: "video",
+                                    uri: "https://generativelanguage.googleapis.com/v1beta/files/out_vid_999:download?alt=media",
+                                    mime_type: "video/mp4",
+                                },
+                            ],
+                        },
+                    ],
+                }));
+                return;
+            }
+            if (url === "/omni-vid/v1beta/files/out_vid_999:download?alt=media" && req.method === "GET") {
+                assert.equal(req.headers["x-goog-api-key"], "omni-direct-key");
+                res.writeHead(200, { "Content-Type": "video/mp4" });
+                res.end(FAKE_MP4);
                 return;
             }
             res.writeHead(404).end();
@@ -1129,4 +1197,143 @@ test("bcrypt password hashes ($2a/$2b/$2y) verify and allow login for synced Tuh
     assert.equal(okLogin.status, 200);
     assert.equal((okLogin.data as { user: { username: string; role: string } }).user.username, "synced@cqyxcy.com");
     assert.equal((okLogin.data as { user: { username: string; role: string } }).user.role, "member");
+});
+
+test("Gemini Omni Video (gemini-video protocol): resumable Files API upload, Interactions API, 480p->720p normalization, and MP4 download", async () => {
+    const login = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "admin", password: "admin123" },
+    });
+    const adminToken = (login.data as { token: string }).token;
+
+    omniUploadCount = 0;
+    lastOmniInteractionBody = null;
+
+    const omniCh = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            name: "Gemini Omni Direct",
+            category: "video",
+            protocol: "gemini-video",
+            baseUrl: `${upstreamBase}/omni-vid/v1`,
+            apiKey: "omni-direct-key",
+            models: ["gemini-omni-1.1-flash"],
+        },
+    });
+    assert.equal(omniCh.status, 201);
+    const omniChId = (omniCh.data as { channel: { id: string } }).channel.id;
+
+    const submit = await jsonRequest("/tuhui/api/video/generate", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            provider: omniChId,
+            model: "gemini-omni-1.1-flash",
+            prompt: "showcase all 3 flower pots",
+            ratio: "16:9",
+            resolution: "480p",
+            seconds: "5",
+            images: [TINY_PNG_DATA_URL, TINY_PNG_DATA_URL, TINY_PNG_DATA_URL],
+        },
+    });
+    assert.equal(submit.status, 200);
+    const done = await pollVideoUntilDone((submit.data as { id: string }).id, adminToken);
+    assert.equal(done.status, "completed");
+    assert.match(done.videoUrl ?? "", /^\/tuhui\/uploads\/vid_.*\.mp4$/);
+    assert.equal(omniUploadCount, 3);
+    assert.ok(lastOmniInteractionBody);
+    assert.equal(lastOmniInteractionBody.model, "gemini-omni-1.1-flash");
+    const rf = lastOmniInteractionBody.response_format as Record<string, unknown>;
+    assert.equal(rf.resolution, "720p");
+    assert.equal(rf.duration, "5s");
+    assert.equal(rf.aspect_ratio, "16:9");
+    const inputs = lastOmniInteractionBody.input as Array<Record<string, unknown>>;
+    assert.equal(inputs.length, 4);
+    assert.equal(inputs[0].type, "image");
+    assert.equal(inputs[3].type, "text");
+
+    const downloaded = await fetch(`${gwBase}${done.videoUrl}`);
+    assert.equal(downloaded.status, 200);
+    assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), FAKE_MP4);
+});
+
+test("Gemini image forwarding derives imageConfig aspectRatio and imageSize from width/height and respects auto", async () => {
+    const login = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "admin", password: "admin123" },
+    });
+    assert.equal(login.status, 200);
+    const adminToken = (login.data as { token: string }).token;
+
+    const chRes = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            name: "Gemini Size Check",
+            category: "image",
+            protocol: "gemini-image",
+            baseUrl: `${upstreamBase}/gemini`,
+            apiKey: "gem-secret-9999",
+            models: ["gemini-nano-banana-2.1", "gemini-2.5-flash-image"],
+        },
+    });
+    assert.equal(chRes.status, 201);
+    const chId = (chRes.data as { channel: { id: string } }).channel.id;
+
+    // 1. width/height only (1024x1024, no aspectRatio/resolution) -> aspectRatio: "1:1", imageSize: "1K"
+    lastGeminiImageRequestBody = null;
+    const job1 = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: adminToken,
+        body: { provider: chId, model: "gemini-nano-banana-2.1", prompt: "square candle", width: 1024, height: 1024 },
+    });
+    assert.equal(job1.status, 200);
+    assert.equal((await pollUntilDone((job1.data as { id: string }).id, adminToken)).status, "completed");
+    assert.deepEqual(
+        (lastGeminiImageRequestBody?.generationConfig as { imageConfig?: unknown })?.imageConfig,
+        { aspectRatio: "1:1", imageSize: "1K" },
+    );
+
+    // 2. width/height only (1024x1536, 2:3 vertical) -> aspectRatio: "2:3", imageSize: "1K"
+    lastGeminiImageRequestBody = null;
+    const job2 = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: adminToken,
+        body: { provider: chId, model: "gemini-nano-banana-2.1", prompt: "vertical poster", width: 1024, height: 1536 },
+    });
+    assert.equal(job2.status, 200);
+    assert.equal((await pollUntilDone((job2.data as { id: string }).id, adminToken)).status, "completed");
+    assert.deepEqual(
+        (lastGeminiImageRequestBody?.generationConfig as { imageConfig?: unknown })?.imageConfig,
+        { aspectRatio: "2:3", imageSize: "1K" },
+    );
+
+    // 3. legacy gemini-2.5-flash-image with width/height -> aspectRatio only (no imageSize)
+    lastGeminiImageRequestBody = null;
+    const job3 = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: adminToken,
+        body: { provider: chId, model: "gemini-2.5-flash-image", prompt: "legacy vertical", width: 1024, height: 1536 },
+    });
+    assert.equal(job3.status, 200);
+    assert.equal((await pollUntilDone((job3.data as { id: string }).id, adminToken)).status, "completed");
+    assert.deepEqual(
+        (lastGeminiImageRequestBody?.generationConfig as { imageConfig?: unknown })?.imageConfig,
+        { aspectRatio: "2:3" },
+    );
+
+    // 4. explicit auto with no width/height -> omits imageConfig
+    lastGeminiImageRequestBody = null;
+    const job4 = await jsonRequest("/tuhui/api/generate", {
+        method: "POST",
+        token: adminToken,
+        body: { provider: chId, model: "gemini-nano-banana-2.1", prompt: "auto size", aspectRatio: "auto", resolution: "auto" },
+    });
+    assert.equal(job4.status, 200);
+    assert.equal((await pollUntilDone((job4.data as { id: string }).id, adminToken)).status, "completed");
+    assert.equal(
+        (lastGeminiImageRequestBody?.generationConfig as { imageConfig?: unknown })?.imageConfig,
+        undefined,
+    );
 });

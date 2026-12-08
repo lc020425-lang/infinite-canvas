@@ -138,12 +138,93 @@ export async function resolveImageBytes(
     return { bytes: new Uint8Array(arrayBuffer), mimeType: contentType };
 }
 
+const GEMINI_SUPPORTED_ASPECT_RATIOS: ReadonlyArray<readonly [string, number]> = [
+    ["1:1", 1],
+    ["4:5", 4 / 5],
+    ["5:4", 5 / 4],
+    ["3:4", 3 / 4],
+    ["4:3", 4 / 3],
+    ["2:3", 2 / 3],
+    ["3:2", 3 / 2],
+    ["9:16", 9 / 16],
+    ["16:9", 16 / 9],
+    ["21:9", 21 / 9],
+    ["1:4", 1 / 4],
+    ["4:1", 4],
+    ["1:8", 1 / 8],
+    ["8:1", 8],
+];
+
+function parseNumericRatio(raw?: string): number | undefined {
+    if (!raw) return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === "auto") return undefined;
+    const colon = trimmed.match(/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
+    if (colon) {
+        const w = Number(colon[1]);
+        const h = Number(colon[2]);
+        if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) return w / h;
+    }
+    const pixels = trimmed.match(/^(\d+)\s*[x×]\s*(\d+)$/i);
+    if (pixels) {
+        const w = Number(pixels[1]);
+        const h = Number(pixels[2]);
+        if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) return w / h;
+    }
+    return undefined;
+}
+
+function resolveNormalizedAspectRatio(input: GenerateInput): string | undefined {
+    const raw = (input.aspectRatio || input.customAspectRatio || "").trim();
+    if (raw && raw.toLowerCase() !== "auto") {
+        const exact = GEMINI_SUPPORTED_ASPECT_RATIOS.find(([r]) => r === raw);
+        if (exact) return exact[0];
+    }
+    const target =
+        parseNumericRatio(input.aspectRatio)
+        ?? parseNumericRatio(input.customAspectRatio)
+        ?? (input.width && input.height && input.width > 0 && input.height > 0 ? input.width / input.height : undefined);
+    if (!target || !Number.isFinite(target) || target <= 0) return undefined;
+    return GEMINI_SUPPORTED_ASPECT_RATIOS.reduce((best, item) => (
+        Math.abs(Math.log(target / item[1])) < Math.abs(Math.log(target / best[1])) ? item : best
+    ))[0];
+}
+
+function resolveImageSizeTier(input: GenerateInput, { skipLegacyGemini = false }: { skipLegacyGemini?: boolean } = {}): string | undefined {
+    if (skipLegacyGemini) {
+        const lowerModel = input.model.toLowerCase().replace(/^models\//, "");
+        if (lowerModel.startsWith("gemini-2.0") || lowerModel.startsWith("gemini-2.5")) {
+            return undefined;
+        }
+    }
+    const rawRes = (input.resolution ?? "").trim().toLowerCase();
+    if (rawRes === "512" || rawRes === "512px") return "512px";
+    if (rawRes === "1k") return "1K";
+    if (rawRes === "2k") return "2K";
+    if (rawRes === "4k") return "4K";
+
+    if (input.width && input.height && input.width > 0 && input.height > 0) {
+        const area = input.width * input.height;
+        const longEdge = Math.max(input.width, input.height);
+        if (area > 5_500_000 || longEdge >= 3840) return "4K";
+        if (area > 1_900_000 || longEdge >= 2048) return "2K";
+        return "1K";
+    }
+    return undefined;
+}
+
 function computePixelSize(input: GenerateInput): string | undefined {
     if (input.width && input.height && input.width > 0 && input.height > 0) {
         return `${Math.round(input.width)}x${Math.round(input.height)}`;
     }
     const ratioStr = input.aspectRatio || input.customAspectRatio;
     if (!ratioStr) return undefined;
+    const pixelMatch = ratioStr.trim().match(/^(\d+)\s*[x×]\s*(\d+)$/i);
+    if (pixelMatch) {
+        const w = Number(pixelMatch[1]);
+        const h = Number(pixelMatch[2]);
+        if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) return `${w}x${h}`;
+    }
     const match = ratioStr.trim().match(/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
     if (!match) return undefined;
     const w = Number(match[1]);
@@ -363,10 +444,11 @@ async function forwardGeminiImage(baseUrl: string, apiKey: string, input: Genera
         });
     }
 
-    const aspectRatio = input.aspectRatio || input.customAspectRatio;
+    const aspectRatio = resolveNormalizedAspectRatio(input);
+    const imageSize = resolveImageSizeTier(input, { skipLegacyGemini: true });
     const imageConfig: Record<string, string> = {};
     if (aspectRatio) imageConfig.aspectRatio = aspectRatio;
-    if (input.resolution) imageConfig.imageSize = input.resolution.toUpperCase();
+    if (imageSize) imageConfig.imageSize = imageSize;
 
     const modelName = encodeURIComponent(input.model.replace(/^models\//, ""));
     const endpoint = `${v1betaRoot}/models/${modelName}:generateContent`;
@@ -649,9 +731,10 @@ async function forwardOpenAiChat(baseUrl: string, apiKey: string, input: Generat
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
     const refs = input.sourceImages ?? input.referenceImages ?? [];
-    const aspectRatio = input.aspectRatio || input.customAspectRatio;
-    const resolutionUpper = input.resolution ? input.resolution.toUpperCase() : undefined;
-    const resolutionLower = input.resolution ? input.resolution.toLowerCase() : undefined;
+    const aspectRatio = resolveNormalizedAspectRatio(input);
+    const resolvedSizeTier = resolveImageSizeTier(input);
+    const resolutionUpper = resolvedSizeTier ? resolvedSizeTier.toUpperCase() : undefined;
+    const resolutionLower = resolvedSizeTier ? resolvedSizeTier.toLowerCase() : undefined;
 
     const imageConfigSnake: Record<string, string> = {};
     const imageConfigCamel: Record<string, string> = {};

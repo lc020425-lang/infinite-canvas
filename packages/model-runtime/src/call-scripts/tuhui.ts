@@ -61,8 +61,10 @@ function normalizeRatio(raw) {
 }
 if (options.size && !options.resolution && /^\d+x\d+$/.test(options.size)) {
     [body.width, body.height] = options.size.split("x").map(Number);
-} else if (options.ratio) {
-    const ratio = normalizeRatio(options.ratio);
+}
+const rawRatio = options.ratio || (body.width && body.height ? body.width + ":" + body.height : "");
+if (rawRatio) {
+    const ratio = normalizeRatio(rawRatio);
     if (ratio) {
         body[fixedRatios.includes(ratio) ? "aspectRatio" : "customAspectRatio"] = ratio;
     }

@@ -356,8 +356,321 @@ async function forwardGrokVideo(baseUrl: string, apiKey: string, input: Generate
     return { ...downloaded, upstreamStatus: 200 };
 }
 
-/** 4. gemini-video: POST /v1beta/models/{model}:predictLongRunning -> GET /v1beta/{name} */
+/** 4. gemini-video: Omni models via Interactions API (/v1beta/interactions); Veo models via :predictLongRunning */
+const GEMINI_OMNI_INTERACTION_TIMEOUT_MS = 12 * 60 * 1000;
+
+function isGeminiOmniVideoModel(model: string): boolean {
+    return /^gemini-omni/i.test(model.replace(/^models\//i, "").trim());
+}
+
+function normalizeGeminiOmniResolution(raw?: string): string {
+    const val = (raw ?? "").trim().toLowerCase();
+    if (!val || val === "auto") return "720p";
+    if (val === "360p") return "360p";
+    if (val === "480p" || val === "540p" || val === "720p" || val === "hd") return "720p";
+    if (val === "1080p" || val === "2k" || val === "fhd") return "1080p";
+    if (val === "4k" || val === "2160p" || val === "uhd") return "4k";
+    return "720p";
+}
+
+function normalizeGeminiOmniDuration(raw: string | undefined, model: string): string {
+    const cleaned = (raw ?? "").trim().toLowerCase().replace(/s$/i, "");
+    const parsed = Number(cleaned);
+    const maxSec = /1\.1/i.test(model) ? 10 : 15;
+    const sec = Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 5;
+    return `${Math.max(3, Math.min(maxSec, sec))}s`;
+}
+
+function extractGeminiInteractionVideoUri(payload: unknown): string | null {
+    const walk = (node: unknown, depth: number): string | null => {
+        if (!node || depth > 12) return null;
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                const found = walk(item, depth + 1);
+                if (found) return found;
+            }
+            return null;
+        }
+        if (typeof node === "object") {
+            const rec = node as Record<string, unknown>;
+            if (rec.type === "user_input") return null;
+            const mime = typeof rec.mime_type === "string"
+                ? rec.mime_type.toLowerCase()
+                : typeof rec.mimeType === "string"
+                    ? rec.mimeType.toLowerCase()
+                    : "";
+            if (typeof rec.uri === "string" && rec.uri.includes("files/") && rec.type !== "image" && !mime.startsWith("image/")) {
+                if (rec.type === "video" || mime.startsWith("video/") || rec.uri.includes(":download") || !rec.type) {
+                    return rec.uri;
+                }
+            }
+            for (const key of ["outputs", "steps", "content", "parts", "video", "output_video"]) {
+                if (key in rec) {
+                    const found = walk(rec[key], depth + 1);
+                    if (found) return found;
+                }
+            }
+            for (const val of Object.values(rec)) {
+                const found = walk(val, depth + 1);
+                if (found) return found;
+            }
+        }
+        return null;
+    };
+    return walk(payload, 0);
+}
+
+async function uploadGeminiFile(
+    apiOrigin: string,
+    v1betaRoot: string,
+    apiKey: string,
+    bytes: Uint8Array,
+    mimeType: string,
+    displayName: string,
+): Promise<{ uri: string; mimeType: string }> {
+    const startResp = await fetchGeminiWithFallback(`${apiOrigin}/upload/v1beta/files?uploadType=resumable`, apiKey, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": String(bytes.byteLength),
+            "X-Goog-Upload-Header-Content-Type": mimeType,
+        },
+        body: JSON.stringify({ file: { display_name: displayName } }),
+        signal: AbortSignal.timeout(60_000),
+    }).catch((err: unknown) => {
+        throw new ForwarderError("上传 Gemini 参考素材失败", sanitizeSecret(String(err), apiKey));
+    });
+
+    if (!startResp.ok) {
+        const errPayload = await readResponsePayload(startResp);
+        throw new ForwarderError(extractUpstreamError(errPayload, `上传 Gemini 参考素材失败（HTTP ${startResp.status}）`, apiKey), undefined, startResp.status);
+    }
+    let uploadUrl = startResp.headers.get("x-goog-upload-url") ?? "";
+    await startResp.body?.cancel().catch(() => undefined);
+    if (!uploadUrl) {
+        throw new ForwarderError("Gemini Files API 未返回上传地址", undefined, startResp.status);
+    }
+    if (uploadUrl.startsWith("https://generativelanguage.googleapis.com") && !apiOrigin.includes("generativelanguage.googleapis.com")) {
+        uploadUrl = `${apiOrigin}${uploadUrl.slice("https://generativelanguage.googleapis.com".length)}`;
+    }
+
+    const uploadResp = await fetchGeminiWithFallback(uploadUrl, apiKey, {
+        method: "POST",
+        headers: {
+            "Content-Type": mimeType,
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize",
+        },
+        body: new Uint8Array(bytes),
+        signal: AbortSignal.timeout(120_000),
+    }).catch((err: unknown) => {
+        throw new ForwarderError("传输 Gemini 参考素材失败", sanitizeSecret(String(err), apiKey));
+    });
+
+    const uploadPayload = await readResponsePayload(uploadResp);
+    if (!uploadResp.ok) {
+        throw new ForwarderError(extractUpstreamError(uploadPayload, `传输 Gemini 参考素材失败（HTTP ${uploadResp.status}）`, apiKey), undefined, uploadResp.status);
+    }
+    const rawRec = (uploadPayload && typeof uploadPayload === "object" ? uploadPayload : {}) as {
+        file?: Record<string, unknown>;
+        name?: unknown;
+        uri?: unknown;
+        state?: unknown;
+        mimeType?: unknown;
+        mime_type?: unknown;
+    };
+    let meta: Record<string, unknown> = (rawRec.file && typeof rawRec.file === "object") ? rawRec.file : (rawRec as Record<string, unknown>);
+    const fileName = typeof meta.name === "string" ? meta.name.replace(/^\/+/, "") : "";
+
+    if (meta.state === "PROCESSING" && fileName) {
+        const deadline = Date.now() + 60_000;
+        while (Date.now() < deadline) {
+            await sleep(1500);
+            const stResp = await fetchGeminiWithFallback(`${v1betaRoot}/${fileName}`, apiKey, {
+                method: "GET",
+                signal: AbortSignal.timeout(20_000),
+            });
+            const stPayload = await readResponsePayload(stResp);
+            if (!stResp.ok) {
+                throw new ForwarderError(extractUpstreamError(stPayload, `查询 Gemini 素材状态失败（HTTP ${stResp.status}）`, apiKey), undefined, stResp.status);
+            }
+            const stRec = (stPayload && typeof stPayload === "object" ? stPayload : {}) as { file?: Record<string, unknown> };
+            meta = (stRec.file && typeof stRec.file === "object") ? stRec.file : (stRec as Record<string, unknown>);
+            if (meta.state === "ACTIVE") break;
+            if (meta.state === "FAILED") {
+                throw new ForwarderError("Gemini 参考素材处理失败");
+            }
+        }
+    }
+
+    const rawUri = typeof meta.uri === "string" ? meta.uri : fileName;
+    const match = rawUri.match(/files\/([A-Za-z0-9_-]+)/);
+    if (!match) {
+        throw new ForwarderError("Gemini Files API 未返回有效素材 URI");
+    }
+    const resolvedMime = (typeof meta.mimeType === "string" && meta.mimeType)
+        || (typeof meta.mime_type === "string" && meta.mime_type)
+        || mimeType;
+    return {
+        uri: `https://generativelanguage.googleapis.com/files/${match[1]}`,
+        mimeType: resolvedMime,
+    };
+}
+
+async function forwardGeminiOmniVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+    const base = normalizeBaseUrl(baseUrl);
+    const apiOrigin = base.replace(/\/v1(?:beta)?$/i, "");
+    const v1betaRoot = `${apiOrigin}/v1beta`;
+    const normalizedModel = input.model.replace(/^models\//i, "").trim();
+
+    const images = input.images ?? [];
+    const inputParts: Array<Record<string, unknown>> = [];
+    if (images.length > 0) {
+        const uploadedImages = await Promise.all(images.map(async (src, idx) => {
+            const img = await resolveImageBytes(src, undefined, apiKey);
+            const ext = img.mimeType.split("/")[1] || "png";
+            return uploadGeminiFile(apiOrigin, v1betaRoot, apiKey, img.bytes, img.mimeType, `ref-${idx}.${ext}`);
+        }));
+        for (const uploaded of uploadedImages) {
+            inputParts.push({
+                type: "image",
+                uri: uploaded.uri,
+                mime_type: uploaded.mimeType,
+            });
+        }
+    }
+
+    let promptText = input.prompt;
+    const hasExplicitTags = promptText.includes("<FIRST_FRAME>") || promptText.includes("<LAST_FRAME>") || promptText.includes("[#");
+    if (!hasExplicitTags && images.length > 0 && input.mode !== "reference") {
+        if (images.length === 1) {
+            promptText = `<FIRST_FRAME> ${promptText}`;
+        } else if (images.length === 2) {
+            promptText = `<FIRST_FRAME> <LAST_FRAME> ${promptText}`;
+        }
+    }
+    inputParts.push({ type: "text", text: promptText });
+
+    const responseFormat: Record<string, unknown> = {
+        type: "video",
+        delivery: "uri",
+        aspect_ratio: input.ratio && input.ratio !== "auto" ? input.ratio : "16:9",
+        duration: normalizeGeminiOmniDuration(input.seconds, normalizedModel),
+        resolution: normalizeGeminiOmniResolution(input.resolution),
+    };
+
+    const createdResp = await fetchGeminiWithFallback(`${v1betaRoot}/interactions`, apiKey, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            model: normalizedModel,
+            input: inputParts,
+            response_format: responseFormat,
+        }),
+        signal: AbortSignal.timeout(GEMINI_OMNI_INTERACTION_TIMEOUT_MS),
+    }).catch((err: unknown) => {
+        throw new ForwarderError("无法连接 Gemini Omni 视频服务", sanitizeSecret(String(err), apiKey));
+    });
+
+    const created = await readResponsePayload(createdResp);
+    if (!createdResp.ok) {
+        throw new ForwarderError(extractUpstreamError(created, `Gemini Omni 视频提交失败（HTTP ${createdResp.status}）`, apiKey), undefined, createdResp.status);
+    }
+
+    const createdRec = (created && typeof created === "object" ? created : {}) as {
+        id?: string;
+        status?: string;
+        error?: unknown;
+    };
+    if (createdRec.error) {
+        throw new ForwarderError(extractUpstreamError(createdRec, "Gemini Omni 视频生成失败", apiKey), undefined, createdResp.status);
+    }
+
+    const status = (createdRec.status ?? "").toLowerCase();
+    let videoUri = extractGeminiInteractionVideoUri(created);
+
+    if (!videoUri && createdRec.id) {
+        if (status === "failed" || status === "cancelled" || status === "error") {
+            throw new ForwarderError(extractUpstreamError(createdRec, "Gemini Omni 视频生成失败", apiKey));
+        }
+        if (status === "completed" || status === "succeeded") {
+            const getResp = await fetchGeminiWithFallback(`${v1betaRoot}/interactions/${encodeURIComponent(createdRec.id)}`, apiKey, {
+                method: "GET",
+                signal: AbortSignal.timeout(30_000),
+            });
+            const getPayload = await readResponsePayload(getResp);
+            if (!getResp.ok) {
+                throw new ForwarderError(extractUpstreamError(getPayload, `查询 Gemini Omni 视频失败（HTTP ${getResp.status}）`, apiKey), undefined, getResp.status);
+            }
+            videoUri = extractGeminiInteractionVideoUri(getPayload);
+        } else {
+            const polled = await pollUntilVideo(
+                async () => {
+                    const resp = await fetchGeminiWithFallback(`${v1betaRoot}/interactions/${encodeURIComponent(createdRec.id!)}`, apiKey, {
+                        method: "GET",
+                        signal: AbortSignal.timeout(30_000),
+                    });
+                    const payload = await readResponsePayload(resp);
+                    if (!resp.ok) {
+                        throw new ForwarderError(extractUpstreamError(payload, `查询 Gemini Omni 视频失败（HTTP ${resp.status}）`, apiKey), undefined, resp.status);
+                    }
+                    return payload as { status?: string; error?: unknown };
+                },
+                (state) => {
+                    if (state.error) throw new ForwarderError(extractUpstreamError(state, "Gemini Omni 视频生成失败", apiKey));
+                    const st = (state.status ?? "").toLowerCase();
+                    if (st === "failed" || st === "cancelled" || st === "error") {
+                        throw new ForwarderError(extractUpstreamError(state, "Gemini Omni 视频生成失败", apiKey));
+                    }
+                    if (st === "completed" || st === "succeeded") {
+                        const uri = extractGeminiInteractionVideoUri(state);
+                        if (!uri) throw new ForwarderError("Gemini Omni 视频未返回成片地址");
+                        return { done: true, url: uri };
+                    }
+                    return { done: false };
+                },
+            );
+            videoUri = polled.url ?? null;
+        }
+    }
+
+    if (!videoUri) {
+        throw new ForwarderError("Gemini Omni 视频未返回成片地址");
+    }
+
+    const fileMatch = videoUri.match(/files\/([A-Za-z0-9_-]+)/);
+    const downloadUrl = fileMatch ? `${v1betaRoot}/files/${fileMatch[1]}:download?alt=media` : videoUri;
+    const dlResp = await fetchGeminiWithFallback(downloadUrl, apiKey, {
+        method: "GET",
+        signal: AbortSignal.timeout(180_000),
+    }).catch((err: unknown) => {
+        throw new ForwarderError("下载 Gemini Omni 视频失败", sanitizeSecret(String(err), apiKey));
+    });
+    if (!dlResp.ok) {
+        const errPayload = await readResponsePayload(dlResp);
+        throw new ForwarderError(extractUpstreamError(errPayload, `下载 Gemini Omni 视频失败（HTTP ${dlResp.status}）`, apiKey), undefined, dlResp.status);
+    }
+    const rawMime = (dlResp.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    const mimeType = rawMime.startsWith("video/") ? rawMime : "video/mp4";
+    if (rawMime.startsWith("text/html") || rawMime.includes("application/json")) {
+        throw new ForwarderError("上游返回的内容不是有效视频文件", `Unexpected content-type: ${rawMime}`);
+    }
+    const buf = new Uint8Array(await dlResp.arrayBuffer());
+    if (buf.byteLength === 0) {
+        throw new ForwarderError("上游返回的视频文件为空");
+    }
+    if (buf.byteLength > MAX_VIDEO_BYTES) {
+        return { mimeType, externalUrl: downloadUrl, upstreamStatus: 200 };
+    }
+    return { bytes: buf, mimeType, upstreamStatus: 200 };
+}
+
 async function forwardGeminiVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+    if (isGeminiOmniVideoModel(input.model)) {
+        return forwardGeminiOmniVideo(baseUrl, apiKey, input);
+    }
     const base = normalizeBaseUrl(baseUrl);
     const v1betaRoot = `${base.replace(/\/v1(?:beta)?$/i, "")}/v1beta`;
     const instance: Record<string, unknown> = { prompt: input.prompt };
