@@ -758,10 +758,14 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                               size: generationConfig.size,
                               quality: generationConfig.quality,
                               ...(generationConfig.background ? { background: generationConfig.background } : {}),
-                              count: savedImageMetadata.count || 1,
+                              ...(savedImageMetadata.count ? { count: savedImageMetadata.count } : {}),
                               references: savedImageMetadata.references,
                           }
-                        : buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, 1, retryImages);
+                        : (() => {
+                              const built = buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, savedImageMetadata?.count || 1, retryImages);
+                              if (!savedImageMetadata?.count) delete built.count;
+                              return built;
+                          })();
                     return prev.map((item) => {
                         if (item.id !== node.id || imageId && !item.metadata?.images?.some((image) => image.id === imageId)) return item;
                         const makePrimary = !imageId || item.metadata?.primaryImageId === imageId || !(item.metadata?.storageKey || item.metadata?.content);

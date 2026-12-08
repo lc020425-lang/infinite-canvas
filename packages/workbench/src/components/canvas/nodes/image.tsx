@@ -59,8 +59,8 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
     const images = node.metadata?.images || [];
     const batchCount = images.length;
     const isBatchRoot = batchCount > 1;
-    const primaryImageId = node.metadata?.primaryImageId || images[0]?.id;
-    const primaryImage = images.find((image) => image.id === primaryImageId);
+    const primaryImage = images.find((image) => image.id === node.metadata?.primaryImageId) || images[0];
+    const primaryImageId = primaryImage?.id;
     const primarySource = hasImage ? previewUrlFor(resource.storageKey) : undefined;
 
     let content;
