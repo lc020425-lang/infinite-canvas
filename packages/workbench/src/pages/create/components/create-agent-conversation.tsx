@@ -5,6 +5,7 @@ import type { CreateLog } from "@workbench/services/create/logs";
 import type { CreateAgentItem, CreateAgentThread } from "@workbench/services/create/agent-logs";
 import type { AiConfig } from "@workbench/stores/use-config-store";
 import { CreateAgentGenerationCard } from "./create-agent-generation-card";
+import { ImageThumbnail } from "@workbench/components/image-thumbnail";
 import { readPlanSteps } from "../create-agent-plan";
 import { getAgentUsage } from "@workbench/lib/agent/agent-chat-usage";
 import { CreateEntry, type CreateEntryActions } from "./create-entry";
@@ -82,7 +83,16 @@ function AgentItem({ item, logs, config, actions, onConfirmGeneration, onRejectG
     onConfirmGeneration: (item: Extract<CreateAgentItem, { role: "tool" }>, overrides: Partial<AiConfig>) => Promise<void>;
     onRejectGeneration: (item: Extract<CreateAgentItem, { role: "tool" }>) => void;
 }) {
-    if (item.role === "user") return <Message from="user" className="max-w-[85%]"><MessageContent className="whitespace-pre-wrap break-words text-[15px] leading-7">{item.text}</MessageContent></Message>;
+    if (item.role === "user") return (
+        <Message from="user" className="max-w-[85%]">
+            {item.references?.length ? <div className="mb-1.5 flex flex-wrap justify-end gap-1.5">
+                {item.references.map((reference) => <div key={reference.id} className="size-12 shrink-0 overflow-hidden rounded-lg border bg-muted" title={reference.name}>
+                    {reference.storageKey ? <ImageThumbnail storageKey={reference.storageKey} alt={reference.name} className="size-full" /> : reference.url || reference.dataUrl ? <img src={reference.url || reference.dataUrl} alt={reference.name} className="size-full object-cover" /> : null}
+                </div>)}
+            </div> : null}
+            <MessageContent className="whitespace-pre-wrap break-words text-[15px] leading-7">{item.text}</MessageContent>
+        </Message>
+    );
     if (item.role === "error") return <p role="status" className="text-sm leading-6 text-muted-foreground">{item.text}</p>;
     if (item.role === "notice") return (
         <div className="rounded-lg border border-dashed px-3 py-2 text-xs leading-5 text-muted-foreground">

@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
+import net from "node:net";
 import { normalizeBaseUrl } from "./store.ts";
 import type { ChannelProtocol, GenerateInput, GenerateVideoInput } from "./types.ts";
 import { forwardVideoByProtocol, type VideoForwardResult } from "./video-forwarder.ts";
@@ -43,7 +45,7 @@ export function sanitizeSecret(text: string, secret?: string): string {
 export function extractUpstreamError(data: unknown, fallback: string, secret?: string): string {
     if (typeof data === "string") {
         const trimmed = data.trim();
-        if (trimmed && !trimmed.startsWith("<")) return sanitizeSecret(trimmed.slice(0, 300), secret);
+        if (trimmed && !trimmed.startsWith("<")) return sanitizeSecret(trimmed, secret).slice(0, 300);
         return fallback;
     }
     if (data && typeof data === "object") {
@@ -54,7 +56,7 @@ export function extractUpstreamError(data: unknown, fallback: string, secret?: s
             || (record.error && typeof record.error === "object" && typeof record.error.message === "string" && record.error.message)
             || (typeof record.message === "string" && record.message)
             || "";
-        if (raw) return sanitizeSecret(raw.slice(0, 300), secret);
+        if (raw) return sanitizeSecret(raw, secret).slice(0, 300);
     }
     return fallback;
 }
@@ -88,54 +90,200 @@ export async function fetchGeminiWithFallback(
     return first;
 }
 
+/** Lossless magic-byte MIME detection (never re-encodes or modifies image bytes). */
+export function sniffImageMimeType(bytes: Uint8Array): string | null {
+    if (bytes.byteLength >= 8
+        && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+        && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+        return "image/png";
+    }
+    if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+        return "image/jpeg";
+    }
+    if (bytes.byteLength >= 6
+        && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+        && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) {
+        return "image/gif";
+    }
+    if (bytes.byteLength >= 12
+        && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+        && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+        return "image/webp";
+    }
+    return null;
+}
+
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+    const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+    if (net.isIPv4(ip)) {
+        const parts = ip.split(".").map(Number);
+        if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+        const [a, b] = parts;
+        if (a === 0 || a === 10 || a === 127) return true;
+        if (a === 169 && b === 254) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+        if (a === 192 && b === 168) return true;
+        if (a === 100 && b >= 64 && b <= 127) return true;
+        if (a >= 224) return true;
+        return false;
+    }
+    if (net.isIPv6(ip)) {
+        if (ip === "::" || ip === "::1") return true;
+        if (ip.startsWith("::ffff:")) {
+            const mapped = ip.slice(7);
+            if (net.isIPv4(mapped)) return isPrivateOrReservedIp(mapped);
+            return true;
+        }
+        if (/^(fc|fd|fe[89ab]|ff)/i.test(ip)) return true;
+        return false;
+    }
+    return true;
+}
+
+export async function assertPublicHttpUrl(url: URL): Promise<void> {
+    if (process.env.GATEWAY_ALLOW_PRIVATE_URLS === "1") return;
+    const hostname = url.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (!hostname || hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
+        throw new ForwarderError("不支持访问内网或本地参考图地址");
+    }
+    if (net.isIP(hostname)) {
+        if (isPrivateOrReservedIp(hostname)) {
+            throw new ForwarderError("不支持访问内网或本地参考图地址");
+        }
+        return;
+    }
+    let resolved: Array<{ address: string }>;
+    try {
+        resolved = await dns.lookup(hostname, { all: true });
+    } catch {
+        throw new ForwarderError("无法解析参考图域名地址");
+    }
+    if (!resolved.length || resolved.some((entry) => isPrivateOrReservedIp(entry.address))) {
+        throw new ForwarderError("不支持访问内网或本地参考图地址");
+    }
+}
+
 export function parseDataUrl(source: string): { mimeType: string; base64: string; bytes: Uint8Array } | null {
-    const match = source.match(/^data:([^;,]+);base64,(.+)$/i);
+    const match = source.match(/^\s*data:([^;,]+)(?:;[^;,]*)*;base64,([\s\S]+)$/i);
     if (!match) return null;
     const mimeType = match[1].trim().toLowerCase();
-    const base64 = match[2].trim();
+    const base64 = match[2].replace(/\s+/g, "");
+    if (!base64) return null;
     const bytes = Uint8Array.from(Buffer.from(base64, "base64"));
     return { mimeType, base64, bytes };
+}
+
+export function decodeBase64Image(raw: string, fallbackMime = "image/png"): { bytes: Uint8Array; mimeType: string } {
+    const parsed = parseDataUrl(raw);
+    const bytes = parsed ? parsed.bytes : Uint8Array.from(Buffer.from(raw.replace(/\s+/g, ""), "base64"));
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
+        throw new ForwarderError("上游返回的图片数据无效");
+    }
+    const sniffed = sniffImageMimeType(bytes);
+    const declared = (parsed?.mimeType || fallbackMime).split(";")[0].trim().toLowerCase();
+    const mimeType = sniffed || (declared.startsWith("image/") ? declared : "image/png");
+    return { bytes, mimeType };
 }
 
 export async function resolveImageBytes(
     source: string,
     extraHeaders?: Record<string, string>,
     secret?: string,
+    options?: { blockPrivateNetwork?: boolean; geminiApiKey?: string },
 ): Promise<{ bytes: Uint8Array; mimeType: string }> {
     const parsed = parseDataUrl(source);
     if (parsed) {
-        if (!parsed.mimeType.startsWith("image/")) {
+        if (parsed.bytes.byteLength === 0 || parsed.bytes.byteLength > MAX_IMAGE_BYTES) {
+            throw new ForwarderError("图片大小超出限制或内容为空");
+        }
+        const sniffed = sniffImageMimeType(parsed.bytes);
+        const mimeType = parsed.mimeType.startsWith("image/")
+            ? (sniffed ?? parsed.mimeType)
+            : (sniffed ?? "");
+        if (!mimeType.startsWith("image/")) {
             throw new ForwarderError("上游返回的图片格式不受支持");
         }
-        return { bytes: parsed.bytes, mimeType: parsed.mimeType };
+        return { bytes: parsed.bytes, mimeType };
     }
-    let url: URL;
+    let currentUrl: URL;
     try {
-        url = new URL(source);
+        currentUrl = new URL(source);
     } catch {
         throw new ForwarderError("上游返回的图片地址无效");
     }
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
+    if (currentUrl.protocol !== "http:" && currentUrl.protocol !== "https:") {
         throw new ForwarderError("上游返回的图片地址协议不受支持");
     }
-    const response = await fetch(url.href, {
-        headers: extraHeaders,
-        signal: AbortSignal.timeout(60_000),
-    }).catch((err: unknown) => {
-        throw new ForwarderError("下载生成图片失败", sanitizeSecret(String(err), secret));
-    });
+
+    const initialOrigin = currentUrl.origin;
+    let response: Response | null = null;
+    for (let redirectHop = 0; redirectHop <= 3; redirectHop += 1) {
+        if (options?.blockPrivateNetwork) {
+            await assertPublicHttpUrl(currentUrl);
+        }
+        const sendAuth = currentUrl.origin === initialOrigin;
+        const headers = sendAuth ? extraHeaders : undefined;
+        const useGemini = Boolean(options?.geminiApiKey) && (sendAuth || isOfficialGoogleHost(currentUrl.href));
+        const res = await (useGemini
+            ? fetchGeminiWithFallback(currentUrl.href, options!.geminiApiKey!, {
+                method: "GET",
+                headers,
+                redirect: options?.blockPrivateNetwork ? "manual" : "follow",
+                signal: AbortSignal.timeout(60_000),
+            })
+            : fetch(currentUrl.href, {
+                headers,
+                redirect: options?.blockPrivateNetwork ? "manual" : "follow",
+                signal: AbortSignal.timeout(60_000),
+            })).catch((err: unknown) => {
+            throw new ForwarderError("下载生成图片失败", sanitizeSecret(String(err), secret));
+        });
+
+        if (options?.blockPrivateNetwork && res.status >= 300 && res.status < 400) {
+            const loc = res.headers.get("location");
+            await res.body?.cancel().catch(() => undefined);
+            if (!loc || redirectHop === 3) {
+                throw new ForwarderError("图片地址重定向次数过多或无效");
+            }
+            const nextUrl = new URL(loc, currentUrl);
+            if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+                throw new ForwarderError("上游返回的图片地址协议不受支持");
+            }
+            currentUrl = nextUrl;
+            continue;
+        }
+        response = res;
+        break;
+    }
+
+    if (!response) {
+        throw new ForwarderError("下载生成图片失败");
+    }
     if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         throw new ForwarderError(`下载生成图片失败（HTTP ${response.status}）`, undefined, response.status);
     }
-    const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-    if (!contentType.startsWith("image/")) {
-        throw new ForwarderError("上游返回的内容不是有效图片", `Unexpected content-type: ${contentType}`);
+    const contentLength = Number(response.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new ForwarderError("上游返回的图片大小超出限制");
     }
+    const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
     const arrayBuffer = await response.arrayBuffer();
     if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > MAX_IMAGE_BYTES) {
         throw new ForwarderError("上游返回的图片大小异常");
     }
-    return { bytes: new Uint8Array(arrayBuffer), mimeType: contentType };
+    const bytes = new Uint8Array(arrayBuffer);
+    const sniffed = sniffImageMimeType(bytes);
+    const resolvedMime = contentType.startsWith("image/")
+        ? (sniffed ?? contentType)
+        : (sniffed && (!contentType || contentType === "application/octet-stream" || contentType === "binary/octet-stream")
+            ? sniffed
+            : "");
+    if (!resolvedMime.startsWith("image/")) {
+        throw new ForwarderError("上游返回的内容不是有效图片", `Unexpected content-type: ${contentType}`);
+    }
+    return { bytes, mimeType: resolvedMime };
 }
 
 const GEMINI_SUPPORTED_ASPECT_RATIOS: ReadonlyArray<readonly [string, number]> = [
@@ -214,22 +362,40 @@ function resolveImageSizeTier(input: GenerateInput, { skipLegacyGemini = false }
 }
 
 function computePixelSize(input: GenerateInput): string | undefined {
+    const lowerModel = input.model.toLowerCase();
+    const snapOpenAiModel = (w: number, h: number): string | null => {
+        const ratio = w / h;
+        if (lowerModel.startsWith("dall-e-3")) {
+            if (ratio > 1.2) return "1792x1024";
+            if (ratio < 0.83) return "1024x1792";
+            return "1024x1024";
+        }
+        if (lowerModel.startsWith("gpt-image-")) {
+            if (ratio > 1.15) return "1536x1024";
+            if (ratio < 0.87) return "1024x1536";
+            return "1024x1024";
+        }
+        return null;
+    };
     if (input.width && input.height && input.width > 0 && input.height > 0) {
         return `${Math.round(input.width)}x${Math.round(input.height)}`;
     }
-    const ratioStr = input.aspectRatio || input.customAspectRatio;
-    if (!ratioStr) return undefined;
-    const pixelMatch = ratioStr.trim().match(/^(\d+)\s*[x×]\s*(\d+)$/i);
+    const rawAspect = (input.aspectRatio ?? "").trim();
+    const ratioStr = (rawAspect && rawAspect.toLowerCase() !== "auto" ? rawAspect : "") || (input.customAspectRatio ?? "").trim();
+    if (!ratioStr || ratioStr.toLowerCase() === "auto") return undefined;
+    const pixelMatch = ratioStr.match(/^(\d+)\s*[x×]\s*(\d+)$/i);
     if (pixelMatch) {
         const w = Number(pixelMatch[1]);
         const h = Number(pixelMatch[2]);
         if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) return `${w}x${h}`;
     }
-    const match = ratioStr.trim().match(/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
+    const match = ratioStr.match(/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
     if (!match) return undefined;
     const w = Number(match[1]);
     const h = Number(match[2]);
     if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return undefined;
+    const snapped = snapOpenAiModel(w, h);
+    if (snapped) return snapped;
     const scale = (input.resolution ?? "1k").toLowerCase();
     const longSide = scale === "4k" ? 2048 : scale === "2k" ? 1536 : 1024;
     const landscape = w >= h;
@@ -333,7 +499,7 @@ async function forwardOpenAiImage(baseUrl: string, apiKey: string, input: Genera
         if (input.background) form.set("background", input.background);
         const fieldName = refs.length > 1 ? "image[]" : "image";
         for (let i = 0; i < refs.length; i++) {
-            const img = await resolveImageBytes(refs[i], undefined, apiKey);
+            const img = await resolveImageBytes(refs[i], undefined, apiKey, { blockPrivateNetwork: true });
             const ext = img.mimeType.split("/")[1] || "png";
             form.append(fieldName, new Blob([Buffer.from(img.bytes)], { type: img.mimeType }), `ref-${i}.${ext}`);
         }
@@ -407,22 +573,26 @@ async function forwardOpenAiImage(baseUrl: string, apiKey: string, input: Genera
 
     const first = record.data?.[0] ?? record.images?.[0];
     if (typeof first === "string") {
-        const resolved = await resolveImageBytes(first, undefined, apiKey);
+        const resolvedUrl = first.startsWith("data:") ? first : new URL(first, `${base}/`).href;
+        const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+        const resolved = await resolveImageBytes(resolvedUrl, sameOrigin && apiKey ? authHeaders : undefined, apiKey);
         return { ...resolved, upstreamStatus: response.status };
     }
     if (first && typeof first === "object") {
         if (typeof first.b64_json === "string" && first.b64_json) {
-            const mimeType = typeof (first as { mime_type?: string }).mime_type === "string"
+            const declaredMime = typeof (first as { mime_type?: string }).mime_type === "string"
                 ? (first as { mime_type?: string }).mime_type!
                 : "image/png";
+            const decoded = decodeBase64Image(first.b64_json, declaredMime);
             return {
-                bytes: Uint8Array.from(Buffer.from(first.b64_json, "base64")),
-                mimeType,
+                ...decoded,
                 upstreamStatus: response.status,
             };
         }
         if (typeof first.url === "string" && first.url) {
-            const resolved = await resolveImageBytes(first.url, undefined, apiKey);
+            const resolvedUrl = first.url.startsWith("data:") ? first.url : new URL(first.url, `${base}/`).href;
+            const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+            const resolved = await resolveImageBytes(resolvedUrl, sameOrigin && apiKey ? authHeaders : undefined, apiKey);
             return { ...resolved, upstreamStatus: response.status };
         }
     }
@@ -435,7 +605,7 @@ async function forwardGeminiImage(baseUrl: string, apiKey: string, input: Genera
     const refs = input.sourceImages ?? input.referenceImages ?? [];
     const parts: Array<Record<string, unknown>> = [{ text: input.prompt }];
     for (const ref of refs) {
-        const resolved = await resolveImageBytes(ref, undefined, apiKey);
+        const resolved = await resolveImageBytes(ref, undefined, apiKey, { blockPrivateNetwork: true });
         parts.push({
             inlineData: {
                 mimeType: resolved.mimeType,
@@ -498,13 +668,13 @@ async function forwardGeminiImage(baseUrl: string, apiKey: string, input: Genera
         for (const part of candidate.content?.parts ?? []) {
             const inline = part.inlineData ?? part.inline_data;
             if (inline && typeof inline.data === "string" && inline.data) {
-                const mimeType =
+                const declaredMime =
                     ("mimeType" in inline && typeof inline.mimeType === "string" ? inline.mimeType : undefined)
                     || ("mime_type" in inline && typeof inline.mime_type === "string" ? inline.mime_type : undefined)
                     || "image/png";
+                const decoded = decodeBase64Image(inline.data, declaredMime);
                 return {
-                    bytes: Uint8Array.from(Buffer.from(inline.data, "base64")),
-                    mimeType,
+                    ...decoded,
                     upstreamStatus: response.status,
                 };
             }
@@ -512,10 +682,13 @@ async function forwardGeminiImage(baseUrl: string, apiKey: string, input: Genera
                 const resolvedUri = part.fileData.fileUri.startsWith("data:")
                     ? part.fileData.fileUri
                     : new URL(part.fileData.fileUri, `${base}/`).href;
+                const sameOrigin = !resolvedUri.startsWith("data:") && new URL(resolvedUri).origin === new URL(base).origin;
+                const useGeminiAuth = Boolean(apiKey) && (sameOrigin || isOfficialGoogleHost(resolvedUri));
                 const resolved = await resolveImageBytes(
                     resolvedUri,
-                    apiKey ? { "x-goog-api-key": apiKey } : undefined,
+                    undefined,
                     apiKey,
+                    useGeminiAuth ? { geminiApiKey: apiKey } : undefined,
                 );
                 return { ...resolved, upstreamStatus: response.status };
             }
@@ -812,7 +985,7 @@ async function forwardOpenAiChat(baseUrl: string, apiKey: string, input: Generat
     const firstChoice = record.choices?.[0];
     if (firstChoice?.finish_reason === "content_filter" || firstChoice?.message?.refusal) {
         const msg = typeof firstChoice.message?.refusal === "string" && firstChoice.message.refusal
-            ? sanitizeSecret(firstChoice.message.refusal.slice(0, 300), apiKey)
+            ? sanitizeSecret(firstChoice.message.refusal, apiKey).slice(0, 300)
             : "内容被安全策略拦截，请调整提示词后重试";
         throw new ForwarderError(msg, msg, response.status);
     }
@@ -822,18 +995,19 @@ async function forwardOpenAiChat(baseUrl: string, apiKey: string, input: Generat
         throw new ForwarderError("上游聊天接口未返回有效图片内容", "No image found in chat completion response", response.status);
     }
     if (candidate.b64) {
-        const bytes = Uint8Array.from(Buffer.from(candidate.b64, "base64"));
-        const mimeType = (candidate.mimeType || "image/png").split(";")[0].trim().toLowerCase();
-        if (!mimeType.startsWith("image/") || bytes.byteLength === 0) {
-            throw new ForwarderError("上游返回的图片数据无效");
-        }
-        return { bytes, mimeType, upstreamStatus: response.status };
+        const decoded = decodeBase64Image(candidate.b64, candidate.mimeType || "image/png");
+        return { ...decoded, upstreamStatus: response.status };
     }
     if (candidate.source) {
         const resolvedUrl = candidate.source.startsWith("data:")
             ? candidate.source
             : new URL(candidate.source, `${base}/`).href;
-        const resolved = await resolveImageBytes(resolvedUrl, undefined, apiKey);
+        const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+        const resolved = await resolveImageBytes(
+            resolvedUrl,
+            sameOrigin && apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
+            apiKey,
+        );
         return { ...resolved, upstreamStatus: response.status };
     }
     throw new ForwarderError("上游聊天接口未返回有效图片内容", undefined, response.status);
@@ -910,7 +1084,7 @@ export async function testChannelConnection(
         };
     }
 
-    const v1Root = /\/v1$/i.test(base) ? base : `${base}/v1`;
+    const v1Root = `${base.replace(/\/v1(?:beta)?$/i, "")}/v1`;
     const v1betaRoot = `${base.replace(/\/v1(?:beta)?$/i, "")}/v1beta`;
     const bearerHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
 

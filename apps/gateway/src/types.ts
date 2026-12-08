@@ -47,6 +47,7 @@ export type StoredUser = {
     role: UserRole;
     enabled: boolean;
     passwordHash: string;
+    tokenVersion?: number;
     quotaLimit: number;
     quotaRemaining: number;
     totalRequests: number;
@@ -202,6 +203,7 @@ export type TokenPayload = {
     sub: string;
     username: string;
     role: UserRole;
+    tv?: number;
     iat: number;
     exp: number;
 };

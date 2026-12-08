@@ -186,7 +186,11 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
                     updateItem(toolItemIds.get(event.toolCallId)!, { status: "failed", text: "操作未完成，请检查画布后继续。" });
                 }
             },
-            onAgentStepEnd: (step) => { messages.push(...step.response.messages); contextMessages.push(...step.response.messages); },
+            onAgentStepEnd: (step) => {
+                messages.push(...step.response.messages);
+                contextMessages.push(...step.response.messages);
+                history.updateThread(threadId, { items, messages: [...messages], contextMessages: [...contextMessages], contextTokens });
+            },
         });
         if (options.compact) {
             if (!compacted) throw new Error("CHAT_COMPACTION_FAILED");

@@ -19,7 +19,10 @@ export function videoPluginResult(result: unknown): VideoScriptResult {
         const record = result as Record<string, unknown>;
         if (record.blob instanceof Blob) return { blob: record.blob };
         const url = [record.url, record.video_url, record.result_url].find((value) => typeof value === "string" && value) as string | undefined;
-        if (url) return { url, mimeType: "video/mp4" };
+        if (url) {
+            const mimeType = typeof record.mimeType === "string" && record.mimeType ? record.mimeType : "video/mp4";
+            return { url, mimeType };
+        }
     }
     throw new ModelExecutionError("MODEL_RESULT_MISSING");
 }

@@ -6,7 +6,7 @@ import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
 import { audioMetadata, imageMetadata, videoMetadata } from "@workbench/lib/canvas/canvas-node-factory";
 import { toCanvasAssetInput } from "@workbench/lib/asset-utils";
 import { createImageThumbnail } from "@workbench/lib/image-thumbnail";
-import { blobToDataUrl, readImageBlob } from "@workbench/services/image-storage";
+import { blobToDataUrl, getImageBlob, readImageBlob } from "@workbench/services/image-storage";
 import { nextCanvasX } from "@infinite-canvas/shared/canvas/tools/tools";
 import type { CanvasAgentSnapshot } from "@workbench/lib/canvas/canvas-agent-ops";
 import { useAssetStore, type Asset } from "@workbench/stores/use-asset-store";
@@ -32,7 +32,7 @@ export function isSiteTool(name: string): name is SiteToolName {
 
 type SiteToolInput = Record<string, unknown>;
 type SiteToolContext = { canvasSnapshot?: CanvasAgentSnapshot | null; signal?: AbortSignal };
-type GenerationStatusItem = { id: string; source: "canvas" | "image" | "video"; status: GenerationStatus; kind?: string; taskIds?: string[]; title?: string; updatedAt?: string; successCount?: number; failCount?: number; error?: string };
+type GenerationStatusItem = { id: string; source: "canvas" | "image" | "video" | "audio"; status: GenerationStatus; kind?: string; taskIds?: string[]; title?: string; updatedAt?: string; successCount?: number; failCount?: number; error?: string };
 
 export async function runSiteTool(name: SiteToolName, input: SiteToolInput, context: SiteToolContext = {}): Promise<unknown> {
     switch (name) {
@@ -81,12 +81,18 @@ export async function runSiteTool(name: SiteToolName, input: SiteToolInput, cont
         }
         case "canvas_view_image": {
             if (Boolean(input.nodeId) === Boolean(input.storageKey)) throw new Error("INVALID_ARGUMENTS");
-            if (input.storageKey) return { storageKey: input.storageKey };
-            const node = context.canvasSnapshot?.nodes.find((item) => item.id === input.nodeId);
-            if (!node) throw new Error("NODE_NOT_FOUND");
-            const images = node.metadata?.images as Array<{ status?: string; storageKey?: string }> | undefined;
-            const storageKey = node.type === "image" ? node.metadata?.storageKey as string | undefined ?? images?.find((image) => image.status === "success" && image.storageKey)?.storageKey : undefined;
-            if (!storageKey) throw new Error("INVALID_ARGUMENTS");
+            let storageKey: string | undefined;
+            if (typeof input.storageKey === "string" && input.storageKey) {
+                storageKey = input.storageKey;
+            } else {
+                const node = context.canvasSnapshot?.nodes.find((item) => item.id === input.nodeId);
+                if (!node) throw new Error("NODE_NOT_FOUND");
+                const images = node.metadata?.images as Array<{ status?: string; storageKey?: string }> | undefined;
+                storageKey = node.type === "image" ? node.metadata?.storageKey as string | undefined ?? images?.find((image) => image.status === "success" && image.storageKey)?.storageKey : undefined;
+                if (!storageKey) throw new Error("INVALID_ARGUMENTS");
+            }
+            const exists = await getImageBlob(storageKey);
+            if (!exists) throw new Error("REFERENCE_IMAGE_MISSING");
             return { storageKey };
         }
         case "generation_get_status":
@@ -116,11 +122,11 @@ export async function readViewImage(storageKey: string, signal?: AbortSignal) {
     const blob = await readImageBlob(storageKey, undefined, { signal });
     const image = await createImageThumbnail(blob, 1024) ?? blob;
     const dataUrl = await blobToDataUrl(image);
-    return { mimeType: image.type, data: dataUrl.slice(dataUrl.indexOf(",") + 1) };
+    return { mimeType: image.type || blob.type || "image/png", data: dataUrl.slice(dataUrl.indexOf(",") + 1) };
 }
 
 async function getGenerationStatus(input: SiteToolInput, { canvasSnapshot, signal }: SiteToolContext) {
-    const scope = input.scope === "canvas" || input.scope === "image" || input.scope === "video" ? input.scope : "all";
+    const scope = input.scope === "canvas" || input.scope === "image" || input.scope === "video" || input.scope === "audio" ? input.scope : "all";
     const taskId = typeof input.taskId === "string" ? input.taskId : "";
     const nodeIds = new Set(Array.isArray(input.nodeIds) ? input.nodeIds.filter((id): id is string => typeof id === "string") : []);
     const limit = Math.max(1, Math.min(100, Math.floor(Number(input.limit)) || 20));
@@ -139,7 +145,7 @@ async function getGenerationStatus(input: SiteToolInput, { canvasSnapshot, signa
     }
 
     if (includeWorkbench && scope !== "canvas") {
-        const kinds = scope === "all" ? ["image", "video"] as const : [scope] as const;
+        const kinds = scope === "all" ? ["image", "video", "audio"] as const : [scope] as const;
         const records = await Promise.all(kinds.map((kind) => readWorkbenchStatus(kind, taskId || undefined, signal)));
         tasks.push(...records.flat());
     }

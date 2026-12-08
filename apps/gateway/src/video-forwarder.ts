@@ -4,6 +4,7 @@ import {
     consumeChatSseStream,
     extractUpstreamError,
     fetchGeminiWithFallback,
+    isOfficialGoogleHost,
     parseDataUrl,
     readResponsePayload,
     resolveImageBytes,
@@ -28,6 +29,19 @@ function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parseDurationSeconds(raw: string | undefined, fallback: number): number {
+    if (!raw) return fallback;
+    const cleaned = raw.trim().toLowerCase().replace(/s$/i, "");
+    const parsed = Number(cleaned);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : fallback;
+}
+
+function normalizeVideoResolution(raw: string | undefined, fallback: string): string {
+    const val = (raw ?? "").trim();
+    if (!val || val.toLowerCase() === "auto") return fallback;
+    return val;
+}
+
 function resolveVideoRoot(baseUrl: string, suffix: string): string {
     const base = normalizeBaseUrl(baseUrl);
     if (base.endsWith(suffix)) return base;
@@ -38,6 +52,7 @@ async function downloadVideoAsset(
     urlStr: string,
     extraHeaders?: Record<string, string>,
     secret?: string,
+    options?: { geminiApiKey?: string },
 ): Promise<{ bytes?: Uint8Array; mimeType: string; externalUrl?: string }> {
     const parsedData = parseDataUrl(urlStr);
     if (parsedData) {
@@ -53,15 +68,26 @@ async function downloadVideoAsset(
         throw new ForwarderError("上游返回的视频地址协议不受支持");
     }
     try {
-        const res = await fetch(url.href, {
-            headers: extraHeaders,
-            signal: AbortSignal.timeout(180_000),
-        });
+        const res = options?.geminiApiKey
+            ? await fetchGeminiWithFallback(url.href, options.geminiApiKey, {
+                method: "GET",
+                headers: extraHeaders,
+                signal: AbortSignal.timeout(180_000),
+            })
+            : await fetch(url.href, {
+                headers: extraHeaders,
+                signal: AbortSignal.timeout(180_000),
+            });
         if (!res.ok) {
+            await res.body?.cancel().catch(() => undefined);
             throw new ForwarderError(`下载生成视频失败（HTTP ${res.status}）`, undefined, res.status);
         }
         const contentLength = Number(res.headers.get("content-length") ?? "0");
         const rawMime = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+        if (rawMime.startsWith("text/html") || rawMime.includes("application/json")) {
+            await res.body?.cancel().catch(() => undefined);
+            throw new ForwarderError("上游返回的内容不是有效视频文件", `Unexpected content-type: ${rawMime}`);
+        }
         const mimeType = rawMime.startsWith("video/") ? rawMime : "video/mp4";
         if (contentLength > MAX_VIDEO_BYTES) {
             await res.body?.cancel().catch(() => undefined);
@@ -70,9 +96,6 @@ async function downloadVideoAsset(
         const buf = new Uint8Array(await res.arrayBuffer());
         if (buf.byteLength === 0) {
             throw new ForwarderError("上游返回的视频文件为空");
-        }
-        if (rawMime.startsWith("text/html") || rawMime.includes("application/json")) {
-            throw new ForwarderError("上游返回的内容不是有效视频文件", `Unexpected content-type: ${rawMime}`);
         }
         if (buf.byteLength > MAX_VIDEO_BYTES) {
             return { mimeType, externalUrl: url.href };
@@ -226,7 +249,7 @@ async function forwardOpenAiVideo(baseUrl: string, apiKey: string, input: Genera
 
     const images = input.images ?? [];
     for (let i = 0; i < images.length; i++) {
-        const img = await resolveImageBytes(images[i], undefined, apiKey);
+        const img = await resolveImageBytes(images[i], undefined, apiKey, { blockPrivateNetwork: true });
         const blob = new Blob([Buffer.from(img.bytes)], { type: img.mimeType });
         if (images.length === 1 && input.mode !== "reference") {
             form.append("input_reference", blob, "reference.png");
@@ -272,6 +295,9 @@ async function forwardOpenAiVideo(baseUrl: string, apiKey: string, input: Genera
             return data as Record<string, unknown>;
         },
         (payload) => {
+            if (payload.code !== undefined && payload.code !== 0 && payload.code !== 200 && payload.code !== "0" && payload.code !== "200") {
+                throw new ForwarderError(extractUpstreamError(payload, "视频生成失败", apiKey));
+            }
             const state = (payload.code !== undefined && payload.data && typeof payload.data === "object" ? payload.data : payload) as Record<string, unknown>;
             if (state.status === "failed" || state.status === "cancelled" || payload.error || state.error) {
                 throw new ForwarderError(extractUpstreamError(state, "视频生成失败", apiKey));
@@ -284,7 +310,9 @@ async function forwardOpenAiVideo(baseUrl: string, apiKey: string, input: Genera
         },
     );
 
-    const downloaded = await downloadVideoAsset(done.url!, authHeaders, apiKey);
+    const resolvedUrl = done.url!.startsWith("data:") ? done.url! : new URL(done.url!, `${base}/`).href;
+    const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+    const downloaded = await downloadVideoAsset(resolvedUrl, sameOrigin ? authHeaders : undefined, apiKey);
     return { ...downloaded, upstreamStatus: 200 };
 }
 
@@ -298,9 +326,9 @@ async function forwardGrokVideo(baseUrl: string, apiKey: string, input: Generate
     const data: Record<string, unknown> = {
         model: input.model,
         prompt: input.prompt,
-        duration: Number(input.seconds) || 6,
+        duration: parseDurationSeconds(input.seconds, 6),
         aspect_ratio: input.ratio && input.ratio !== "auto" ? input.ratio : "16:9",
-        resolution: input.resolution || "720p",
+        resolution: normalizeVideoResolution(input.resolution, "720p"),
         ...(input.generateAudio !== undefined ? { generate_audio: input.generateAudio } : {}),
     };
     if (images.length > 0) {
@@ -503,6 +531,9 @@ async function uploadGeminiFile(
                 throw new ForwarderError("Gemini 参考素材处理失败");
             }
         }
+        if (meta.state !== "ACTIVE") {
+            throw new ForwarderError("Gemini 参考素材处理超时，请稍后重试");
+        }
     }
 
     const rawUri = typeof meta.uri === "string" ? meta.uri : fileName;
@@ -529,7 +560,7 @@ async function forwardGeminiOmniVideo(baseUrl: string, apiKey: string, input: Ge
     const inputParts: Array<Record<string, unknown>> = [];
     if (images.length > 0) {
         const uploadedImages = await Promise.all(images.map(async (src, idx) => {
-            const img = await resolveImageBytes(src, undefined, apiKey);
+            const img = await resolveImageBytes(src, undefined, apiKey, { blockPrivateNetwork: true });
             const ext = img.mimeType.split("/")[1] || "png";
             return uploadGeminiFile(apiOrigin, v1betaRoot, apiKey, img.bytes, img.mimeType, `ref-${idx}.${ext}`);
         }));
@@ -655,7 +686,13 @@ async function forwardGeminiOmniVideo(baseUrl: string, apiKey: string, input: Ge
     const rawMime = (dlResp.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
     const mimeType = rawMime.startsWith("video/") ? rawMime : "video/mp4";
     if (rawMime.startsWith("text/html") || rawMime.includes("application/json")) {
+        await dlResp.body?.cancel().catch(() => undefined);
         throw new ForwarderError("上游返回的内容不是有效视频文件", `Unexpected content-type: ${rawMime}`);
+    }
+    const contentLength = Number(dlResp.headers.get("content-length") ?? "0");
+    if (contentLength > MAX_VIDEO_BYTES) {
+        await dlResp.body?.cancel().catch(() => undefined);
+        return { mimeType, externalUrl: downloadUrl, upstreamStatus: 200 };
     }
     const buf = new Uint8Array(await dlResp.arrayBuffer());
     if (buf.byteLength === 0) {
@@ -676,7 +713,7 @@ async function forwardGeminiVideo(baseUrl: string, apiKey: string, input: Genera
     const instance: Record<string, unknown> = { prompt: input.prompt };
     const images = input.images ?? [];
     const inlineImg = async (src: string) => {
-        const img = await resolveImageBytes(src, undefined, apiKey);
+        const img = await resolveImageBytes(src, undefined, apiKey, { blockPrivateNetwork: true });
         return { bytesBase64Encoded: Buffer.from(img.bytes).toString("base64"), mimeType: img.mimeType };
     };
     if (images.length > 0) {
@@ -689,6 +726,7 @@ async function forwardGeminiVideo(baseUrl: string, apiKey: string, input: Genera
     }
 
     const modelName = encodeURIComponent(input.model.replace(/^models\//, ""));
+    const veoResolution = input.resolution && input.resolution.toLowerCase() !== "auto" ? input.resolution : undefined;
     const createdResp = await fetchGeminiWithFallback(`${v1betaRoot}/models/${modelName}:predictLongRunning`, apiKey, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -696,8 +734,8 @@ async function forwardGeminiVideo(baseUrl: string, apiKey: string, input: Genera
             instances: [instance],
             parameters: {
                 aspectRatio: input.ratio && input.ratio !== "auto" ? input.ratio : "16:9",
-                durationSeconds: Number(input.seconds) || 6,
-                ...(input.resolution ? { resolution: input.resolution } : {}),
+                durationSeconds: parseDurationSeconds(input.seconds, 6),
+                ...(veoResolution ? { resolution: veoResolution } : {}),
             },
         }),
         signal: AbortSignal.timeout(VIDEO_SUBMIT_TIMEOUT_MS),
@@ -738,7 +776,15 @@ async function forwardGeminiVideo(baseUrl: string, apiKey: string, input: Genera
         },
     );
 
-    const downloaded = await downloadVideoAsset(done.url!, apiKey ? { "x-goog-api-key": apiKey } : undefined, apiKey);
+    const resolvedUrl = done.url!.startsWith("data:") ? done.url! : new URL(done.url!, `${base}/`).href;
+    const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+    const useGeminiAuth = Boolean(apiKey) && (sameOrigin || isOfficialGoogleHost(resolvedUrl));
+    const downloaded = await downloadVideoAsset(
+        resolvedUrl,
+        undefined,
+        apiKey,
+        useGeminiAuth ? { geminiApiKey: apiKey } : undefined,
+    );
     return { ...downloaded, upstreamStatus: 200 };
 }
 
@@ -749,14 +795,15 @@ async function forwardKlingVideo(baseUrl: string, apiKey: string, input: Generat
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
     const images = input.images ?? [];
+    const toKlingImage = (src: string) => parseDataUrl(src)?.base64 ?? src;
     const operation = images.length > 0 ? "image2video" : "text2video";
     const body: Record<string, unknown> = {
         model_name: input.model,
         prompt: input.prompt,
-        duration: String(input.seconds || "5"),
+        duration: String(parseDurationSeconds(input.seconds, 5)),
         aspect_ratio: input.ratio && input.ratio !== "auto" ? input.ratio : "16:9",
-        ...(images[0] ? { image: images[0] } : {}),
-        ...(images[1] ? { image_tail: images[1] } : {}),
+        ...(images[0] ? { image: toKlingImage(images[0]) } : {}),
+        ...(images[1] ? { image_tail: toKlingImage(images[1]) } : {}),
     };
 
     const createdResp = await fetch(`${root}/${operation}`, {
@@ -808,8 +855,8 @@ async function forwardHailuoVideo(baseUrl: string, apiKey: string, input: Genera
     const body: Record<string, unknown> = {
         model: input.model,
         prompt: input.prompt,
-        duration: Number(input.seconds) || 6,
-        resolution: (input.resolution || "720p").toUpperCase(),
+        duration: parseDurationSeconds(input.seconds, 6),
+        resolution: normalizeVideoResolution(input.resolution, "720p").toUpperCase(),
         ...(images[0] ? { first_frame_image: images[0] } : {}),
         ...(images[1] ? { last_frame_image: images[1] } : {}),
     };
@@ -874,15 +921,22 @@ async function forwardSeedanceVideo(baseUrl: string, apiKey: string, input: Gene
         });
     }
 
+    const seedanceRatio = images.length && !referenceMode
+        ? "adaptive"
+        : !input.ratio
+            ? "16:9"
+            : input.ratio.toLowerCase() === "auto"
+                ? "adaptive"
+                : input.ratio;
     const createdResp = await fetch(endpoint, {
         method: "POST",
         headers,
         body: JSON.stringify({
             model: input.model,
             content,
-            duration: Number(input.seconds) || 5,
-            resolution: input.resolution || "720p",
-            ratio: images.length && !referenceMode ? "adaptive" : (input.ratio || "16:9"),
+            duration: parseDurationSeconds(input.seconds, 5),
+            resolution: normalizeVideoResolution(input.resolution, "720p"),
+            ratio: seedanceRatio,
             ...(input.generateAudio !== undefined ? { generate_audio: input.generateAudio } : {}),
             ...(input.watermark !== undefined ? { watermark: input.watermark } : {}),
         }),
@@ -931,8 +985,8 @@ async function forwardViduVideo(baseUrl: string, apiKey: string, input: Generate
     const body: Record<string, unknown> = {
         model: input.model,
         prompt: input.prompt,
-        duration: Number(input.seconds) || 4,
-        resolution: input.resolution || "720p",
+        duration: parseDurationSeconds(input.seconds, 4),
+        resolution: normalizeVideoResolution(input.resolution, "720p"),
         ...(images.length ? { images } : { aspect_ratio: input.ratio && input.ratio !== "auto" ? input.ratio : "16:9" }),
     };
 
@@ -983,8 +1037,8 @@ async function forwardWanVideo(baseUrl: string, apiKey: string, input: GenerateV
     const service = frames || input.model.includes("-s2v") ? "image2video" : "video-generation";
     const wanInput: Record<string, unknown> = { prompt: input.prompt };
     const parameters: Record<string, unknown> = {
-        resolution: (input.resolution || "720p").toUpperCase(),
-        duration: Number(input.seconds) || 5,
+        resolution: normalizeVideoResolution(input.resolution, "720p").toUpperCase(),
+        duration: parseDurationSeconds(input.seconds, 5),
     };
 
     if (frames) {

@@ -55,13 +55,13 @@ const textNodeSchema = z.object({
 
 const generationOptionsSchema = z.object({
     model: z.string().optional(),
-    size: z.string().optional(),
+    size: z.string().optional().describe("输出尺寸，可用 \"auto\"、比例（如 \"16:9\"、\"1:1\"）或像素（如 \"2048x2048\"、\"1280x720\"）"),
     quality: z.string().optional(),
     count: z.number().optional(),
-    seconds: z.string().optional(),
+    seconds: z.union([z.number(), z.string()]).transform(String).optional(),
     vquality: z.string().optional(),
-    generateAudio: z.string().optional(),
-    watermark: z.string().optional(),
+    generateAudio: z.union([z.boolean(), z.string()]).transform(String).optional(),
+    watermark: z.union([z.boolean(), z.string()]).transform(String).optional(),
     videoMode: z.string().optional(),
     audioVoice: z.string().optional(),
     audioFormat: z.string().optional(),
@@ -87,9 +87,9 @@ export const toolInputSchemas = {
     canvas_view_image: z.object({ nodeId: z.string().optional(), storageKey: z.string().optional() }),
     canvas_create_text_nodes: z.object({ items: z.array(textNodeSchema).min(1), x: z.number().optional(), y: z.number().optional(), gap: z.number().optional(), direction: z.enum(["row", "column"]).optional() }),
     canvas_create_generation_flow: generationFlowSchema.extend({ mode: generationModeSchema.optional(), autoRun: z.boolean().optional() }).merge(generationOptionsSchema),
-    generation_get_status: z.object({ scope: z.enum(["all", "canvas", "image", "video"]).optional(), taskId: z.string().optional(), nodeIds: z.array(z.string()).optional(), limit: z.number().optional() }),
+    generation_get_status: z.object({ scope: z.enum(["all", "canvas", "image", "video", "audio"]).optional(), taskId: z.string().optional(), nodeIds: z.array(z.string()).optional(), limit: z.number().optional() }),
     prompts_search: z.object({ keyword: z.string().optional(), category: z.string().optional(), tags: z.array(z.string()).optional(), page: z.number().optional(), pageSize: z.number().optional() }),
-    assets_list: z.object({ ids: z.array(z.string()).optional(), includeContent: z.boolean().optional(), kind: z.enum(["all", "text", "image", "video"]).optional(), keyword: z.string().optional(), page: z.number().optional(), pageSize: z.number().optional() }),
+    assets_list: z.object({ ids: z.array(z.string()).optional(), includeContent: z.boolean().optional(), kind: z.enum(["all", "text", "image", "video", "audio"]).optional(), keyword: z.string().optional(), page: z.number().optional(), pageSize: z.number().optional() }),
     assets_add: z.object({ kind: z.enum(["text", "image"]), title: z.string(), content: z.string().optional(), imageUrl: z.string().optional(), source: z.string().optional(), note: z.string().optional() }),
 } satisfies Record<ToolName, z.AnyZodObject>;
 

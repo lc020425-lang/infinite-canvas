@@ -166,10 +166,62 @@ function extractTextPromptMeta(parsedBody: unknown, subpath: string): { model: s
     };
 }
 
+function safeDecodeParam(raw: string): string {
+    try {
+        return decodeURIComponent(raw);
+    } catch {
+        throw new StoreError(400, "请求路径参数格式无效");
+    }
+}
+
+function isOfficialAnthropicHost(urlStr: string): boolean {
+    try {
+        const host = new URL(urlStr).hostname.toLowerCase();
+        return host === "api.anthropic.com";
+    } catch {
+        return false;
+    }
+}
+
+function validateTextProxySubpath(protocol: StoredChannel["protocol"], rawSubpath: string): string {
+    if (!rawSubpath || rawSubpath.includes("\0") || rawSubpath.includes("\\") || rawSubpath.includes("//")) {
+        throw new StoreError(400, "不允许的对话代理路径");
+    }
+    const lower = rawSubpath.toLowerCase();
+    if (lower.includes("..") || lower.includes("%2e") || lower.includes("%2f") || lower.includes("%5c")) {
+        throw new StoreError(400, "不允许的对话代理路径");
+    }
+    const normalized = rawSubpath.startsWith("/") ? rawSubpath : `/${rawSubpath}`;
+    if (protocol === "openai-chat-text") {
+        if (normalized === "/v1/chat/completions" || normalized === "/chat/completions") return normalized;
+        throw new StoreError(403, "该对话渠道仅允许访问 chat/completions 接口");
+    }
+    if (protocol === "openai-responses-text") {
+        if (normalized === "/v1/responses" || normalized === "/responses") return normalized;
+        throw new StoreError(403, "该对话渠道仅允许访问 responses 接口");
+    }
+    if (protocol === "anthropic-messages") {
+        if (normalized === "/v1/messages" || normalized === "/messages") return normalized;
+        throw new StoreError(403, "该对话渠道仅允许访问 messages 接口");
+    }
+    if (protocol === "gemini-text") {
+        if (/^\/(?:v1beta\/)?models\/[^/:]+:(?:streamGenerateContent|generateContent)$/.test(normalized)) {
+            return normalized;
+        }
+        throw new StoreError(403, "该对话渠道仅允许访问 Gemini generateContent 接口");
+    }
+    throw new StoreError(400, "不支持的对话渠道协议");
+}
+
 function buildTextProxyTargetUrl(channel: StoredChannel, subpath: string, originalUrl: URL): string {
-    const base = normalizeBaseUrl(channel.baseUrl);
+    let base = normalizeBaseUrl(channel.baseUrl);
     let cleanSub = subpath.startsWith("/") ? subpath : `/${subpath}`;
-    if (/\/v1$/i.test(base) && cleanSub.toLowerCase().startsWith("/v1/")) {
+    if (channel.protocol === "gemini-text") {
+        base = base.replace(/\/v1(?:beta)?$/i, "");
+        if (!cleanSub.toLowerCase().startsWith("/v1beta/")) {
+            cleanSub = `/v1beta${cleanSub}`;
+        }
+    } else if (/\/v1$/i.test(base) && cleanSub.toLowerCase().startsWith("/v1/")) {
         cleanSub = cleanSub.slice(3);
     } else if (/\/v1beta$/i.test(base) && cleanSub.toLowerCase().startsWith("/v1beta/")) {
         cleanSub = cleanSub.slice(7);
@@ -268,13 +320,25 @@ async function serveUploadWithRange(
             res.end();
             return true;
         }
-        await new Promise<void>((resolve, reject) => {
+        await new Promise<void>((resolve) => {
             const stream = fsSync.createReadStream(filePath, { start, end });
-            stream.on("error", reject);
-            res.on("close", resolve);
-            stream.on("end", resolve);
+            const finish = () => {
+                res.off("close", onClose);
+                resolve();
+            };
+            const onClose = () => {
+                stream.destroy();
+                finish();
+            };
+            stream.on("error", () => {
+                stream.destroy();
+                if (!res.writableEnded) res.destroy();
+                finish();
+            });
+            stream.on("end", finish);
+            res.on("close", onClose);
             stream.pipe(res);
-        }).catch(() => undefined);
+        });
         return true;
     }
 
@@ -288,13 +352,25 @@ async function serveUploadWithRange(
         res.end();
         return true;
     }
-    await new Promise<void>((resolve, reject) => {
+    await new Promise<void>((resolve) => {
         const stream = fsSync.createReadStream(filePath);
-        stream.on("error", reject);
-        res.on("close", resolve);
-        stream.on("end", resolve);
+        const finish = () => {
+            res.off("close", onClose);
+            resolve();
+        };
+        const onClose = () => {
+            stream.destroy();
+            finish();
+        };
+        stream.on("error", () => {
+            stream.destroy();
+            if (!res.writableEnded) res.destroy();
+            finish();
+        });
+        stream.on("end", finish);
+        res.on("close", onClose);
         stream.pipe(res);
-    }).catch(() => undefined);
+    });
     return true;
 }
 
@@ -322,6 +398,7 @@ export type GatewayAppOptions = {
     encryptionKey?: string;
     ga4Id?: string;
     baiduId?: string;
+    uploadsRetentionDays?: number;
 };
 
 export async function createGatewayApp(options: GatewayAppOptions = {}) {
@@ -331,6 +408,8 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
     const appVersion = await readAppVersion(options.version ?? process.env.APP_VERSION);
     const ga4Id = sanitizeAnalyticsId(options.ga4Id ?? process.env.ANALYTICS_GA4_ID);
     const baiduId = sanitizeAnalyticsId(options.baiduId ?? process.env.ANALYTICS_BAIDU_ID);
+    const rawRetention = options.uploadsRetentionDays ?? Number(process.env.UPLOADS_RETENTION_DAYS ?? "14");
+    const uploadsRetentionDays = Number.isFinite(rawRetention) && rawRetention >= 0 ? rawRetention : 14;
 
     const store = new GatewayStore({
         dataDir,
@@ -341,6 +420,15 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
     });
     await store.init();
 
+    let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+    if (uploadsRetentionDays > 0) {
+        void store.cleanupExpiredUploads(uploadsRetentionDays).catch(() => undefined);
+        cleanupTimer = setInterval(() => {
+            void store.cleanupExpiredUploads(uploadsRetentionDays).catch(() => undefined);
+        }, 6 * 60 * 60 * 1000);
+        cleanupTimer.unref();
+    }
+
     const queue = new JobQueue(store);
 
     function authenticateToken(token: string): StoredUser {
@@ -349,6 +437,9 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         if (!claims) throw new StoreError(401, "登录状态已过期，请重新登录");
         const user = store.findUserById(claims.sub);
         if (!user) throw new StoreError(401, "账号不存在或已失效");
+        if ((claims.tv ?? 0) !== (user.tokenVersion ?? 0)) {
+            throw new StoreError(401, "密码已变更，请重新登录");
+        }
         if (!user.enabled) throw new StoreError(403, "账号已被停用，请联系管理员");
         return user;
     }
@@ -375,6 +466,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         if (!channel || !channel.enabled || channel.category !== "text") {
             throw new StoreError(404, "对话模型渠道不可用或已停用");
         }
+        const safeSubpath = validateTextProxySubpath(channel.protocol, subpath);
 
         const rawBody = await readRawBody(req, MAX_GENERATE_BODY_BYTES);
         let parsedBody: unknown = null;
@@ -384,9 +476,16 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
             /* forward raw body as-is if non-JSON */
         }
 
-        const meta = extractTextPromptMeta(parsedBody, subpath);
+        const meta = extractTextPromptMeta(parsedBody, safeSubpath);
+        if (channel.models.length > 0) {
+            const normalizedModel = meta.model.replace(/^models\//, "");
+            const allowed = channel.models.includes(meta.model) || channel.models.includes(normalizedModel);
+            if (!allowed) {
+                throw new StoreError(400, "所选对话模型未在该渠道启用");
+            }
+        }
         const decryptedKey = store.getDecryptedApiKey(channel);
-        const targetUrl = buildTextProxyTargetUrl(channel, subpath, url);
+        const targetUrl = buildTextProxyTargetUrl(channel, safeSubpath, url);
 
         const upstreamHeaders: Record<string, string> = {
             "Content-Type": typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : "application/json",
@@ -430,63 +529,86 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         const onClientClose = () => {
             if (!res.writableEnded) controller.abort();
         };
-        req.on("close", onClientClose);
+        res.on("close", onClientClose);
 
         const requestBody = rawBody.length ? new Uint8Array(rawBody) : undefined;
         try {
-            const upstreamRes = channel.protocol === "gemini-text"
-                ? await fetchGeminiWithFallback(targetUrl, decryptedKey, {
-                    method: "POST",
-                    headers: upstreamHeaders,
-                    body: requestBody,
-                    signal: controller.signal,
-                })
-                : await fetch(targetUrl, {
+            let upstreamRes: Response;
+            if (channel.protocol === "gemini-text") {
+                upstreamRes = await fetchGeminiWithFallback(targetUrl, decryptedKey, {
                     method: "POST",
                     headers: upstreamHeaders,
                     body: requestBody,
                     signal: controller.signal,
                 });
+            } else if (channel.protocol === "anthropic-messages") {
+                upstreamRes = await fetch(targetUrl, {
+                    method: "POST",
+                    headers: upstreamHeaders,
+                    body: requestBody,
+                    signal: controller.signal,
+                });
+                if (decryptedKey && !isOfficialAnthropicHost(targetUrl) && (upstreamRes.status === 401 || upstreamRes.status === 403)) {
+                    await upstreamRes.body?.cancel().catch(() => undefined);
+                    const retryHeaders: Record<string, string> = { ...upstreamHeaders, Authorization: `Bearer ${decryptedKey}` };
+                    delete retryHeaders["x-api-key"];
+                    upstreamRes = await fetch(targetUrl, {
+                        method: "POST",
+                        headers: retryHeaders,
+                        body: requestBody,
+                        signal: controller.signal,
+                    });
+                }
+            } else {
+                upstreamRes = await fetch(targetUrl, {
+                    method: "POST",
+                    headers: upstreamHeaders,
+                    body: requestBody,
+                    signal: controller.signal,
+                });
+            }
 
             const contentType = upstreamRes.headers.get("content-type") || "application/json; charset=utf-8";
             setSecurityHeaders(res);
-            res.writeHead(upstreamRes.status, {
-                "Content-Type": contentType,
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            });
 
-            let errorPreview = "";
-            if (upstreamRes.body) {
-                const reader = upstreamRes.body.getReader();
-                const decoder = new TextDecoder();
-                try {
-                    for (;;) {
-                        const { done, value } = await reader.read();
-                        if (done) break;
-                        if (!upstreamRes.ok && errorPreview.length < 400) {
-                            errorPreview += decoder.decode(value, { stream: true });
+            if (!upstreamRes.ok) {
+                const maxErrBytes = 64 * 1024;
+                let errText = "";
+                if (upstreamRes.body) {
+                    const reader = upstreamRes.body.getReader();
+                    const decoder = new TextDecoder();
+                    let bytesRead = 0;
+                    try {
+                        for (;;) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            bytesRead += value.byteLength;
+                            if (bytesRead <= maxErrBytes) {
+                                errText += decoder.decode(value, { stream: true });
+                            } else {
+                                break;
+                            }
                         }
-                        if (!res.writableEnded) res.write(value);
+                        errText += decoder.decode();
+                    } finally {
+                        await reader.cancel().catch(() => undefined);
+                        reader.releaseLock();
                     }
-                } finally {
-                    reader.releaseLock();
                 }
-            }
-            if (!res.writableEnded) res.end();
+                const sanitizedBody = sanitizeSecret(errText, decryptedKey);
+                const safeBodyBuf = Buffer.from(sanitizedBody, "utf8");
+                if (!res.headersSent) {
+                    res.writeHead(upstreamRes.status, {
+                        "Content-Type": contentType,
+                        "Cache-Control": "no-store",
+                        "Content-Length": safeBodyBuf.byteLength,
+                    });
+                }
+                if (!res.writableEnded) res.end(safeBodyBuf);
 
-            const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
-            const finishedAt = new Date().toISOString();
-            if (upstreamRes.ok) {
-                await store.recordUserTextSuccess(user.id);
-                await store.updateLog(logId, {
-                    status: "succeeded",
-                    upstreamStatus: upstreamRes.status,
-                    durationMs,
-                    finishedAt,
-                });
-            } else {
-                const safeErr = sanitizeSecret(errorPreview.trim().slice(0, 300) || `HTTP ${upstreamRes.status}`, decryptedKey);
+                const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
+                const finishedAt = new Date().toISOString();
+                const safeErr = (sanitizedBody.trim() || `HTTP ${upstreamRes.status}`).slice(0, 300);
                 await store.updateLog(logId, {
                     status: "failed",
                     upstreamStatus: upstreamRes.status,
@@ -495,11 +617,43 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
                     durationMs,
                     finishedAt,
                 });
+                return;
             }
+
+            res.writeHead(upstreamRes.status, {
+                "Content-Type": contentType,
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            });
+
+            if (upstreamRes.body) {
+                const reader = upstreamRes.body.getReader();
+                try {
+                    for (;;) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        if (!res.writableEnded) res.write(value);
+                    }
+                } finally {
+                    await reader.cancel().catch(() => undefined);
+                    reader.releaseLock();
+                }
+            }
+            if (!res.writableEnded) res.end();
+
+            const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
+            const finishedAt = new Date().toISOString();
+            await store.recordUserTextSuccess(user.id);
+            await store.updateLog(logId, {
+                status: "succeeded",
+                upstreamStatus: upstreamRes.status,
+                durationMs,
+                finishedAt,
+            });
         } catch (error) {
             const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
             const finishedAt = new Date().toISOString();
-            const safeErr = sanitizeSecret(error instanceof Error ? error.message : String(error), decryptedKey);
+            const safeErr = sanitizeSecret(error instanceof Error ? error.message : String(error), decryptedKey).slice(0, 300);
             await store.updateLog(logId, {
                 status: "failed",
                 publicError: "上游对话服务连接中断或超时",
@@ -514,7 +668,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
             }
         } finally {
             clearTimeout(timeoutId);
-            req.off("close", onClientClose);
+            res.off("close", onClientClose);
         }
     }
 
@@ -552,7 +706,10 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
                 throw new StoreError(403, "该账号已被停用，请联系管理员");
             }
             await store.recordUserLogin(user.id);
-            const token = signToken({ sub: user.id, username: user.username, role: user.role }, store.getJwtSecret());
+            const token = signToken(
+                { sub: user.id, username: user.username, role: user.role, tv: user.tokenVersion ?? 0 },
+                store.getJwtSecret(),
+            );
             sendJson(res, 200, {
                 token,
                 user: store.toAuthMember(user),
@@ -577,7 +734,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         // Text / Chat transparent streaming proxy: POST /tuhui/api/text/proxy/:provider/*
         const textProxyMatch = pathname.match(/^\/tuhui\/api\/text\/proxy\/([^/]+)(\/.*)$/);
         if (method === "POST" && textProxyMatch) {
-            const providerId = decodeURIComponent(textProxyMatch[1]);
+            const providerId = safeDecodeParam(textProxyMatch[1]);
             const subpath = textProxyMatch[2];
             await handleTextProxy(req, res, providerId, subpath, url);
             return;
@@ -593,10 +750,6 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
             if (!prompt) throw new StoreError(400, "请输入提示词");
             if (!model) throw new StoreError(400, "请选择图片模型");
 
-            if (user.quotaLimit > 0 && user.quotaRemaining <= 0) {
-                sendJson(res, 403, { error: "当前账号生图额度已用完", publicError: "当前账号生图额度已用完" });
-                return;
-            }
             const channel = store.resolveChannelForCategory("image", model, provider);
             if (!channel) {
                 sendJson(res, 400, { error: "所选图片模型不可用或渠道已停用", publicError: "所选图片模型不可用或渠道已停用" });
@@ -639,7 +792,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         const statusMatch = pathname.match(/^\/tuhui\/api\/generate\/status\/([^/]+)$/);
         if (method === "GET" && statusMatch) {
             const user = authenticate(req);
-            const id = decodeURIComponent(statusMatch[1]);
+            const id = safeDecodeParam(statusMatch[1]);
             const log = store.getLogById(id);
             if (!log) throw new StoreError(404, "找不到该生成任务");
             if (log.userId !== user.id && user.role !== "admin") {
@@ -667,10 +820,6 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
             if (!prompt) throw new StoreError(400, "请输入视频提示词");
             if (!model) throw new StoreError(400, "请选择视频模型");
 
-            if (user.quotaLimit > 0 && user.quotaRemaining <= 0) {
-                sendJson(res, 403, { error: "当前账号生成额度已用完", publicError: "当前账号生成额度已用完" });
-                return;
-            }
             const channel = store.resolveChannelForCategory("video", model, provider);
             if (!channel) {
                 sendJson(res, 400, { error: "所选视频模型不可用或渠道已停用", publicError: "所选视频模型不可用或渠道已停用" });
@@ -686,7 +835,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
                 videos: strList(body.videos),
                 audios: strList(body.audios),
                 mode: typeof body.mode === "string" ? body.mode : undefined,
-                seconds: body.seconds !== undefined ? String(body.seconds) : undefined,
+                seconds: body.seconds !== undefined && body.seconds !== null ? String(body.seconds) : undefined,
                 size: typeof body.size === "string" ? body.size : null,
                 resolution: typeof body.resolution === "string" ? body.resolution : undefined,
                 ratio: typeof body.ratio === "string" ? body.ratio : typeof body.aspectRatio === "string" ? body.aspectRatio : undefined,
@@ -709,7 +858,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         const videoStatusMatch = pathname.match(/^\/tuhui\/api\/video\/status\/([^/]+)$/);
         if (method === "GET" && videoStatusMatch) {
             const user = authenticate(req);
-            const id = decodeURIComponent(videoStatusMatch[1]);
+            const id = safeDecodeParam(videoStatusMatch[1]);
             const log = store.getLogById(id);
             if (!log || log.kind !== "video") throw new StoreError(404, "找不到该视频任务");
             if (log.userId !== user.id && user.role !== "admin") {
@@ -785,7 +934,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
 
             const channelTestMatch = pathname.match(/^\/tuhui\/api\/admin\/channels\/([^/]+)\/test$/);
             if (method === "POST" && channelTestMatch) {
-                const id = decodeURIComponent(channelTestMatch[1]);
+                const id = safeDecodeParam(channelTestMatch[1]);
                 const saved = store.getChannelById(id);
                 if (!saved) throw new StoreError(404, "渠道不存在");
                 const body = await readJsonBody(req, MAX_JSON_BODY_BYTES);
@@ -802,7 +951,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
 
             const channelMatch = pathname.match(/^\/tuhui\/api\/admin\/channels\/([^/]+)$/);
             if (channelMatch) {
-                const id = decodeURIComponent(channelMatch[1]);
+                const id = safeDecodeParam(channelMatch[1]);
                 if (method === "PUT") {
                     const body = await readJsonBody(req, MAX_JSON_BODY_BYTES);
                     const category: ChannelCategory | undefined = body.category !== undefined
@@ -813,7 +962,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
                         ...(category !== undefined ? { category } : {}),
                         ...(body.protocol !== undefined ? { protocol: body.protocol as never } : {}),
                         ...(body.baseUrl !== undefined ? { baseUrl: String(body.baseUrl) } : {}),
-                        ...(body.apiKey !== undefined ? { apiKey: String(body.apiKey) } : {}),
+                        ...(typeof body.apiKey === "string" ? { apiKey: body.apiKey } : {}),
                         ...(body.models !== undefined ? { models: body.models } : {}),
                         ...(body.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
                     });
@@ -861,7 +1010,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
 
             const userMatch = pathname.match(/^\/tuhui\/api\/admin\/users\/([^/]+)$/);
             if (userMatch) {
-                const id = decodeURIComponent(userMatch[1]);
+                const id = safeDecodeParam(userMatch[1]);
                 if (method === "PUT") {
                     const body = await readJsonBody(req, MAX_JSON_BODY_BYTES);
                     const nestedQuota = body.quota && typeof body.quota === "object"
@@ -1035,7 +1184,9 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
                 }
             } catch (error) {
                 if (error instanceof StoreError) {
-                    sendJson(res, error.status, { error: error.message, publicError: error.message });
+                    if (!res.headersSent) {
+                        sendJson(res, error.status, { error: error.message, publicError: error.message });
+                    }
                     return;
                 }
                 console.error("[gateway] unhandled error:", error instanceof Error ? error.message : String(error));
@@ -1051,6 +1202,10 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         store,
         queue,
         async close() {
+            if (cleanupTimer) {
+                clearInterval(cleanupTimer);
+                cleanupTimer = null;
+            }
             await new Promise<void>((resolve) => server.close(() => resolve()));
             await queue.waitIdle();
         },

@@ -21,6 +21,7 @@ import type {
 } from "./types.ts";
 
 const MAX_LOGS = 5000;
+const MAX_LOG_PROMPT_CHARS = 2000;
 
 export const PROTOCOL_CATEGORY_MAP: Record<ChannelProtocol, ChannelCategory> = {
     "openai-chat-text": "text",
@@ -154,10 +155,16 @@ export class GatewayStore {
 
     async init(): Promise<void> {
         await fs.mkdir(this.uploadsDir, { recursive: true });
-        let loadedState = await this.readJson<PersistedState>(this.statePath);
+        const stateRead = await this.readJson<PersistedState>(this.statePath);
+        if (stateRead.status === "error") {
+            throw new Error(
+                `Failed to load gateway state from ${this.statePath}; refusing to overwrite existing data: ${stateRead.error instanceof Error ? stateRead.error.message : String(stateRead.error)}`,
+            );
+        }
+        let loadedState: PersistedState;
         let stateDirty = false;
 
-        if (!loadedState || loadedState.schemaVersion !== 1 || !Array.isArray(loadedState.users) || !Array.isArray(loadedState.channels)) {
+        if (stateRead.status === "missing") {
             loadedState = {
                 schemaVersion: 1,
                 secrets: {
@@ -172,6 +179,12 @@ export class GatewayStore {
                 channels: [],
             };
             stateDirty = true;
+        } else {
+            const candidate = stateRead.data;
+            if (!candidate || candidate.schemaVersion !== 1 || !Array.isArray(candidate.users) || !Array.isArray(candidate.channels)) {
+                throw new Error(`Invalid gateway state schema in ${this.statePath}; refusing to overwrite existing data`);
+            }
+            loadedState = candidate;
         }
         if (!loadedState.secrets?.jwtSecret) {
             loadedState.secrets = {
@@ -229,8 +242,15 @@ export class GatewayStore {
             await this.persistState();
         }
 
-        const loadedLogs = await this.readJson<GenerationLog[]>(this.logsPath);
-        if (Array.isArray(loadedLogs)) {
+        const logsRead = await this.readJson<GenerationLog[]>(this.logsPath);
+        if (logsRead.status === "error") {
+            const backupPath = `${this.logsPath}.corrupt.${Date.now()}.bak`;
+            await fs.rename(this.logsPath, backupPath).catch(() => undefined);
+            console.error(`[gateway] corrupt logs.json backed up to ${backupPath}`);
+            this.logs = [];
+            await this.persistLogs();
+        } else if (logsRead.status === "ok" && Array.isArray(logsRead.data)) {
+            const loadedLogs = logsRead.data;
             let logsDirty = false;
             const now = new Date().toISOString();
             this.logs = loadedLogs.slice(0, MAX_LOGS).map((item) => {
@@ -277,12 +297,17 @@ export class GatewayStore {
         return this.encryptionKeyEnv || this.state.secrets.encryptionKey;
     }
 
-    private async readJson<T>(filePath: string): Promise<T | null> {
+    private async readJson<T>(
+        filePath: string,
+    ): Promise<{ status: "ok"; data: T } | { status: "missing" } | { status: "error"; error: unknown }> {
         try {
             const raw = await fs.readFile(filePath, "utf8");
-            return JSON.parse(raw) as T;
-        } catch {
-            return null;
+            return { status: "ok", data: JSON.parse(raw) as T };
+        } catch (error) {
+            if (error && typeof error === "object" && (error as NodeJS.ErrnoException).code === "ENOENT") {
+                return { status: "missing" };
+            }
+            return { status: "error", error };
         }
     }
 
@@ -461,18 +486,31 @@ export class GatewayStore {
         if (patch.password !== undefined && patch.password !== "") {
             if (patch.password.length < 4) throw new StoreError(400, "密码长度不能少于 4 位");
             user.passwordHash = hashPassword(patch.password);
+            user.tokenVersion = (user.tokenVersion ?? 0) + 1;
         }
         user.role = nextRole;
         user.enabled = nextEnabled;
+        const prevLimit = user.quotaLimit;
         if (patch.quotaLimit !== undefined) {
             const limit = Math.max(0, Math.floor(Number(patch.quotaLimit) || 0));
             user.quotaLimit = limit;
-            if (limit === 0 && patch.quotaRemaining === undefined) {
+            if (limit === 0) {
                 user.quotaRemaining = 0;
+            } else if (patch.quotaRemaining === undefined) {
+                if (prevLimit === 0) {
+                    user.quotaRemaining = limit;
+                } else if (user.quotaRemaining > limit) {
+                    user.quotaRemaining = limit;
+                }
             }
         }
         if (patch.quotaRemaining !== undefined) {
-            user.quotaRemaining = Math.max(0, Math.floor(Number(patch.quotaRemaining) || 0));
+            if (user.quotaLimit === 0) {
+                user.quotaRemaining = 0;
+            } else {
+                const nextRemaining = Math.max(0, Math.floor(Number(patch.quotaRemaining) || 0));
+                user.quotaRemaining = Math.min(user.quotaLimit, nextRemaining);
+            }
         }
         user.updatedAt = new Date().toISOString();
         await this.persistState();
@@ -781,10 +819,51 @@ export class GatewayStore {
         return { filename: saved.filename, imageUrl: saved.url };
     }
 
+    /** Lossless retention cleanup: deletes expired uploaded files older than retentionDays (0 disables). */
+    async cleanupExpiredUploads(retentionDays: number): Promise<number> {
+        if (!Number.isFinite(retentionDays) || retentionDays <= 0) return 0;
+        const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+        const activeFiles = new Set<string>();
+        for (const log of this.logs) {
+            if (log.status === "queued" || log.status === "running") {
+                for (const url of [log.imageUrl, log.videoUrl, log.mediaUrl]) {
+                    if (typeof url === "string" && url.startsWith("/tuhui/uploads/")) {
+                        activeFiles.add(url.slice("/tuhui/uploads/".length));
+                    }
+                }
+            }
+        }
+        let removed = 0;
+        let entries: string[];
+        try {
+            entries = await fs.readdir(this.uploadsDir);
+        } catch {
+            return 0;
+        }
+        for (const filename of entries) {
+            if (activeFiles.has(filename)) continue;
+            const filePath = path.join(this.uploadsDir, filename);
+            try {
+                const stat = await fs.stat(filePath);
+                if (!stat.isFile()) continue;
+                if (stat.mtimeMs < cutoffMs) {
+                    await fs.unlink(filePath);
+                    removed += 1;
+                }
+            } catch {
+                /* ignore concurrent deletion or permission errors */
+            }
+        }
+        return removed;
+    }
+
     // ---- Logs & Overview ----
 
     async addLog(entry: GenerationLog): Promise<void> {
-        this.logs.unshift(entry);
+        const normalized: GenerationLog = entry.prompt.length > MAX_LOG_PROMPT_CHARS
+            ? { ...entry, prompt: entry.prompt.slice(0, MAX_LOG_PROMPT_CHARS) }
+            : entry;
+        this.logs.unshift(normalized);
         if (this.logs.length > MAX_LOGS) {
             this.logs.length = MAX_LOGS;
         }

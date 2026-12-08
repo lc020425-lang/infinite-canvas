@@ -1,6 +1,6 @@
 import { readRememberedUsername, setRememberedUsername } from "../lib/remembered-username";
 import { useState, type FormEvent } from "react";
-import { gatewayMember, loginGateway, type GatewayMember } from "@infinite-canvas/workbench/services/tuhui";
+import { clearGatewaySession, gatewayMember, loginGateway, type GatewayMember } from "@infinite-canvas/workbench/services/tuhui";
 import { AlertCircleIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, LogoMark, MoonIcon, SunIcon } from "./icons";
 
 type AdminLoginProps = {
@@ -44,6 +44,7 @@ export function AdminLogin({ theme, onToggleTheme, initialError = "", initialNot
             await loginGateway(trimmedUsername, password, { remember });
             const member = gatewayMember;
             if (!member || member.role !== "admin") {
+                clearGatewaySession();
                 setError("该账号无管理员权限（仅管理员可访问管理控制台）");
                 setBusy(false);
                 return;

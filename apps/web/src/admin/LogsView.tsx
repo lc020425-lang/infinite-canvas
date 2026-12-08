@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { AdminApiError, clearCompletedLogs, fetchLogs, formatDateTime, formatDurationMs, normalizeLogStatus, resolvePreviewUrl, type AdminCategory, type AdminLogItem } from "./api";
 import { RefreshIcon, SearchIcon, TrashIcon, XIcon } from "./icons";
 
@@ -68,10 +68,24 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
     const [notice, setNotice] = useState("");
     const [confirmClear, setConfirmClear] = useState(false);
     const [clearing, setClearing] = useState(false);
-    const [selectedLog, setSelectedLog] = useState<AdminLogItem | null>(null);
+    const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
+    const [selectedLogFallback, setSelectedLogFallback] = useState<AdminLogItem | null>(null);
+    const [brokenMediaUrls, setBrokenMediaUrls] = useState<Set<string>>(() => new Set());
+    const loadSeqRef = useRef(0);
+
+    const markMediaBroken = useCallback((url: string) => {
+        setBrokenMediaUrls((prev) => {
+            if (prev.has(url)) return prev;
+            const next = new Set(prev);
+            next.add(url);
+            return next;
+        });
+    }, []);
 
     const load = useCallback(
-        async (silent = false) => {
+        async (silent = false, overridePage?: number) => {
+            const seq = ++loadSeqRef.current;
+            const targetPage = overridePage ?? page;
             if (!silent) setLoading(true);
             setError("");
             try {
@@ -79,19 +93,26 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
                     kind: kindFilter,
                     status: statusFilter,
                     q: searchQuery,
-                    page,
+                    page: targetPage,
                     pageSize: PAGE_SIZE,
                 });
+                if (seq !== loadSeqRef.current) return;
+                const maxPage = Math.max(1, Math.ceil(res.total / PAGE_SIZE));
+                if (targetPage > maxPage) {
+                    setPage(maxPage);
+                    return;
+                }
                 setItems(res.items);
                 setTotal(res.total);
             } catch (cause) {
+                if (seq !== loadSeqRef.current) return;
                 if (cause instanceof AdminApiError && (cause.status === 401 || cause.status === 403)) {
                     onUnauthorized();
                     return;
                 }
                 setError(cause instanceof Error ? cause.message : "加载生成日志失败");
             } finally {
-                if (!silent) setLoading(false);
+                if (seq === loadSeqRef.current && !silent) setLoading(false);
             }
         },
         [kindFilter, statusFilter, searchQuery, page, onUnauthorized],
@@ -124,7 +145,7 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
             setConfirmClear(false);
             setNotice(`已清理 ${cleared} 条已完成日志`);
             setPage(1);
-            await load();
+            await load(false, 1);
         } catch (cause) {
             if (cause instanceof AdminApiError && (cause.status === 401 || cause.status === 403)) {
                 onUnauthorized();
@@ -137,6 +158,7 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
     }
 
     const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    const selectedLog = selectedLogId ? (items.find((item) => item.id === selectedLogId) ?? (selectedLogFallback?.id === selectedLogId ? selectedLogFallback : null)) : null;
     const selectedKind = selectedLog ? logKindOf(selectedLog) : "image";
     const selectedVideoUrl = selectedLog && selectedKind === "video" ? resolvePreviewUrl(selectedLog.videoUrl ?? selectedLog.mediaUrl) : null;
     const selectedImageUrl = selectedLog && selectedKind === "image" ? resolvePreviewUrl(selectedLog.imageUrl ?? selectedLog.mediaUrl) : null;
@@ -309,7 +331,14 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
                                     const imgPreview = kind === "image" ? resolvePreviewUrl(item.imageUrl ?? item.mediaUrl) : null;
                                     const vidPreview = kind === "video" ? resolvePreviewUrl(item.videoUrl ?? item.mediaUrl) : null;
                                     return (
-                                        <tr key={item.id} onClick={() => setSelectedLog(item)} className="cursor-pointer transition-colors hover:bg-slate-50/70 dark:hover:bg-white/[0.03]">
+                                        <tr
+                                            key={item.id}
+                                            onClick={() => {
+                                                setSelectedLogId(item.id);
+                                                setSelectedLogFallback(item);
+                                            }}
+                                            className="cursor-pointer transition-colors hover:bg-slate-50/70 dark:hover:bg-white/[0.03]"
+                                        >
                                             <td className="whitespace-nowrap px-4 py-3 tabular-nums text-slate-500 dark:text-zinc-400">{formatDateTime(item.createdAt)}</td>
                                             <td className="whitespace-nowrap px-3 py-3">
                                                 <KindBadge kind={kind} />
@@ -331,9 +360,14 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
                                                         <span className="shrink-0 rounded-md bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">视频预览</span>
                                                         <span className="truncate text-slate-600 dark:text-zinc-300">{item.prompt}</span>
                                                     </div>
-                                                ) : imgPreview ? (
+                                                ) : imgPreview && !brokenMediaUrls.has(imgPreview) ? (
                                                     <div className="flex items-center gap-2">
-                                                        <img src={imgPreview} alt="" className="size-8 shrink-0 rounded-lg border border-slate-200 object-cover dark:border-white/10" />
+                                                        <img
+                                                            src={imgPreview}
+                                                            alt=""
+                                                            onError={() => markMediaBroken(imgPreview)}
+                                                            className="size-8 shrink-0 rounded-lg border border-slate-200 object-cover dark:border-white/10"
+                                                        />
                                                         <span className="truncate text-slate-600 dark:text-zinc-300">{item.prompt}</span>
                                                     </div>
                                                 ) : item.error ? (
@@ -378,7 +412,7 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
             </div>
 
             {selectedLog && (
-                <div className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]" onClick={() => setSelectedLog(null)}>
+                <div className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]" onClick={() => setSelectedLogId(null)}>
                     <aside
                         role="dialog"
                         aria-modal="true"
@@ -394,7 +428,7 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
                             </div>
                             <button
                                 type="button"
-                                onClick={() => setSelectedLog(null)}
+                                onClick={() => setSelectedLogId(null)}
                                 aria-label="关闭详情"
                                 className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:text-zinc-400 dark:hover:bg-white/10"
                             >
@@ -462,16 +496,28 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
                                         新窗口打开
                                     </a>
                                 </div>
-                                <video src={selectedVideoUrl} controls playsInline className="max-h-80 w-full rounded-xl border border-slate-200/80 bg-black dark:border-white/10" />
+                                {brokenMediaUrls.has(selectedVideoUrl) ? (
+                                    <div className="rounded-xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-400 dark:border-white/10 dark:text-zinc-500">
+                                        视频文件已过期或无法加载
+                                    </div>
+                                ) : (
+                                    <video src={selectedVideoUrl} controls playsInline onError={() => markMediaBroken(selectedVideoUrl)} className="max-h-80 w-full rounded-xl border border-slate-200/80 bg-black dark:border-white/10" />
+                                )}
                             </div>
                         )}
 
                         {selectedImageUrl && (
                             <div className="mt-4 grid gap-2">
                                 <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">图片结果预览</div>
-                                <a href={selectedImageUrl} target="_blank" rel="noopener noreferrer" className="block overflow-hidden rounded-xl border border-slate-200/80 dark:border-white/10">
-                                    <img src={selectedImageUrl} alt="生成结果预览" className="max-h-80 w-full bg-slate-100 object-contain dark:bg-black/40" />
-                                </a>
+                                {brokenMediaUrls.has(selectedImageUrl) ? (
+                                    <div className="rounded-xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-400 dark:border-white/10 dark:text-zinc-500">
+                                        图片文件已过期或无法加载
+                                    </div>
+                                ) : (
+                                    <a href={selectedImageUrl} target="_blank" rel="noopener noreferrer" className="block overflow-hidden rounded-xl border border-slate-200/80 dark:border-white/10">
+                                        <img src={selectedImageUrl} alt="生成结果预览" onError={() => markMediaBroken(selectedImageUrl)} className="max-h-80 w-full bg-slate-100 object-contain dark:bg-black/40" />
+                                    </a>
+                                )}
                             </div>
                         )}
                     </aside>

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useState, type ComponentType, type SVGProps } from "react";
 import { createRoot } from "react-dom/client";
-import { consumeGatewayNotice, gatewayMember, logoutGateway, restoreGateway, type GatewayMember } from "@infinite-canvas/workbench/services/tuhui";
+import { clearGatewaySession, consumeGatewayNotice, gatewayMember, logoutGateway, restoreGateway, type GatewayMember } from "@infinite-canvas/workbench/services/tuhui";
 import "@infinite-canvas/workbench/styles/app.css";
 
 import { AdminLogin } from "./AdminLogin";
@@ -159,6 +159,7 @@ function AdminApp() {
     }, [authState, loadHealth, refreshKey]);
 
     const handleUnauthorized = useCallback(() => {
+        clearGatewaySession("登录状态已过期或权限不足，请重新登录");
         setMember(undefined);
         setNonAdminUsername(undefined);
         setLoginNotice("登录状态已过期或权限不足，请重新登录");

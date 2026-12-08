@@ -24,7 +24,7 @@ import { requestEdit, requestGeneration, requestImageQuestion } from "@workbench
 import { requestAudioGeneration } from "@workbench/services/api/audio";
 import { createVideoGenerationTask, isVideoTaskFailed, resolveGeneratedVideo, videoChannelFingerprint, waitForVideoGenerationTask } from "@workbench/services/api/video";
 import type { UploadedFile } from "@workbench/services/file-storage";
-import { useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/stores/use-config-store";
+import { resolveModelForCapability, useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/stores/use-config-store";
 import { useAssetStore } from "@workbench/stores/use-asset-store";
 import { getDataUrlByteSize } from "@workbench/lib/image-utils";
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
@@ -196,7 +196,11 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             const current = session.getSnapshot().nodes.find((node) => node.id === binding.nodeId);
             if (!current || !isWebVideoTaskOwner(projectId, current, binding) || !sameWebVideoTask(current.metadata?.webVideoTask, binding) || generationRequestsRef.current.get(binding.nodeId) !== request) throw new PluginError("PLUGIN_INACTIVE", { cause: error });
             const failed = isVideoTaskFailed(error);
-            const errorDetails = generationErrorMessage(failed ? new ModelExecutionError("MODEL_TASK_FAILED") : error);
+            const errorDetails = generationErrorMessage(
+                failed
+                    ? new ModelExecutionError("MODEL_TASK_FAILED", error instanceof Error && error.message ? error.message : undefined)
+                    : error,
+            );
             setGenerationNodes((nodes) => nodes.map((node) => node.id === binding.nodeId
                 ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails, webVideoTask: failed ? undefined : binding } } : node));
             throw error;
@@ -433,7 +437,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     const count = getGenerationCount(generationConfig.count);
                     const sourceReference = sourceResource?.kind === "image" && (sourceResource.storageKey || sourceResource.url)
                         ? [{ id: sourceNode.id, name: `${sourceNode.title || sourceNode.id}.png`, type: sourceNode.metadata?.mimeType || "image/png", dataUrl: sourceResource.url, storageKey: sourceResource.storageKey }] : [];
-                    const referenceImages = [...new Map([...sourceReference, ...generationContext.referenceImages].map((image) => [image.id, image])).values()];
+                    const referenceImages = [...new Map([...generationContext.referenceImages, ...sourceReference].map((image) => [image.id, image])).values()];
                     const generationType = referenceImages.length ? ("edit" as const) : ("generation" as const);
                     const generationMetadata = buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages);
                     const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
@@ -614,7 +618,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                                     texts: models.tasks ? node.metadata?.texts : completedTexts,
                                     primaryTextId: primaryText?.id,
                                     status: primaryText ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR,
-                                    errorDetails: primaryText ? undefined : "生成失败",
+                                    errorDetails: primaryText ? undefined : (failedTexts[0]?.errorDetails || "生成失败"),
                                 },
                             };
                         }
@@ -667,7 +671,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 hasSavedImageMetadata && savedImageMetadata
                     ? {
                           ...effectiveConfig,
-                          model: savedImageMetadata.model || effectiveConfig.imageModel || effectiveConfig.model,
+                          model: resolveModelForCapability(effectiveConfig, savedImageMetadata.model, "image"),
                           quality: savedImageMetadata.quality || effectiveConfig.quality,
                           size: savedImageMetadata.size || effectiveConfig.size,
                           background: savedImageMetadata.background ?? effectiveConfig.background,
@@ -691,13 +695,14 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             setRunningNodeId(node.id);
             const webVideoSubmissionId = node.type === CanvasNodeType.Video && !models.tasks ? crypto.randomUUID() : undefined;
             const controller = startGenerationRequest(node.id, node.id, node.id, new AbortController(), AbortSignal.any([commandContext.signal, ...(context ? [context.signal] : []), ...(sourceResource ? [sourceResource.signal] : [])]));
+            const targetImageId = imageId ?? (node.type === CanvasNodeType.Image ? (node.metadata?.primaryImageId || node.metadata?.images?.[0]?.id) : undefined);
             if (node.type !== CanvasNodeType.Text && node.type !== CanvasNodeType.Audio && node.type !== CanvasNodeType.Video) {
-                generationRequestsRef.current.get(node.id)!.mediaTarget = { revision: session.getSnapshot().revision, type: node.type, originType: node.type, slotId: imageId };
+                generationRequestsRef.current.get(node.id)!.mediaTarget = { revision: session.getSnapshot().revision, type: node.type, originType: node.type, slotId: targetImageId };
             }
 
             let resultAccepted = false;
             try {
-                commitCanvas([{ type: "update_node", id: node.id, metadata: { status: NODE_STATUS_LOADING, errorDetails: undefined, webVideoSubmissionId, images: node.metadata?.images?.map((image) => image.id === imageId ? { ...image, status: NODE_STATUS_LOADING, errorDetails: undefined } : image) } }]);
+                commitCanvas([{ type: "update_node", id: node.id, metadata: { status: NODE_STATUS_LOADING, errorDetails: undefined, webVideoSubmissionId, images: node.metadata?.images?.map((image) => image.id === targetImageId ? { ...image, status: NODE_STATUS_LOADING, errorDetails: undefined } : image) } }]);
                 const saved = node.metadata?.references && (hasSavedImageMetadata || node.type === CanvasNodeType.Video) ? resolveMetadataReferences(node.metadata.references) : undefined;
                 const retryImages = saved?.images ?? (useReferenceImages ? (context?.referenceImages.length ? context.referenceImages : sourceNodeReferenceImages(node, commandContext.scope)) : []);
                 if (hasSavedImageMetadata && useReferenceImages && !saved?.images.length) throw new Error("参考图片已丢失，无法继续重试");
@@ -706,17 +711,24 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     if (!context) throw new PluginError("PLUGIN_OPERATION_FAILED");
                     const options = task.options(node.id, node.id, controller.signal);
                     let streamed = "";
+                    const updateTextSlot = (item: CanvasNodeData, text: string, status: CanvasNodeText["status"]) => {
+                        const existingTexts = item.metadata?.texts;
+                        if (!existingTexts?.length) return undefined;
+                        const activeTextId = item.metadata?.primaryTextId || existingTexts[0]?.id;
+                        return existingTexts.map((entry) => (entry.id === activeTextId ? { ...entry, content: text, status, errorDetails: undefined } : entry));
+                    };
                     const answer = await requestImageQuestion(
                         generationConfig,
                         buildNodeResponseMessages({ ...context, prompt }),
                         (text) => {
                             if (controller.signal.aborted || options.taskId && !task.canApply(options.taskId, node.id, controller.signal)) return;
                             streamed = text;
-                            setGenerationNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: text, status: NODE_STATUS_LOADING } } : item)));
+                            setGenerationNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: text, texts: updateTextSlot(item, text, NODE_STATUS_LOADING), status: NODE_STATUS_LOADING } } : item)));
                         },
                         options,
                     );
-                    applyResult(node.id, "text", controller.signal, (prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: answer || streamed, prompt, status: NODE_STATUS_SUCCESS } } : item)), options.taskId);
+                    const finalText = answer || streamed;
+                    applyResult(node.id, "text", controller.signal, (prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: finalText, texts: updateTextSlot(item, finalText, NODE_STATUS_SUCCESS), prompt, status: NODE_STATUS_SUCCESS } } : item)), options.taskId);
                     return;
                 }
                 if (node.type === CanvasNodeType.Video) {
@@ -735,14 +747,14 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     return;
                 }
 
-                const options = task.options(node.id, node.id, controller.signal, imageId);
+                const options = task.options(node.id, node.id, controller.signal, targetImageId);
                 const image = useReferenceImages
                     ? await requestEdit(generationConfig, prompt, retryImages, options).then((items) => items[0])
                     : await requestGeneration(generationConfig, prompt, options).then((items) => items[0]);
                 const applied = await applyImageResult({ nodeId: node.id, signal: controller.signal, taskId: options.taskId }, image.dataUrl, (prev, uploadedImage) => {
                     const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
                     const retryImage: CanvasNodeImage = {
-                        id: imageId || node.metadata?.primaryImageId || nanoid(),
+                        id: targetImageId || nanoid(),
                         status: NODE_STATUS_SUCCESS,
                         content: uploadedImage.url ?? "",
                         storageKey: uploadedImage.storageKey,
@@ -757,7 +769,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                               model: generationConfig.model,
                               size: generationConfig.size,
                               quality: generationConfig.quality,
-                              ...(generationConfig.background ? { background: generationConfig.background } : {}),
+                              background: generationConfig.background,
                               ...(savedImageMetadata.count ? { count: savedImageMetadata.count } : {}),
                               references: savedImageMetadata.references,
                           }
@@ -767,10 +779,14 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                               return built;
                           })();
                     return prev.map((item) => {
-                        if (item.id !== node.id || imageId && !item.metadata?.images?.some((image) => image.id === imageId)) return item;
-                        const makePrimary = !imageId || item.metadata?.primaryImageId === imageId || !(item.metadata?.storageKey || item.metadata?.content);
+                        if (item.id !== node.id || targetImageId && item.metadata?.images?.length && !item.metadata.images.some((image) => image.id === targetImageId)) return item;
+                        const makePrimary = !imageId || item.metadata?.primaryImageId === targetImageId || !(item.metadata?.storageKey || item.metadata?.content);
                         const edge = imageId ? Math.max(item.width, item.height) : 0;
                         const imageSize = imageId && item.metadata?.freeResize ? { width: item.width, height: item.height } : imageId ? fitNodeSize(uploadedImage.width, uploadedImage.height, edge, edge) : fitNodeSize(uploadedImage.width, uploadedImage.height, imageConfig.width, imageConfig.height);
+                        const existingImages = item.metadata?.images;
+                        const nextImages = existingImages?.length
+                            ? existingImages.map((current) => (current.id === retryImage.id ? retryImage : current))
+                            : undefined;
                         return {
                             ...item,
                             type: CanvasNodeType.Image,
@@ -778,7 +794,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                             metadata: {
                                 ...item.metadata,
                                 ...(makePrimary ? imageMetadata(uploadedImage) : { status: NODE_STATUS_SUCCESS }),
-                                images: item.metadata?.images?.map((current) => (current.id === retryImage.id ? retryImage : current)),
+                                images: nextImages,
                                 primaryImageId: makePrimary ? retryImage.id : item.metadata?.primaryImageId,
                                 prompt,
                                 ...generationMetadata,
@@ -803,7 +819,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                                       ...item.metadata,
                                       status: item.metadata?.storageKey || item.metadata?.content ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR,
                                       errorDetails: item.metadata?.storageKey || item.metadata?.content ? undefined : errorDetails,
-                                      images: item.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails } : image)),
+                                      images: item.metadata?.images?.map((image) => (image.id === targetImageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails } : image)),
                                   },
                               }
                             : item,

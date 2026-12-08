@@ -30,7 +30,8 @@ export function verifyPassword(password: string, storedHash: string): boolean {
     if (!salt || !expectedHex) return false;
     try {
         const expected = Buffer.from(expectedHex, "hex");
-        const derived = crypto.scryptSync(password, salt, expected.length);
+        if (expected.length !== SCRYPT_KEYLEN) return false;
+        const derived = crypto.scryptSync(password, salt, SCRYPT_KEYLEN);
         return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
     } catch {
         return false;
@@ -47,7 +48,7 @@ function fromBase64Url(input: string): Buffer {
 }
 
 export function signToken(
-    claims: { sub: string; username: string; role: UserRole },
+    claims: { sub: string; username: string; role: UserRole; tv?: number },
     secret: string,
     ttlSec = TOKEN_TTL_SEC,
 ): string {
@@ -56,6 +57,7 @@ export function signToken(
         sub: claims.sub,
         username: claims.username,
         role: claims.role,
+        tv: claims.tv ?? 0,
         iat: now,
         exp: now + ttlSec,
     };
@@ -84,6 +86,7 @@ export function verifyToken(token: string, secret: string): TokenPayload | null 
             typeof payload.sub !== "string"
             || typeof payload.username !== "string"
             || (payload.role !== "admin" && payload.role !== "member")
+            || (payload.tv !== undefined && typeof payload.tv !== "number")
             || typeof payload.iat !== "number"
             || typeof payload.exp !== "number"
         ) {

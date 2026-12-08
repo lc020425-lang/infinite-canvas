@@ -21,6 +21,38 @@ export type LogoutGatewayOptions = {
 export let gatewayMember: GatewayMember | undefined;
 let sessionToken = "";
 let logoutInFlight: Promise<void> | null = null;
+const memberListeners = new Set<() => void>();
+
+function notifyGatewayMember() {
+    for (const listener of memberListeners) {
+        try {
+            listener();
+        } catch {
+            /* ignore listener error */
+        }
+    }
+}
+
+export function subscribeGatewayMember(listener: () => void): () => void {
+    memberListeners.add(listener);
+    return () => {
+        memberListeners.delete(listener);
+    };
+}
+
+export function getGatewayMemberSnapshot(): GatewayMember | undefined {
+    return gatewayMember;
+}
+
+export function clearGatewaySession(reason?: string): void {
+    if (typeof reason === "string" && reason.trim()) {
+        writeSession(noticeKey, reason.trim());
+    }
+    clearStoredTokens();
+    sessionToken = "";
+    gatewayMember = undefined;
+    notifyGatewayMember();
+}
 
 function readSession(key: string): string | null {
     try {
@@ -125,6 +157,7 @@ export function logoutGateway(options?: LogoutGatewayOptions): Promise<void> {
         clearStoredTokens();
         sessionToken = "";
         gatewayMember = undefined;
+        notifyGatewayMember();
         location.reload();
     })();
     return logoutInFlight;
@@ -148,6 +181,7 @@ async function identify(token: string): Promise<GatewayMember> {
     const verified = member as GatewayMember;
     sessionToken = token;
     gatewayMember = verified;
+    notifyGatewayMember();
     return verified;
 }
 
@@ -165,10 +199,7 @@ export async function restoreGateway() {
         return true;
     } catch (error) {
         if (![401, 403].includes((error as { status?: number }).status ?? 0)) throw error;
-        clearStoredTokens();
-        sessionToken = "";
-        gatewayMember = undefined;
-        writeSession(noticeKey, "登录状态已过期，请重新登录");
+        clearGatewaySession("登录状态已过期，请重新登录");
         return false;
     }
 }

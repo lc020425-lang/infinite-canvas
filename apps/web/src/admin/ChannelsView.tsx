@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ModelMultiSelect } from "./ModelMultiSelect";
 import { SelectMenu, type SelectMenuOption } from "./SelectMenu";
 import {
@@ -104,7 +104,7 @@ function sanitizeDefaults(raw: AdminDefaults | undefined, channelList: AdminChan
 export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) {
     const [channels, setChannels] = useState<AdminChannel[]>([]);
     const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
-    const [concurrencyLimit, setConcurrencyLimit] = useState(4);
+    const [concurrencyLimit, setConcurrencyLimit] = useState("4");
     const [defaults, setDefaults] = useState<AdminDefaults>({
         textProvider: "",
         textModel: "",
@@ -138,6 +138,7 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
     const [formSubmitting, setFormSubmitting] = useState(false);
     const [formTesting, setFormTesting] = useState(false);
     const [formTestResult, setFormTestResult] = useState<AdminChannelTestResult | null>(null);
+    const modalSessionRef = useRef(0);
 
     const handleAuthError = useCallback(
         (cause: unknown): boolean => {
@@ -156,7 +157,7 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
         try {
             const res = await fetchChannels();
             setChannels(res.channels);
-            setConcurrencyLimit(res.concurrencyLimit);
+            setConcurrencyLimit(String(res.concurrencyLimit));
             setDefaults(sanitizeDefaults(res.defaults, res.channels));
         } catch (cause) {
             if (!handleAuthError(cause)) setError(cause instanceof Error ? cause.message : "加载渠道配置失败");
@@ -204,7 +205,7 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
         setNotice("");
         try {
             const saved = await updateSettings({ concurrencyLimit: limit, defaults: cleanedDefaults });
-            setConcurrencyLimit(saved.concurrencyLimit);
+            setConcurrencyLimit(String(saved.concurrencyLimit));
             setDefaults(sanitizeDefaults(saved.defaults, channels));
             setNotice("全局并发与各类型默认模型已保存");
         } catch (cause) {
@@ -214,7 +215,14 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
         }
     }
 
+    function closeModal() {
+        modalSessionRef.current += 1;
+        setFormTesting(false);
+        setModalOpen(false);
+    }
+
     function openCreateModal() {
+        modalSessionRef.current += 1;
         const defaultCat: AdminCategory = categoryFilter === "all" ? "image" : categoryFilter;
         const firstProtocol = protocolsForCategory(defaultCat)[0].value;
         setEditingChannel(null);
@@ -230,11 +238,13 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
         setModelDropdownOpen(false);
         setFormEnabled(true);
         setFormError("");
+        setFormTesting(false);
         setFormTestResult(null);
         setModalOpen(true);
     }
 
     function openEditModal(channel: AdminChannel) {
+        modalSessionRef.current += 1;
         const cat = channelCategory(channel);
         setEditingChannel(channel);
         setFormCategory(cat);
@@ -249,6 +259,7 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
         setModelDropdownOpen(false);
         setFormEnabled(channel.enabled);
         setFormError("");
+        setFormTesting(false);
         setFormTestResult(null);
         setModalOpen(true);
     }
@@ -311,6 +322,7 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
             setFormError("请先填写 Base URL");
             return;
         }
+        const sessionId = modalSessionRef.current;
         setFormTesting(true);
         setFormError("");
         setFormTestResult(null);
@@ -329,17 +341,19 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
                           apiKey: formClearKey ? "" : formApiKey.trim() || undefined,
                           channelId: editingChannel?.id,
                       });
+            if (sessionId !== modalSessionRef.current) return;
             setFormTestResult(result);
             if (result.ok && result.models && result.models.length > 0) {
                 setFormAvailableModels((prev) => mergeUniqueStrings(prev, result.models!));
                 setModelDropdownOpen(true);
             }
         } catch (cause) {
+            if (sessionId !== modalSessionRef.current) return;
             if (!handleAuthError(cause)) {
                 setFormTestResult({ ok: false, latencyMs: 0, message: cause instanceof Error ? cause.message : "测试失败" });
             }
         } finally {
-            setFormTesting(false);
+            if (sessionId === modalSessionRef.current) setFormTesting(false);
         }
     }
 
@@ -455,7 +469,7 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
                         min={1}
                         max={64}
                         value={concurrencyLimit}
-                        onChange={(event) => setConcurrencyLimit(Number(event.target.value))}
+                        onChange={(event) => setConcurrencyLimit(event.target.value)}
                         className="h-9 w-full rounded-xl border border-slate-200/90 bg-white px-3 text-sm font-normal tabular-nums text-slate-900 focus-visible:border-blue-500 focus-visible:outline-none dark:border-white/15 dark:bg-[#0c0c0f] dark:text-zinc-100"
                     />
                 </label>
@@ -680,7 +694,7 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
             )}
 
             {modalOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]" onClick={() => !formSubmitting && setModalOpen(false)}>
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]" onClick={() => !formSubmitting && closeModal()}>
                     <div
                         role="dialog"
                         aria-modal="true"
@@ -692,7 +706,7 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
                             <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">{editingChannel ? "编辑上游渠道" : "新增上游渠道"}</h2>
                             <button
                                 type="button"
-                                onClick={() => setModalOpen(false)}
+                                onClick={closeModal}
                                 aria-label="关闭弹窗"
                                 className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-zinc-100"
                             >

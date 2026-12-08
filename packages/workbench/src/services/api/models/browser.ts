@@ -12,7 +12,7 @@ import { imageToDataUrl } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
 import { builtinCallScripts } from "@infinite-canvas/model-runtime/call-scripts/builtin";
 import { tuhuiImage, tuhuiVideo } from "@infinite-canvas/model-runtime/call-scripts/tuhui";
-import { gatewayBase, gatewayGroup, gatewayId, logoutGateway, memberCredential } from "../../tuhui";
+import { gatewayBase, gatewayGroup, gatewayId, logoutGateway, memberCredential, refreshGatewayMember } from "../../tuhui";
 
 const ALLOWED_GATEWAY_TEXT_SCRIPTS = new Set(["openai-chat-text", "openai-text", "anthropic-text", "gemini-text"]);
 
@@ -138,9 +138,11 @@ export function createBrowserModels(): ModelAdapter {
                 host.proxied = () => false;
             }
             try {
-                return await executeModel({ ...run, ...request, action: "image", inputs: async (signal) => ({
+                const imagesOut = await executeModel({ ...run, ...request, action: "image", inputs: async (signal) => ({
                     images: await readReferences(images.map((media) => ({ media, kind: "image" as const })), signal),
                 }) }, host);
+                if (managed) void refreshGatewayMember().catch(() => undefined);
+                return imagesOut;
             } catch (error) {
                 if (
                     managed
@@ -213,6 +215,7 @@ export function createBrowserModels(): ModelAdapter {
                     return { images: sources.slice(0, images.length), videos: videos && sources.slice(images.length, audioIndex), audios: audios && sources.slice(audioIndex) };
                 } }, host);
                 if ("id" in submission) return submission;
+                if (managed) void refreshGatewayMember().catch(() => undefined);
                 const inputBlob = submission.result.url && temporaryUrls.get(submission.result.url);
                 return inputBlob ? { result: { blob: inputBlob } } : submission;
             } catch (error) {
@@ -243,6 +246,7 @@ export function createBrowserModels(): ModelAdapter {
             }
             try {
                 const state = await executeModel({ ...run, action: "video-query", taskId }, host);
+                if (managed && state.status === "completed") void refreshGatewayMember().catch(() => undefined);
                 return state.status === "failed" ? { status: "failed", error: state.message ?? modelErrorMessages.MODEL_TASK_FAILED } : state;
             } catch (error) {
                 if (

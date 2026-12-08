@@ -15,11 +15,11 @@ import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { getAgentUsage } from "@workbench/lib/agent/agent-chat-usage";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
-import { findGroupModel, getModelConfigIssue, useConfigStore } from "@workbench/stores/use-config-store";
+import { decodeGroupModel, findGroupModel, getModelConfigIssue, selectableModelsByCapability, useConfigStore } from "@workbench/stores/use-config-store";
 import { useAgentStore } from "@workbench/stores/use-agent-store";
 import { holdChatDraft, useAgentChatStore, type ChatSubmission } from "@workbench/stores/use-agent-chat-store";
 import { createChatSubmission, sendAgentMessage } from "@workbench/services/api/agent-chat";
-import { gatewayId, gatewayMember } from "@workbench/services/tuhui";
+import { gatewayGroup, gatewayId, gatewayMember } from "@workbench/services/tuhui";
 import { toast } from "sonner";
 import { AgentChatSettings } from "./agent-chat-settings";
 import { AgentChatImages } from "./agent-chat-images";
@@ -85,13 +85,21 @@ export function AgentChat() {
     const openTextChannelConfig = (shouldPromptContinue: boolean) => {
         const currentConfig = useConfigStore.getState().config;
         const issue = getModelConfigIssue(currentConfig, currentConfig.textModel);
+        const gatewayHasTextModels = selectableModelsByCapability(currentConfig, "text").some((id) => {
+            const decoded = decodeGroupModel(id);
+            return Boolean(decoded && gatewayGroup(decoded.groupId));
+        });
+        if (gatewayHasTextModels && !currentConfig.textModel) {
+            toast.info("请在下方模型选择器中选择一个可用的文本模型后再发送。", workbenchMessageOptions.info);
+            return;
+        }
         useConfigStore.getState().openConfigDialog(shouldPromptContinue, "builtin:channels", currentConfig.textModel || undefined);
         const customChannel = currentConfig.channels.find((channel) => channel.id !== gatewayId);
-        if (customChannel && !issue?.channelId) {
+        if (customChannel && !issue?.channelId && !gatewayHasTextModels) {
             useConfigStore.setState({ configSelection: { tab: "builtin:channels", channelId: customChannel.id, groupId: customChannel.groups[0]?.id } });
         }
-        if (gatewayMember && !currentConfig.textModel) {
-            toast.info("图绘网关仅提供图片模型，使用画布助手请先在渠道设置中添加支持文本模型的自定义渠道。", workbenchMessageOptions.info);
+        if (gatewayMember && !currentConfig.textModel && !gatewayHasTextModels) {
+            toast.info("当前图绘网关尚未配置文本模型，使用画布助手请在渠道设置中添加支持文本模型的自定义渠道。", workbenchMessageOptions.info);
         }
     };
 

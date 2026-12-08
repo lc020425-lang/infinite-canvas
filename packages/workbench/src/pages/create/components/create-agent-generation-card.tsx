@@ -10,8 +10,8 @@ import { ModelPicker } from "@workbench/components/model-picker";
 import { VideoSettingsPanel, videoResolutionLabel, videoSecondsLabel, videoSizeLabel } from "@workbench/components/video-settings-panel";
 import { audioFormatLabel, audioSpeedLabel, audioVoiceLabel } from "@workbench/lib/audio-generation";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
-import { selectableModelsByCapability, useConfigStore, type AiConfig } from "@workbench/stores/use-config-store";
-import { clampVideoSeconds, computeMediaSize, computeVideoSize } from "@workbench/lib/media-size";
+import { normalizeModelOptionValue, selectableModelsByCapability, useConfigStore, type AiConfig } from "@workbench/stores/use-config-store";
+import { clampVideoSeconds, computeMediaSize, computeVideoSize, inferMediaRatio, inferVideoRatio } from "@workbench/lib/media-size";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import type { CreateAgentItem } from "@workbench/services/create/agent-logs";
 import type { CreateLog } from "@workbench/services/create/logs";
@@ -43,7 +43,8 @@ function draftValues(kind: GenerationKind | null, input: unknown, config: AiConf
     if (!kind) return {};
     const raw = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
     const values: Partial<AiConfig> = {};
-    const model = typeof raw.model === "string" ? raw.model : "";
+    const rawModel = typeof raw.model === "string" ? raw.model.trim() : "";
+    const model = rawModel ? normalizeModelOptionValue(rawModel, config.channels) : "";
     if (model && selectableModelsByCapability(config, kind).includes(model)) {
         if (kind === "image") values.imageModel = model;
         else if (kind === "video") values.videoModel = model;
@@ -51,12 +52,21 @@ function draftValues(kind: GenerationKind | null, input: unknown, config: AiConf
     }
     if (kind === "image") {
         if (typeof raw.quality === "string" && raw.quality) values.quality = raw.quality;
-        if (typeof raw.ratio === "string" && raw.ratio) values.size = computeMediaSize(typeof raw.scale === "string" ? raw.scale : "auto", raw.ratio);
+        const ratio = typeof raw.ratio === "string" && raw.ratio ? raw.ratio : "";
+        const scale = typeof raw.scale === "string" && raw.scale ? raw.scale : "";
+        if (ratio || scale) {
+            const targetRatio = ratio || inferMediaRatio(config.size);
+            values.size = computeMediaSize(scale || "auto", targetRatio === "auto" ? "1:1" : targetRatio);
+        }
         if (typeof raw.count === "number" && Number.isFinite(raw.count)) values.count = String(Math.max(1, Math.min(10, Math.floor(raw.count))));
     } else if (kind === "video") {
-        const resolution = typeof raw.resolution === "string" ? raw.resolution : undefined;
+        const resolution = typeof raw.resolution === "string" && raw.resolution ? raw.resolution : undefined;
         if (resolution) values.vquality = resolution;
-        if (typeof raw.ratio === "string" && raw.ratio) values.videoSize = computeVideoSize(resolution ?? "720", raw.ratio);
+        const ratio = typeof raw.ratio === "string" && raw.ratio ? raw.ratio : "";
+        if (ratio || resolution) {
+            const targetRatio = ratio || inferVideoRatio(config.videoSize);
+            values.videoSize = computeVideoSize(resolution ?? config.vquality ?? "720", targetRatio === "auto" ? "16:9" : targetRatio);
+        }
         if (typeof raw.seconds === "number" && Number.isFinite(raw.seconds)) values.videoSeconds = clampVideoSeconds(String(raw.seconds));
         if (typeof raw.generateAudio === "boolean") values.videoGenerateAudio = String(raw.generateAudio);
         if (typeof raw.watermark === "boolean") values.videoWatermark = String(raw.watermark);

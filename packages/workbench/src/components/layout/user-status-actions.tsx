@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type CSSProperties, type MouseEvent } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import { LogOut, Puzzle, RefreshCw, Shield, User } from "lucide-react";
@@ -18,7 +18,7 @@ import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { workspaceConfigWrites } from "@workbench/stores/use-workspace-config-store";
 import { applicationActionClassName, registerBuiltinApplicationActions } from "./builtin-application-actions";
 import { registerBuiltinCanvasLeadingActions } from "./builtin-canvas-leading-actions";
-import { gatewayMember, logoutGateway, refreshGatewayMember, type GatewayMember } from "@workbench/services/tuhui";
+import { getGatewayMemberSnapshot, logoutGateway, refreshGatewayMember, subscribeGatewayMember, type GatewayMember } from "@workbench/services/tuhui";
 
 registerBuiltinApplicationActions();
 registerBuiltinCanvasLeadingActions();
@@ -30,8 +30,7 @@ type UserStatusActionsProps = {
     canvasScope?: ScopeBinding;
 };
 
-function GatewayAccountAction({ initialMember, style }: { initialMember: GatewayMember; style?: CSSProperties }) {
-    const [member, setMember] = useState<GatewayMember>(initialMember);
+function GatewayAccountAction({ member, style }: { member: GatewayMember; style?: CSSProperties }) {
     const [open, setOpen] = useState(false);
     const [confirming, setConfirming] = useState(false);
     const [refreshing, setRefreshing] = useState(false);
@@ -44,8 +43,7 @@ function GatewayAccountAction({ initialMember, style }: { initialMember: Gateway
         if (refreshing) return;
         setRefreshing(true);
         try {
-            const latest = await refreshGatewayMember();
-            if (mounted.current && latest) setMember(latest);
+            await refreshGatewayMember();
         } catch {
             if (mounted.current && notifyError) toast.error("暂时无法刷新图绘账号信息，请稍后重试。", workbenchMessageOptions.error);
         } finally {
@@ -176,13 +174,14 @@ function GatewayAccountAction({ initialMember, style }: { initialMember: Gateway
 export function UserStatusActions({ showConfig = true, variant = "default", region = "status", canvasScope }: UserStatusActionsProps) {
     const viewId = useId();
     const binding = usePluginViewScope(`application-actions:${viewId}:${region}`, undefined, canvasScope?.signal);
+    const activeGatewayMember = useSyncExternalStore(subscribeGatewayMember, getGatewayMemberSnapshot);
     usePluginStore((state) => state.revision);
     const theme = useThemeStore((state) => state.theme);
     const style = variant === "canvas" ? { color: canvasThemes[theme].node.text } : undefined;
     const actions = binding ? resolveApplicationActions({ variant, region, showConfig, canvasScope }, binding) : [];
 
     return <div data-slot="user-status-actions" data-region={region} className={region === "canvas-leading" ? "flex min-w-0 items-center gap-2" : "inline-flex shrink-0 items-center gap-1"}>
-        {region === "status" && gatewayMember && <GatewayAccountAction initialMember={gatewayMember} style={style} />}
+        {region === "status" && activeGatewayMember && <GatewayAccountAction member={activeGatewayMember} style={style} />}
         {actions.map(({ item, ctx, entry, assertActive }) => {
             const failed = (error: unknown) => {
                 console.error(`[plugins] ${entry.pluginId} ${entry.point}/${entry.id}/${item.id} action`, error);

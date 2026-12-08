@@ -24,19 +24,35 @@ export function videoChannelFingerprint(config: AiConfig, model: string, token: 
     return modelConnectionFingerprint(token, target.channel, target.group);
 }
 
+const VIDEO_POLL_MAX_ATTEMPTS = 360;
+const TRANSIENT_POLL_CODES = new Set(["MODEL_NETWORK", "MODEL_BAD_GATEWAY", "MODEL_BUSY", "MODEL_TIMEOUT", "MODEL_LIMITED"]);
+
 export async function waitForVideoGenerationTask(config: AiConfig | (() => Promise<AiConfig>), task: VideoGenerationTask, options?: ModelRequestOptions): Promise<VideoGenerationResult> {
-    for (let attempt = 0; attempt < 120; attempt += 1) {
+    let transientErrors = 0;
+    for (let attempt = 0; attempt < VIDEO_POLL_MAX_ATTEMPTS; attempt += 1) {
         if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
         const current = typeof config === "function" ? await config() : config;
         options?.signal?.throwIfAborted();
-        const state = await pollVideoGenerationTask(current, task, options);
+        let state: VideoGenerationTaskState;
+        try {
+            state = await pollVideoGenerationTask(current, task, options);
+            transientErrors = 0;
+        } catch (error) {
+            if (options?.signal?.aborted) throw error;
+            const retryable = error instanceof ModelExecutionError && TRANSIENT_POLL_CODES.has(error.code);
+            if (!retryable || transientErrors >= 3) throw error;
+            transientErrors += 1;
+            if (attempt === VIDEO_POLL_MAX_ATTEMPTS - 1) throw error;
+            await delay(2500, options?.signal);
+            continue;
+        }
         if (state.status === "completed") return state.result;
         if (state.status === "failed") {
             const error = new Error(state.error);
             error.name = "VideoTaskFailed";
             throw error;
         }
-        if (attempt === 119) break;
+        if (attempt === VIDEO_POLL_MAX_ATTEMPTS - 1) break;
         await delay(2500, options?.signal);
     }
     throw new Error("视频生成超时，请稍后重试");
@@ -116,9 +132,11 @@ function normalizeVideoSize(value: string, resolution?: string) {
 }
 
 function normalizeVideoResolution(value: string) {
-    if (value === "low") return "480p";
-    if (value === "auto" || value === "high" || value === "medium") return "720p";
-    const resolution = value.replace(/p$/i, "") || "720";
+    const raw = String(value || "").trim().toLowerCase();
+    if (raw === "low") return "480p";
+    if (raw === "auto" || raw === "high" || raw === "medium") return "720p";
+    if (raw === "2k" || raw === "4k") return raw;
+    const resolution = raw.replace(/p$/i, "") || "720";
     return `${resolution}p`;
 }
 

@@ -135,8 +135,11 @@ export function resolveModelForCapability(config: AiConfig, currentModel: string
     const defaultModel = capability === "image" ? config.imageModel : capability === "video" ? config.videoModel : capability === "audio" ? config.audioModel : config.textModel;
     for (const model of [currentModel, defaultModel]) {
         if (!model) continue;
+        const decoded = decodeGroupModel(model);
         const configuredCapability = modelCapabilityOf(config, model);
-        // Keep unavailable selections visible so the readiness check blocks the
+        // 图绘网关模型由管理员统一分发；若旧节点记录的网关模型已停用或删除，自动回退到当前可用的默认网关模型。
+        if (!configuredCapability && decoded && gatewayGroup(decoded.groupId)) continue;
+        // Keep unavailable custom selections visible so the readiness check blocks the
         // request. Only a known capability switch may choose another model.
         if (!configuredCapability || configuredCapability === capability) return model;
     }

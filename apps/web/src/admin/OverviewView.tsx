@@ -23,6 +23,8 @@ function clampPercent(value: number): number {
 
 function formatRangeDate(isoOrDate: string | undefined): string {
     if (!isoOrDate) return "";
+    const ymd = isoOrDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (ymd) return `${ymd[1]}/${ymd[2]}/${ymd[3]}`;
     const d = new Date(isoOrDate);
     if (Number.isNaN(d.getTime())) return isoOrDate.replace(/-/g, "/");
     const pad = (n: number) => String(n).padStart(2, "0");
@@ -81,7 +83,8 @@ export function OverviewView({ refreshKey, onRequestGlobalRefresh, onUnauthorize
     const dateRangeLabel = data?.range?.from && data?.range?.to ? `${formatRangeDate(data.range.from)} 至 ${formatRangeDate(data.range.to)}` : fallbackDateRange(days);
 
     const concurrencyPct = runtime && runtime.concurrencyLimit > 0 ? clampPercent((runtime.runningJobs / runtime.concurrencyLimit) * 100) : 0;
-    const successPct = kpis && kpis.totalRequests > 0 ? clampPercent(kpis.successRate) : 100;
+    const completedCount = (kpis?.succeededCount ?? 0) + (kpis?.failedCount ?? 0);
+    const successPct = completedCount > 0 ? clampPercent(kpis?.successRate ?? 0) : null;
     const channelPct = runtime && runtime.totalChannels > 0 ? clampPercent((runtime.enabledChannels / runtime.totalChannels) * 100) : 0;
     const memoryWaterlinePct = runtime ? clampPercent((runtime.memoryRssMb / 512) * 100) : 0;
     const maxTrendTotal = Math.max(1, ...(data?.dailyTrend.map((point) => point.total) ?? [1]));
@@ -98,10 +101,7 @@ export function OverviewView({ refreshKey, onRequestGlobalRefresh, onUnauthorize
 
                 <button
                     type="button"
-                    onClick={() => {
-                        onRequestGlobalRefresh();
-                        void load();
-                    }}
+                    onClick={onRequestGlobalRefresh}
                     disabled={loading}
                     className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white px-3.5 text-xs font-medium text-slate-700 shadow-2xs transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-white/10 dark:bg-[#141414] dark:text-zinc-200 dark:hover:bg-white/10"
                 >
@@ -167,7 +167,7 @@ export function OverviewView({ refreshKey, onRequestGlobalRefresh, onUnauthorize
                     </div>
                     <div className="mt-3 text-3xl font-semibold tracking-tight tabular-nums text-slate-900 dark:text-zinc-100">{kpis?.succeededCount ?? 0}</div>
                     <div className="mt-2 text-xs tabular-nums text-slate-400 dark:text-zinc-500">
-                        成功率 {successPct}% · 今日 {runtime?.todaySucceeded ?? 0} 次
+                        成功率 {successPct === null ? "—" : `${successPct}%`} · 今日 {runtime?.todaySucceeded ?? 0} 次
                     </div>
                 </div>
 
@@ -222,10 +222,10 @@ export function OverviewView({ refreshKey, onRequestGlobalRefresh, onUnauthorize
                                     <CheckCircleIcon className="size-3.5 text-emerald-500" />
                                     <span>区间成功率</span>
                                 </span>
-                                <span className="font-semibold tabular-nums text-slate-900 dark:text-zinc-100">{successPct}%</span>
+                                <span className="font-semibold tabular-nums text-slate-900 dark:text-zinc-100">{successPct === null ? "—" : `${successPct}%`}</span>
                             </div>
                             <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-slate-200/80 dark:bg-white/10">
-                                <div className="h-full rounded-full bg-emerald-500 transition-all" style={{ width: `${successPct}%` }} />
+                                <div className="h-full rounded-full bg-emerald-500 transition-all" style={{ width: `${successPct ?? 0}%` }} />
                             </div>
                         </div>
 
@@ -442,7 +442,7 @@ export function OverviewView({ refreshKey, onRequestGlobalRefresh, onUnauthorize
                             </div>
                             <div className="min-w-0">
                                 <div className={isHealthy ? "text-sm font-semibold text-emerald-700 dark:text-emerald-300" : "text-sm font-semibold text-rose-700 dark:text-rose-300"}>{isHealthy ? "运行正常" : "服务异常"}</div>
-                                <div className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">队列、转发与并发状态正常</div>
+                                <div className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">{isHealthy ? "队列、转发与并发状态正常" : "检测到服务状态异常，请检查日志与渠道配置"}</div>
                             </div>
                         </div>
 

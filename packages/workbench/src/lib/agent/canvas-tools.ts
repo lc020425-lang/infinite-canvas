@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 import { tool, zodSchema, type ToolSet } from "ai";
 import { useAgentStore } from "@workbench/stores/use-agent-store";
+import { getModelConfigIssue, normalizeModelOptionValue, resolveModelForCapability, useConfigStore } from "@workbench/stores/use-config-store";
 import { buildCanvasToolRequest } from "@infinite-canvas/shared/canvas/tools/operations";
 import { compactCanvasState, readCanvasNodes, summarizeCanvasChanges, parseToolInput } from "@infinite-canvas/shared/canvas/tools/tools";
 import { toolDescriptions, toolInputSchemas, toolNames, type ToolName } from "@infinite-canvas/shared/canvas/tools/schemas";
@@ -19,6 +20,19 @@ export async function executeCanvasTool(name: ToolName, input: unknown, projectI
     if (name === "canvas_get_state") return compactCanvasState(snapshot, args);
     if (name === "canvas_get_nodes") return readCanvasNodes(snapshot, (args as { ids: string[] }).ids);
     if (isSiteTool(name)) return runSiteTool(name, args, { canvasSnapshot: snapshot, signal });
+    if (name === "canvas_create_generation_flow") {
+        const config = useConfigStore.getState().config;
+        const mode = args.mode === "text" || args.mode === "video" || args.mode === "audio" ? args.mode : "image";
+        if (typeof args.model === "string" && args.model.trim()) {
+            args.model = normalizeModelOptionValue(args.model.trim(), config.channels);
+        }
+        if (args.autoRun) {
+            const resolvedModel = resolveModelForCapability(config, typeof args.model === "string" ? args.model : undefined, mode);
+            const issue = getModelConfigIssue(config, resolvedModel);
+            if (issue) throw new Error(issue.message);
+            args.model = resolvedModel;
+        }
+    }
     const request = buildCanvasToolRequest(name, args, snapshot, nanoid);
     const ops = request.input.ops as CanvasAgentOp[];
     const next = await context.applyOps(ops);
@@ -36,8 +50,18 @@ export async function createCanvasTools(projectId: string, signal?: AbortSignal)
             toModelOutput: async ({ output }: { output: unknown }) => {
                 const { ok, result } = output as { ok: boolean; result?: { storageKey: string } };
                 if (!ok || !result) return { type: "json" as const, value: output as never };
-                const image = await readViewImage(result.storageKey);
-                return { type: "content" as const, value: [{ type: "file" as const, mediaType: image.mimeType, data: { type: "data" as const, data: image.data } }] };
+                try {
+                    const image = await readViewImage(result.storageKey, signal);
+                    return {
+                        type: "content" as const,
+                        value: [
+                            { type: "text" as const, text: "已读取图片内容" },
+                            { type: "file" as const, mediaType: image.mimeType || "image/png", data: { type: "data" as const, data: image.data } },
+                        ],
+                    };
+                } catch {
+                    return { type: "error-text" as const, value: "无法读取该图片，请确认图片节点或存储标识有效。" };
+                }
             },
         }),
         execute: async (input, { abortSignal }) => {

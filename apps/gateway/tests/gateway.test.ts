@@ -1337,3 +1337,178 @@ test("Gemini image forwarding derives imageConfig aspectRatio and imageSize from
         undefined,
     );
 });
+
+test("Security & reliability hardening: text proxy allowlist, secret redaction, concurrent quota race, token revocation, scrypt guard, corrupt state protection, lossless upload retention", async () => {
+    // 1. scrypt 0-length / truncated hash must never verify
+    assert.equal(verifyPassword("anything", "scrypt:abc:zz"), false);
+    assert.equal(verifyPassword("anything", "scrypt:abc:001122"), false);
+
+    // 2. Admin login & create a restricted member with quotaLimit=1
+    const adminLogin = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "admin", password: "admin123" },
+    });
+    assert.equal(adminLogin.status, 200);
+    const adminToken = (adminLogin.data as { token: string }).token;
+
+    const createMember = await jsonRequest("/tuhui/api/admin/users", {
+        method: "POST",
+        token: adminToken,
+        body: { username: "quota_race_user", password: "pass1234", role: "member", quotaLimit: 1 },
+    });
+    assert.equal(createMember.status, 201);
+    const memberId = (createMember.data as { user: { id: string } }).user.id;
+
+    const memberLogin = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "quota_race_user", password: "pass1234" },
+    });
+    assert.equal(memberLogin.status, 200);
+    const memberToken = (memberLogin.data as { token: string }).token;
+
+    // Create text channel & image channel
+    const textChRes = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            name: "Hardened Text",
+            category: "text",
+            protocol: "openai-chat-text",
+            baseUrl: `${upstreamBase}/text-relay`,
+            apiKey: "sk-text-secret-0001",
+            models: ["gpt-5.4"],
+        },
+    });
+    assert.equal(textChRes.status, 201);
+    const textChId = (textChRes.data as { channel: { id: string } }).channel.id;
+
+    // 3. Text proxy blocks non-chat paths (e.g. /v1/images/generations) and path traversal
+    const blockedPath = await jsonRequest(`/tuhui/api/text/proxy/${textChId}/v1/images/generations`, {
+        method: "POST",
+        token: memberToken,
+        body: { model: "gpt-5.4", prompt: "bypass" },
+    });
+    assert.equal(blockedPath.status, 403);
+
+    const blockedTraversal = await jsonRequest(`/tuhui/api/text/proxy/${textChId}/v1/chat/..%2fimages/generations`, {
+        method: "POST",
+        token: memberToken,
+        body: { model: "gpt-5.4", prompt: "bypass" },
+    });
+    assert.equal(blockedTraversal.status, 400);
+
+    // 4. Text proxy blocks unapproved model not in channel.models
+    const blockedModel = await jsonRequest(`/tuhui/api/text/proxy/${textChId}/v1/chat/completions`, {
+        method: "POST",
+        token: memberToken,
+        body: { model: "unapproved-expensive-model", messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(blockedModel.status, 400);
+
+    // 5. Concurrent quota race: 3 parallel submissions with quotaLimit=1 -> only 1 succeeds, 2 get 403
+    const imgChRes = await jsonRequest("/tuhui/api/admin/channels", {
+        method: "POST",
+        token: adminToken,
+        body: {
+            name: "Quota Race Img",
+            category: "image",
+            protocol: "openai-image",
+            baseUrl: `${upstreamBase}/openai`,
+            apiKey: "sk-openai-secret-1234",
+            models: ["gpt-image-1"],
+        },
+    });
+    assert.equal(imgChRes.status, 201);
+    const imgChId = (imgChRes.data as { channel: { id: string } }).channel.id;
+
+    const idemKey = "idem-quota-1";
+    const parallel = await Promise.all([
+        jsonRequest("/tuhui/api/generate", {
+            method: "POST",
+            token: memberToken,
+            body: { provider: imgChId, model: "gpt-image-1", prompt: "race 1", idempotencyKey: idemKey },
+        }),
+        jsonRequest("/tuhui/api/generate", {
+            method: "POST",
+            token: memberToken,
+            body: { provider: imgChId, model: "gpt-image-1", prompt: "race 2" },
+        }),
+        jsonRequest("/tuhui/api/generate", {
+            method: "POST",
+            token: memberToken,
+            body: { provider: imgChId, model: "gpt-image-1", prompt: "race 3" },
+        }),
+    ]);
+    const okJobs = parallel.filter((r) => r.status === 200);
+    const rejectedJobs = parallel.filter((r) => r.status === 403);
+    assert.equal(okJobs.length, 1, `expected exactly 1 accepted job, got ${okJobs.length}`);
+    assert.equal(rejectedJobs.length, 2, `expected 2 quota-rejected jobs, got ${rejectedJobs.length}`);
+
+    const acceptedId = (okJobs[0].data as { id: string }).id;
+    assert.equal((await pollUntilDone(acceptedId, memberToken)).status, "completed");
+
+    // 6. Idempotent retry after quota reaches 0 returns existing log instead of 403 (if idemKey won)
+    if (parallel[0].status === 200) {
+        const retryRes = await jsonRequest("/tuhui/api/generate", {
+            method: "POST",
+            token: memberToken,
+            body: { provider: imgChId, model: "gpt-image-1", prompt: "race 1", idempotencyKey: idemKey },
+        });
+        assert.equal(retryRes.status, 200);
+        assert.equal((retryRes.data as { id: string }).id, acceptedId);
+    }
+
+    // 7. Quota edit: switching 0 (unlimited) -> 50 sets remaining=50, clamping remaining <= limit
+    const toUnlimited = await jsonRequest(`/tuhui/api/admin/users/${memberId}`, {
+        method: "PUT",
+        token: adminToken,
+        body: { quotaLimit: 0 },
+    });
+    assert.equal(toUnlimited.status, 200);
+    assert.deepEqual((toUnlimited.data as { user: { quota: { limit: number; remaining: number } } }).user.quota, { limit: 0, remaining: 0 });
+
+    const backToLimited = await jsonRequest(`/tuhui/api/admin/users/${memberId}`, {
+        method: "PUT",
+        token: adminToken,
+        body: { quotaLimit: 50 },
+    });
+    assert.equal(backToLimited.status, 200);
+    assert.deepEqual((backToLimited.data as { user: { quota: { limit: number; remaining: number } } }).user.quota, { limit: 50, remaining: 50 });
+
+    // 8. Admin password reset immediately invalidates existing JWT
+    const resetPwd = await jsonRequest(`/tuhui/api/admin/users/${memberId}`, {
+        method: "PUT",
+        token: adminToken,
+        body: { password: "newpass9999" },
+    });
+    assert.equal(resetPwd.status, 200);
+    const staleMe = await jsonRequest("/tuhui/api/user-auth/me", { token: memberToken });
+    assert.equal(staleMe.status, 401);
+
+    // 9. Corrupt state.json refuses to wipe existing data on startup
+    const corruptDir = await fs.mkdtemp(path.join(os.tmpdir(), "ic-corrupt-state-"));
+    try {
+        await fs.writeFile(path.join(corruptDir, "state.json"), "{broken json", "utf8");
+        await assert.rejects(() => createGatewayApp({ dataDir: corruptDir, webDistDir }), /Failed to load gateway state/);
+        assert.equal(await fs.readFile(path.join(corruptDir, "state.json"), "utf8"), "{broken json");
+    } finally {
+        await fs.rm(corruptDir, { recursive: true, force: true });
+    }
+
+    // 10. Lossless upload retention removes old files and preserves fresh ones
+    const oldFile = path.join(gwApp.store.uploadsDir, "img_old_retention.png");
+    const freshFile = path.join(gwApp.store.uploadsDir, "img_fresh_retention.png");
+    await fs.writeFile(oldFile, TINY_PNG);
+    await fs.writeFile(freshFile, TINY_PNG);
+    const oldDate = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000);
+    await fs.utimes(oldFile, oldDate, oldDate);
+    const removed = await gwApp.store.cleanupExpiredUploads(14);
+    assert.ok(removed >= 1);
+    await assert.rejects(() => fs.stat(oldFile));
+    assert.deepEqual(await fs.readFile(freshFile), TINY_PNG);
+    await fs.unlink(freshFile).catch(() => undefined);
+
+    // 11. Malformed URI encoding returns 400 (not 500)
+    const badUri = await jsonRequest("/tuhui/api/generate/status/%E0%A4%A", { token: adminToken });
+    assert.equal(badUri.status, 400);
+});

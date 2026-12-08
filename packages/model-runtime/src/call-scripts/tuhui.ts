@@ -142,8 +142,12 @@ async function generate() {
     if (!["https:", "http:"].includes(asset.protocol)) {
         throw fail("图绘返回的图片地址无效");
     }
+    const rootUrl = new URL(root + "/");
+    if (asset.protocol === "http:" && rootUrl.protocol === "https:" && asset.host === rootUrl.host) {
+        asset.protocol = "https:";
+    }
     const download =
-        image.startsWith("/uploads/") && asset.pathname.startsWith("/uploads/")
+        (image.startsWith("/uploads/") || image.startsWith("/videos/")) && (asset.pathname.startsWith("/uploads/") || asset.pathname.startsWith("/videos/"))
             ? root + asset.pathname + asset.search
             : asset.href;
     const dataUrl = await utils.toDataUrl(download);
@@ -209,13 +213,17 @@ if (taskId) {
         try {
             asset = new URL(state.videoUrl, root + "/");
         } catch {
-            throw fail("图绘返回的视频地址无效");
+            return { status: "failed", publicError: "图绘返回的视频地址无效", error: "图绘返回的视频地址无效" };
         }
         if (!["https:", "http:"].includes(asset.protocol)) {
-            throw fail("图绘返回的视频地址无效");
+            return { status: "failed", publicError: "图绘返回的视频地址无效", error: "图绘返回的视频地址无效" };
+        }
+        const rootUrl = new URL(root + "/");
+        if (asset.protocol === "http:" && rootUrl.protocol === "https:" && asset.host === rootUrl.host) {
+            asset.protocol = "https:";
         }
         const download =
-            state.videoUrl.startsWith("/uploads/") && asset.pathname.startsWith("/uploads/")
+            (state.videoUrl.startsWith("/uploads/") || state.videoUrl.startsWith("/videos/")) && (asset.pathname.startsWith("/uploads/") || asset.pathname.startsWith("/videos/"))
                 ? root + asset.pathname + asset.search
                 : asset.href;
         return {

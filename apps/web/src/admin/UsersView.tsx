@@ -27,8 +27,8 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
     const [formPassword, setFormPassword] = useState("");
     const [showPassword, setShowPassword] = useState(false);
     const [formRole, setFormRole] = useState<"admin" | "member">("member");
-    const [formQuotaLimit, setFormQuotaLimit] = useState(100);
-    const [formQuotaRemaining, setFormQuotaRemaining] = useState(100);
+    const [formQuotaLimit, setFormQuotaLimit] = useState("100");
+    const [formQuotaRemaining, setFormQuotaRemaining] = useState("100");
     const [formEnabled, setFormEnabled] = useState(true);
     const [formError, setFormError] = useState("");
     const [formSubmitting, setFormSubmitting] = useState(false);
@@ -67,8 +67,8 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
         setFormPassword("");
         setShowPassword(false);
         setFormRole("member");
-        setFormQuotaLimit(100);
-        setFormQuotaRemaining(100);
+        setFormQuotaLimit("100");
+        setFormQuotaRemaining("100");
         setFormEnabled(true);
         setFormError("");
         setModalOpen(true);
@@ -80,11 +80,25 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
         setFormPassword("");
         setShowPassword(false);
         setFormRole(user.role);
-        setFormQuotaLimit(user.quota.limit);
-        setFormQuotaRemaining(user.quota.remaining);
+        setFormQuotaLimit(String(user.quota.limit));
+        setFormQuotaRemaining(String(user.quota.remaining));
         setFormEnabled(user.enabled);
         setFormError("");
         setModalOpen(true);
+    }
+
+    function handleQuotaLimitChange(nextValue: string) {
+        const prevLimit = Math.max(0, Math.floor(Number(formQuotaLimit) || 0));
+        const nextLimit = Math.max(0, Math.floor(Number(nextValue) || 0));
+        setFormQuotaLimit(nextValue);
+        if (nextLimit === 0) {
+            setFormQuotaRemaining("0");
+        } else if (prevLimit === 0) {
+            setFormQuotaRemaining(String(nextLimit));
+        } else {
+            const curRemaining = Math.max(0, Math.floor(Number(formQuotaRemaining) || 0));
+            if (curRemaining > nextLimit) setFormQuotaRemaining(String(nextLimit));
+        }
     }
 
     async function handleToggleEnabled(user: AdminUser) {
@@ -114,7 +128,8 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
     async function handleSubmit(event: FormEvent) {
         event.preventDefault();
         const quotaLimit = Math.max(0, Math.floor(Number(formQuotaLimit) || 0));
-        const quotaRemaining = Math.max(0, Math.floor(Number(formQuotaRemaining) || 0));
+        const rawRemaining = Math.max(0, Math.floor(Number(formQuotaRemaining) || 0));
+        const quotaRemaining = quotaLimit === 0 ? 0 : Math.min(quotaLimit, rawRemaining);
         setFormError("");
         if (!editingUser) {
             const trimmedUsername = formUsername.trim();
@@ -378,7 +393,7 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
                                         type="number"
                                         min={0}
                                         value={formQuotaLimit}
-                                        onChange={(event) => setFormQuotaLimit(Number(event.target.value))}
+                                        onChange={(event) => handleQuotaLimitChange(event.target.value)}
                                         className="h-9 rounded-xl border border-slate-200/90 bg-white px-3 text-sm font-normal tabular-nums text-slate-900 focus-visible:border-blue-500 focus-visible:outline-none dark:border-white/15 dark:bg-[#0c0c0f] dark:text-zinc-100"
                                     />
                                 </label>
@@ -386,13 +401,15 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
 
                             {editingUser && (
                                 <label className="grid gap-1.5 text-xs font-medium text-slate-700 dark:text-zinc-300">
-                                    剩余配额
+                                    剩余配额{Math.max(0, Math.floor(Number(formQuotaLimit) || 0)) === 0 ? "（总配额为 0 时不限次数）" : ""}
                                     <input
                                         type="number"
                                         min={0}
+                                        max={Math.max(0, Math.floor(Number(formQuotaLimit) || 0)) || undefined}
+                                        disabled={Math.max(0, Math.floor(Number(formQuotaLimit) || 0)) === 0}
                                         value={formQuotaRemaining}
-                                        onChange={(event) => setFormQuotaRemaining(Number(event.target.value))}
-                                        className="h-9 rounded-xl border border-slate-200/90 bg-white px-3 text-sm font-normal tabular-nums text-slate-900 focus-visible:border-blue-500 focus-visible:outline-none dark:border-white/15 dark:bg-[#0c0c0f] dark:text-zinc-100"
+                                        onChange={(event) => setFormQuotaRemaining(event.target.value)}
+                                        className="h-9 rounded-xl border border-slate-200/90 bg-white px-3 text-sm font-normal tabular-nums text-slate-900 focus-visible:border-blue-500 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/15 dark:bg-[#0c0c0f] dark:text-zinc-100"
                                     />
                                 </label>
                             )}

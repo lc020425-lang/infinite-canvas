@@ -42,11 +42,12 @@ function applyImageOutcome(log: ImageLog, slotId: string, outcome: ImageOutcome,
 }
 
 function buildVideoConfig(config: AiConfig, model: string): AiConfig {
+    const vquality = normalizeResolution(config.vquality);
     return {
         ...config, model, videoModel: model,
-        size: normalizeVideoSizeValue(config.size),
+        size: normalizeVideoSizeValue(config.size, vquality),
         videoSeconds: normalizeVideoSeconds(config.videoSeconds),
-        vquality: normalizeResolution(config.vquality),
+        vquality,
         videoGenerateAudio: String(boolConfig(config.videoGenerateAudio, true)),
         videoWatermark: String(boolConfig(config.videoWatermark, false)),
         videoMode: config.videoMode === "reference" ? "reference" : "frames",
@@ -208,7 +209,11 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
             } catch (error) {
                 if (signal.aborted && !received) return false;
                 const pending = Boolean(log.task && !isVideoTaskFailed(error)) || Boolean(log.taskId && (received || isLocalVideoPending(error)));
-                const detail = error instanceof ModelExecutionError ? error.message : "视频生成未完成，请检查生成设置后重试。";
+                const detail = error instanceof ModelExecutionError
+                    ? error.message
+                    : isVideoTaskFailed(error) && error instanceof Error && error.message
+                        ? error.message
+                        : "视频生成未完成，请检查生成设置后重试。";
                 delivery = makeVideoDelivery(log, pending ? { status: "waiting", error: detail } : { status: "failed", error: detail });
             }
             const persisted = await deliverVideo(log, delivery);

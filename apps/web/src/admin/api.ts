@@ -277,6 +277,9 @@ async function adminRequest<T>(path: string, init: RequestInit = {}, requireAuth
         const message = (typeof data?.error === "string" && data.error) || (typeof data?.error?.message === "string" && data.error.message) || (typeof data?.message === "string" && data.message) || `请求失败（HTTP ${response.status}）`;
         throw new AdminApiError(message, response.status);
     }
+    if (data === null) {
+        throw new AdminApiError("网关返回了无效响应格式，请检查服务路由配置", response.status);
+    }
     return data as T;
 }
 
@@ -368,7 +371,7 @@ export function formatUptime(seconds: number): string {
 }
 
 export function formatDurationMs(ms: number | null | undefined): string {
-    if (ms == null || !Number.isFinite(ms)) return "—";
+    if (ms == null || !Number.isFinite(ms) || ms <= 0) return "—";
     if (ms < 1000) return `${Math.round(ms)} ms`;
     return `${(ms / 1000).toFixed(2)} s`;
 }

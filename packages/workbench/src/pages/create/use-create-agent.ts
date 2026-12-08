@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { nanoid } from "nanoid";
 import { toast } from "sonner";
-import { channelWrites, getModelConfigIssue, resolveModelRequestConfig, useConfigStore, type AiConfig } from "@workbench/stores/use-config-store";
+import { channelWrites, decodeGroupModel, getModelConfigIssue, resolveModelRequestConfig, selectableModelsByCapability, useConfigStore, type AiConfig } from "@workbench/stores/use-config-store";
 import { callScriptsReady } from "@workbench/stores/use-call-script-store";
 import type { AgentTokenUsage } from "@workbench/lib/agent/agent-chat-usage";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { runModelCall } from "@workbench/services/api/model-plugin";
-import { gatewayId, gatewayMember } from "@workbench/services/tuhui";
+import { gatewayGroup, gatewayId, gatewayMember } from "@workbench/services/tuhui";
 import { hasToolCall, type ModelMessage } from "ai";
 import type { TextAgentResult } from "@workbench/services/api/text-agent";
 import type { ReferenceImage } from "@workbench/types/image";
@@ -96,22 +96,44 @@ export function useCreateAgent({ config, openConfigDialog }: {
         const issue = getModelConfigIssue(liveConfig, liveConfig.textModel);
         if (issue) {
             if (runRef.current === controller) runRef.current = null;
+            const gatewayHasTextModels = selectableModelsByCapability(liveConfig, "text").some((id) => {
+                const decoded = decodeGroupModel(id);
+                return Boolean(decoded && gatewayGroup(decoded.groupId));
+            });
+            if (gatewayHasTextModels && !liveConfig.textModel) {
+                toast.info("请先在模型选择器中选择一个可用的文本模型。", workbenchMessageOptions.info);
+                return;
+            }
             const customChannel = liveConfig.channels.find((channel) => channel.id !== gatewayId);
             openConfigDialog(true, "builtin:channels", liveConfig.textModel || undefined);
-            if (customChannel && !issue.channelId) {
+            if (customChannel && !issue.channelId && !gatewayHasTextModels) {
                 useConfigStore.setState({ configSelection: { tab: "builtin:channels", channelId: customChannel.id, groupId: customChannel.groups[0]?.id } });
             }
-            if (gatewayMember && !liveConfig.textModel) {
-                toast.info("图绘网关仅提供图片模型，使用 Agent 对话请先在渠道设置中添加支持文本模型的自定义渠道。", workbenchMessageOptions.info);
+            if (gatewayMember && !liveConfig.textModel && !gatewayHasTextModels) {
+                toast.info("当前图绘网关尚未配置文本模型，使用 Agent 对话请在渠道设置中添加支持文本模型的自定义渠道。", workbenchMessageOptions.info);
             }
             return;
         }
         const current = threadsRef.current.find((item) => item.id === sessionId);
+        const refs = options.references.filter((ref) => Boolean(ref.storageKey || ref.dataUrl || ref.url));
         const entry: CreateAgentItem = options.visible === false
             ? { id: nanoid(), role: "notice", text: options.notice || "继续执行后续步骤。", createdAt: Date.now() }
-            : { id: nanoid(), role: "user", text, createdAt: Date.now() };
+            : { id: nanoid(), role: "user", text, createdAt: Date.now(), ...(refs.length ? { references: refs } : {}) };
         const items: CreateAgentItem[] = [...(current?.items ?? []), entry];
-        const messages: ModelMessage[] = [...(current?.messages ?? []), { role: "user", content: text }];
+        const userMessage: ModelMessage = refs.length
+            ? {
+                role: "user",
+                content: [
+                    { type: "text", text },
+                    ...refs.map((ref) => ({
+                        type: "file" as const,
+                        data: (ref.storageKey || ref.dataUrl || ref.url)!,
+                        mediaType: ref.type || "image/png",
+                    })),
+                ],
+            }
+            : { role: "user", content: text };
+        const messages: ModelMessage[] = [...(current?.messages ?? []), userMessage];
         const now = Date.now();
         const thread: CreateAgentThread = {
             id: sessionId,

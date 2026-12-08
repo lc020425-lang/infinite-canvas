@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { generateText, type ModelMessage } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
-import { hoistChatCompletionToolImages } from "../src/services/api/text-agent-tool-images";
+import {
+    hoistChatCompletionToolImages,
+    isHoistedToolImageMessage,
+    sanitizeMessagesForCompaction,
+    stripHoistedToolImageMessages,
+} from "../src/services/api/text-agent-tool-images";
 
 const TINY_B64 = "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
 
@@ -100,4 +105,78 @@ test("hoisted messages serialize to real OpenAI Chat Completions image_url parts
         type: "image_url",
         image_url: { url: `data:image/webp;base64,${TINY_B64}` },
     });
+});
+
+test("hoistChatCompletionToolImages merges consecutive tool messages and compaction helpers strip hoisted/base64 payloads", () => {
+    const messages = [
+        { role: "system", content: "sys" },
+        { role: "user", content: "第一轮" },
+        {
+            role: "assistant",
+            content: [
+                { type: "tool-call", toolCallId: "c1", toolName: "canvas_view_image", input: { nodeId: "img-1" } },
+                { type: "tool-call", toolCallId: "c2", toolName: "canvas_view_image", input: { nodeId: "img-2" } },
+            ],
+        },
+        {
+            role: "tool",
+            content: [
+                {
+                    type: "tool-result",
+                    toolCallId: "c1",
+                    toolName: "canvas_view_image",
+                    output: {
+                        type: "content",
+                        value: [
+                            { type: "text", text: "已读取图片内容" },
+                            { type: "file", mediaType: "image/webp", data: { type: "data", data: TINY_B64 } },
+                        ],
+                    },
+                },
+            ],
+        },
+        {
+            role: "tool",
+            content: [
+                {
+                    type: "tool-result",
+                    toolCallId: "c2",
+                    toolName: "canvas_view_image",
+                    output: {
+                        type: "content",
+                        value: [
+                            { type: "text", text: "已读取图片内容" },
+                            { type: "file", mediaType: "image/png", data: { type: "data", data: TINY_B64 } },
+                        ],
+                    },
+                },
+            ],
+        },
+    ] as unknown as ModelMessage[];
+
+    const hoisted = hoistChatCompletionToolImages(messages);
+    // Must emit a single hoisted user message AFTER BOTH consecutive tool messages
+    assert.equal(hoisted.length, 6);
+    assert.equal(hoisted[3].role, "tool");
+    assert.equal(hoisted[4].role, "tool");
+    assert.equal(hoisted[5].role, "user");
+    assert.equal(isHoistedToolImageMessage(hoisted[5]), true);
+    assert.equal(isHoistedToolImageMessage(hoisted[1]), false);
+    const fileParts = (hoisted[5].content as Array<Record<string, unknown>>).filter((p) => p.type === "file");
+    assert.equal(fileParts.length, 2);
+
+    // Stripping hoisted messages restores real user turn boundaries
+    const stripped = stripHoistedToolImageMessages(hoisted);
+    assert.equal(stripped.length, 5);
+    assert.equal(stripped.filter((m) => m.role === "user").length, 1);
+
+    // Compaction sanitizer removes raw base64 from both user and tool-result payloads while keeping storageKey
+    const withBase64 = [
+        { role: "user", content: [{ type: "text", text: "hi" }, { type: "file", data: "image:abc", mediaType: "image/png" }, { type: "file", data: TINY_B64, mediaType: "image/png" }] },
+        messages[3],
+    ] as unknown as ModelMessage[];
+    const sanitized = sanitizeMessagesForCompaction(withBase64);
+    const serialized = JSON.stringify(sanitized);
+    assert.equal(serialized.includes(TINY_B64), false);
+    assert.equal(serialized.includes("image:abc"), true);
 });

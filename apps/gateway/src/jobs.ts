@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { ForwarderError, forwardImageGeneration, forwardVideoGeneration, sanitizeSecret } from "./forwarder.ts";
-import type { GatewayStore } from "./store.ts";
+import { StoreError, type GatewayStore } from "./store.ts";
 import type { ConcurrencySnapshot, GenerateInput, GenerateVideoInput, GenerationLog, StoredChannel, StoredUser } from "./types.ts";
 
 type QueuedJob =
@@ -9,6 +9,7 @@ type QueuedJob =
         logId: string;
         userId: string;
         channelId: string;
+        reservedQuota: boolean;
         input: GenerateInput;
     }
     | {
@@ -16,6 +17,7 @@ type QueuedJob =
         logId: string;
         userId: string;
         channelId: string;
+        reservedQuota: boolean;
         input: GenerateVideoInput;
     };
 
@@ -24,9 +26,30 @@ export class JobQueue {
     private readonly running = new Set<string>();
     private readonly queue: QueuedJob[] = [];
     private readonly activePromises = new Set<Promise<void>>();
+    private readonly pendingQuotaByUser = new Map<string, number>();
 
     constructor(store: GatewayStore) {
         this.store = store;
+    }
+
+    private reserveUserQuota(userId: string, errorMessage: string): boolean {
+        const latest = this.store.findUserById(userId);
+        if (!latest || latest.quotaLimit <= 0) return false;
+        const pending = this.pendingQuotaByUser.get(userId) ?? 0;
+        if (latest.quotaRemaining - pending <= 0) {
+            throw new StoreError(403, errorMessage);
+        }
+        this.pendingQuotaByUser.set(userId, pending + 1);
+        return true;
+    }
+
+    private releaseUserQuota(userId: string): void {
+        const pending = this.pendingQuotaByUser.get(userId) ?? 0;
+        if (pending <= 1) {
+            this.pendingQuotaByUser.delete(userId);
+        } else {
+            this.pendingQuotaByUser.set(userId, pending - 1);
+        }
     }
 
     getStats(): ConcurrencySnapshot {
@@ -44,6 +67,7 @@ export class JobQueue {
             if (existing) return existing;
         }
 
+        const reservedQuota = this.reserveUserQuota(user.id, "当前账号生图额度已用完");
         const now = new Date().toISOString();
         const refs = input.sourceImages ?? input.referenceImages ?? [];
         const log: GenerationLog = {
@@ -70,14 +94,20 @@ export class JobQueue {
             status: "queued",
         };
 
-        await this.store.addLog(log);
-        await this.store.recordUserRequest(user.id);
+        try {
+            await this.store.addLog(log);
+            await this.store.recordUserRequest(user.id);
+        } catch (error) {
+            if (reservedQuota) this.releaseUserQuota(user.id);
+            throw error;
+        }
 
         this.queue.push({
             kind: "image",
             logId: log.id,
             userId: user.id,
             channelId: channel.id,
+            reservedQuota,
             input,
         });
         this.drain();
@@ -92,6 +122,7 @@ export class JobQueue {
             if (existing) return existing;
         }
 
+        const reservedQuota = this.reserveUserQuota(user.id, "当前账号生成额度已用完");
         const now = new Date().toISOString();
         const refCount = (input.images?.length ?? 0) + (input.videos?.length ?? 0) + (input.audios?.length ?? 0);
         const log: GenerationLog = {
@@ -114,14 +145,20 @@ export class JobQueue {
             status: "queued",
         };
 
-        await this.store.addLog(log);
-        await this.store.recordUserRequest(user.id);
+        try {
+            await this.store.addLog(log);
+            await this.store.recordUserRequest(user.id);
+        } catch (error) {
+            if (reservedQuota) this.releaseUserQuota(user.id);
+            throw error;
+        }
 
         this.queue.push({
             kind: "video",
             logId: log.id,
             userId: user.id,
             channelId: channel.id,
+            reservedQuota,
             input,
         });
         this.drain();
@@ -157,6 +194,13 @@ export class JobQueue {
     private async executeJob(job: QueuedJob): Promise<void> {
         const startedMs = performance.now();
         const startedAt = new Date().toISOString();
+        let reservationHeld = job.reservedQuota;
+        const releaseReservationOnce = () => {
+            if (reservationHeld) {
+                this.releaseUserQuota(job.userId);
+                reservationHeld = false;
+            }
+        };
         await this.store.updateLog(job.logId, { status: "running", startedAt });
 
         let decryptedKey = "";
@@ -170,6 +214,7 @@ export class JobQueue {
                 const result = await forwardImageGeneration(channel.protocol, channel.baseUrl, decryptedKey, job.input);
                 const saved = await this.store.saveUploadMedia(result.bytes, result.mimeType);
                 await this.store.consumeUserQuota(job.userId);
+                releaseReservationOnce();
                 const finishedAt = new Date().toISOString();
                 await this.store.updateLog(job.logId, {
                     status: "succeeded",
@@ -194,6 +239,7 @@ export class JobQueue {
                     throw new ForwarderError("上游视频服务未返回可播放的视频地址");
                 }
                 await this.store.consumeUserQuota(job.userId);
+                releaseReservationOnce();
                 const finishedAt = new Date().toISOString();
                 await this.store.updateLog(job.logId, {
                     status: "succeeded",
@@ -220,6 +266,8 @@ export class JobQueue {
                 finishedAt,
                 durationMs: Math.max(1, Math.round(performance.now() - startedMs)),
             });
+        } finally {
+            releaseReservationOnce();
         }
     }
 }

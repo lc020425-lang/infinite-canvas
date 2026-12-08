@@ -128,7 +128,7 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
             }
             if (protocol === "chat-completions") {
                 const hoisted = hoistChatCompletionToolImages(nextMessages);
-                if (hoisted !== nextMessages && hoisted.length !== nextMessages.length) {
+                if (hoisted !== nextMessages) {
                     nextMessages = hoisted;
                     modified = true;
                 }
@@ -140,7 +140,7 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
             if (isChatImageKey(url.href)) {
                 const blob = await getImageBlob(url.href);
                 if (!blob) throw new Error("CHAT_REFERENCE_MISSING");
-                return { data: new Uint8Array(await blob.arrayBuffer()), mediaType: blob.type };
+                return { data: new Uint8Array(await blob.arrayBuffer()), mediaType: blob.type || "image/png" };
             }
             if (isUrlSupportedByModel) return null;
             const response = await fetch(network.url(url.href), { signal });
