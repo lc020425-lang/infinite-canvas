@@ -12,8 +12,10 @@ import { isChatImageKey } from "@infinite-canvas/shared/chat";
 import { gatewayBase, gatewayGroup } from "@workbench/services/tuhui";
 import type { RunPluginArgs } from "./model-plugin";
 import { compactAgentContext } from "./agent-context";
+import { hoistChatCompletionToolImages } from "./text-agent-tool-images";
 import { getImageBlob } from "@workbench/services/image-storage";
 
+export { hoistChatCompletionToolImages };
 export type TextAgentSettings = Pick<ConstructorParameters<typeof ToolLoopAgent>[0], "providerOptions" | "maxOutputTokens">;
 
 export type TextAgentResult = { text: string; messages: ModelMessage[] };
@@ -118,9 +120,20 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
             signal?.throwIfAborted();
             const usage = steps.at(-1)?.usage;
             const contextTokens = steps.length ? usage?.inputTokens !== undefined && usage.outputTokens !== undefined ? usage.inputTokens + usage.outputTokens : undefined : args.contextTokens;
+            let nextMessages = messages;
+            let modified = false;
             if (config.agentSettings?.contextWindow && config.agentSettings.autoCompact !== false && contextTokens !== undefined && contextTokens >= config.agentSettings.contextWindow * 0.8) {
-                return { messages: await compactAgentContext(summaryModel, messages, args) };
+                nextMessages = await compactAgentContext(summaryModel, nextMessages, args);
+                modified = true;
             }
+            if (protocol === "chat-completions") {
+                const hoisted = hoistChatCompletionToolImages(nextMessages);
+                if (hoisted !== nextMessages && hoisted.length !== nextMessages.length) {
+                    nextMessages = hoisted;
+                    modified = true;
+                }
+            }
+            if (modified) return { messages: nextMessages };
         },
         experimental_download: async (requests) => Promise.all(requests.map(async ({ url, isUrlSupportedByModel }) => {
             signal?.throwIfAborted();
