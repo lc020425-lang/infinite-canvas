@@ -6,8 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 
+import bcrypt from "bcryptjs";
 import { createGatewayApp } from "../src/server.ts";
-import { maskApiKey } from "../src/auth.ts";
+import { maskApiKey, verifyPassword } from "../src/auth.ts";
 
 const TINY_PNG = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -1075,4 +1076,57 @@ test("Save & Refresh hardening: stale defaults auto-heal on update/settings/init
 
     const afterBoot = await jsonRequest("/tuhui/api/admin/channels", { token: adminToken });
     assert.equal((afterBoot.data as { defaults: { videoModel: string } }).defaults.videoModel, "veo_3_1_t2v_fast");
+});
+
+test("bcrypt password hashes ($2a/$2b/$2y) verify and allow login for synced Tuhui accounts", async () => {
+    const hash2b = bcrypt.hashSync("TuhuiSyncPass#2026", 8);
+    const hash2a = `$2a$${hash2b.slice(4)}`;
+    const hash2y = `$2y$${hash2b.slice(4)}`;
+
+    assert.equal(verifyPassword("TuhuiSyncPass#2026", hash2b), true);
+    assert.equal(verifyPassword("TuhuiSyncPass#2026", hash2a), true);
+    assert.equal(verifyPassword("TuhuiSyncPass#2026", hash2y), true);
+    assert.equal(verifyPassword("WrongPass", hash2a), false);
+    assert.equal(verifyPassword("TuhuiSyncPass#2026", "$2a$12$malformed"), false);
+
+    // Seed a synced bcrypt user directly in state.json and reload gateway
+    await gwApp.close();
+    const stateFile = path.join(dataDir, "state.json");
+    const diskState = JSON.parse(await fs.readFile(stateFile, "utf8")) as {
+        users: Array<Record<string, unknown>>;
+    };
+    const now = new Date().toISOString();
+    diskState.users.push({
+        id: "usr_tuhui_bcrypt_01",
+        username: "synced@cqyxcy.com",
+        role: "member",
+        enabled: true,
+        passwordHash: hash2a,
+        quotaLimit: 500,
+        quotaRemaining: 500,
+        totalRequests: 0,
+        succeededRequests: 0,
+        createdAt: now,
+        updatedAt: now,
+        lastLoginAt: null,
+    });
+    await fs.writeFile(stateFile, JSON.stringify(diskState, null, 2), "utf8");
+
+    gwApp = await createGatewayApp({ dataDir, webDistDir, version: "v1.0.0-test" });
+    await new Promise<void>((resolve) => gwApp.server.listen(0, "127.0.0.1", resolve));
+    gwBase = `http://127.0.0.1:${(gwApp.server.address() as AddressInfo).port}`;
+
+    const badLogin = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "synced@cqyxcy.com", password: "WrongPassword" },
+    });
+    assert.equal(badLogin.status, 401);
+
+    const okLogin = await jsonRequest("/tuhui/api/user-auth/login", {
+        method: "POST",
+        body: { username: "synced@cqyxcy.com", password: "TuhuiSyncPass#2026" },
+    });
+    assert.equal(okLogin.status, 200);
+    assert.equal((okLogin.data as { user: { username: string; role: string } }).user.username, "synced@cqyxcy.com");
+    assert.equal((okLogin.data as { user: { username: string; role: string } }).user.role, "member");
 });

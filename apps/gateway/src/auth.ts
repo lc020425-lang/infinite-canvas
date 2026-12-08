@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
+import bcrypt from "bcryptjs";
 import type { TokenPayload, UserRole } from "./types.ts";
 
 const SCRYPT_KEYLEN = 64;
 const TOKEN_TTL_SEC = 7 * 24 * 60 * 60;
+const BCRYPT_HASH_RE = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
 
 export function hashPassword(password: string): string {
     const salt = crypto.randomBytes(16).toString("hex");
@@ -11,6 +13,17 @@ export function hashPassword(password: string): string {
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
+    if (typeof password !== "string" || typeof storedHash !== "string" || !storedHash) {
+        return false;
+    }
+    if (BCRYPT_HASH_RE.test(storedHash)) {
+        try {
+            const normalized = storedHash.startsWith("$2y$") ? `$2a$${storedHash.slice(4)}` : storedHash;
+            return bcrypt.compareSync(password, normalized);
+        } catch {
+            return false;
+        }
+    }
     const parts = storedHash.split(":");
     if (parts.length !== 3 || parts[0] !== "scrypt") return false;
     const [, salt, expectedHex] = parts;

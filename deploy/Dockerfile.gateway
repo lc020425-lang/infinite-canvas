@@ -1,5 +1,5 @@
 # Standalone Infinite Canvas Gateway + Admin API + Static Web SPA
-# Runs pure Node.js (zero native addons, zero external runtime dependencies).
+# Runs pure Node.js (zero native addons; uses pure-JS bcryptjs for legacy bcrypt hash compatibility).
 FROM node:22-alpine
 
 WORKDIR /app
@@ -11,6 +11,7 @@ ENV NODE_ENV=production \
     GATEWAY_WEB_DIST=/app/web-dist
 
 COPY apps/gateway/package.json /app/package.json
+RUN npm install --omit=dev --no-audit --no-fund
 COPY apps/gateway/src /app/src
 COPY VERSION /app/VERSION
 COPY apps/web/dist /app/web-dist
