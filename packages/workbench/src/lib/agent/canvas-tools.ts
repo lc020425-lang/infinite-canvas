@@ -55,7 +55,7 @@ export async function createCanvasTools(projectId: string, signal?: AbortSignal)
                     return {
                         type: "content" as const,
                         value: [
-                            { type: "text" as const, text: "已读取图片内容" },
+                            { type: "text" as const, text: `已读取图片内容（storageKey: ${result.storageKey}）` },
                             { type: "file" as const, mediaType: image.mimeType || "image/png", data: { type: "data" as const, data: image.data } },
                         ],
                     };

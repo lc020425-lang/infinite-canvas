@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AdminApiError, fetchOverview, formatDurationMs, formatUptime, type AdminCategory, type AdminOverview } from "./api";
 import { ActivityIcon, AlertTriangleIcon, CalendarIcon, CheckCircleIcon, ClockIcon, CpuIcon, ImageIcon, LayersIcon, PlugIcon, RefreshIcon, ServerIcon, ShieldCheckIcon, TagIcon } from "./icons";
 
@@ -57,26 +57,39 @@ export function OverviewView({ refreshKey, onRequestGlobalRefresh, onUnauthorize
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
 
+    const loadAbortRef = useRef<AbortController | null>(null);
+
     const load = useCallback(async () => {
+        // A newer load (e.g. switching the day range) cancels the previous request so an older response never overwrites it.
+        loadAbortRef.current?.abort();
+        const controller = new AbortController();
+        loadAbortRef.current = controller;
         setLoading(true);
         setError("");
         try {
-            const next = await fetchOverview(days);
+            const next = await fetchOverview(days, controller.signal);
+            if (controller.signal.aborted) return;
             setData(next);
         } catch (cause) {
+            if (controller.signal.aborted) return;
             if (cause instanceof AdminApiError && (cause.status === 401 || cause.status === 403)) {
                 onUnauthorized();
                 return;
             }
             setError(cause instanceof Error ? cause.message : "加载运维看板失败");
         } finally {
-            setLoading(false);
+            if (loadAbortRef.current === controller) {
+                loadAbortRef.current = null;
+                setLoading(false);
+            }
         }
     }, [days, onUnauthorized]);
 
     useEffect(() => {
         void load();
     }, [load, refreshKey]);
+
+    useEffect(() => () => loadAbortRef.current?.abort(), []);
 
     const kpis = data?.kpis;
     const runtime = data?.runtime;

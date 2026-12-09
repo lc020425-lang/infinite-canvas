@@ -45,22 +45,22 @@ export function createCreateAgentTools(): ToolSet {
         generate_image: tool({
             description: "准备一次图片生成：只创建待确认的生成卡片，不会立即生成。prompt 写清楚要生成的内容；可以按需求给出 quality、ratio、scale、count 作为卡片默认值（例如九宫格表情包用 1:1、9 张），用户仍可在卡片里修改模型和参数。判断出要生成什么时直接调用，不要为可调细节先追问用户。",
             inputSchema: zodSchema(z.object({ prompt: z.string().min(1), ...imageParams })),
-            execute: async (input) => ({ ok: true, status: "awaiting_confirmation", kind: "image", ...input, message: "已创建图片生成卡片，等待用户确认，尚未生成。" }),
+            execute: async () => ({ ok: true, status: "awaiting_confirmation", kind: "image", message: "已创建图片生成卡片，等待用户确认，尚未生成。" }),
         }),
         generate_video: tool({
             description: "准备一次视频生成：只创建待确认的生成卡片，不会立即生成。prompt 写清楚镜头、动作和氛围；可以按需求给出 ratio、resolution、seconds 等作为卡片默认值，用户仍可在卡片里修改模型和参数。",
             inputSchema: zodSchema(z.object({ prompt: z.string().min(1), ...videoParams })),
-            execute: async (input) => ({ ok: true, status: "awaiting_confirmation", kind: "video", ...input, message: "已创建视频生成卡片，等待用户确认，尚未生成。" }),
+            execute: async () => ({ ok: true, status: "awaiting_confirmation", kind: "video", message: "已创建视频生成卡片，等待用户确认，尚未生成。" }),
         }),
         generate_audio: tool({
             description: "准备一次音频生成：只创建待确认的生成卡片，不会立即生成。prompt 写清楚内容、语气和用途；可以按需求给出 voice、format、speed 作为卡片默认值，用户仍可在卡片里修改模型和参数。",
             inputSchema: zodSchema(z.object({ prompt: z.string().min(1), ...audioParams })),
-            execute: async (input) => ({ ok: true, status: "awaiting_confirmation", kind: "audio", ...input, message: "已创建音频生成卡片，等待用户确认，尚未生成。" }),
+            execute: async () => ({ ok: true, status: "awaiting_confirmation", kind: "audio", message: "已创建音频生成卡片，等待用户确认，尚未生成。" }),
         }),
         update_plan: tool({
             description: "为需要多个步骤的任务建立或更新执行清单。第一次调用时列出全部步骤并全部标为 pending，开始某一步时改为 in_progress，完成后改为 completed；每次调用都提交完整的步骤列表，不要遗漏还没完成的步骤。步骤控制在 2–8 个，简单的一步请求不要调用。",
             inputSchema: zodSchema(z.object({ steps: z.array(planStepSchema).min(1).max(12) })),
-            execute: async ({ steps }) => ({ ok: true, steps, message: `任务计划已更新，共 ${steps.length} 项。` }),
+            execute: async ({ steps }) => ({ ok: true, stepCount: steps.length, message: `任务计划已更新，共 ${steps.length} 项。` }),
         }),
         list_models: tool({
             description: toolDescriptions.canvas_list_models,

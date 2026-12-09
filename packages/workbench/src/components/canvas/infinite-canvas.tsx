@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { canvasThemes, type CanvasBackgroundMode } from "@workbench/lib/canvas-theme";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
@@ -31,20 +31,41 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         hasMoved: false,
         startedOnBackground: false,
     });
-    const scaleRef = useRef(viewport.k);
+    const viewportRef = useRef(viewport);
+    const onViewportChangeRef = useRef(onViewportChange);
+    const onCanvasDeselectRef = useRef(onCanvasDeselect);
     const frameRef = useRef<number | null>(null);
     const nextViewportRef = useRef<ViewportTransform | null>(null);
     const [isSpacePressed, setIsSpacePressed] = useState(false);
     const [isControlPressed, setIsControlPressed] = useState(false);
     const [isPanning, setIsPanning] = useState(false);
 
-    useEffect(() => {
-        scaleRef.current = viewport.k;
-    }, [viewport.k]);
+    useLayoutEffect(() => {
+        viewportRef.current = viewport;
+        onViewportChangeRef.current = onViewportChange;
+        onCanvasDeselectRef.current = onCanvasDeselect;
+    }, [viewport, onViewportChange, onCanvasDeselect]);
+
+    const scheduleViewportUpdate = useCallback((next: ViewportTransform) => {
+        nextViewportRef.current = next;
+        if (frameRef.current !== null) return;
+        frameRef.current = requestAnimationFrame(() => {
+            frameRef.current = null;
+            const pending = nextViewportRef.current;
+            nextViewportRef.current = null;
+            if (!pending) return;
+            viewportRef.current = pending;
+            onViewportChangeRef.current(pending);
+        });
+    }, []);
 
     useEffect(
         () => () => {
-            if (frameRef.current) cancelAnimationFrame(frameRef.current);
+            if (frameRef.current !== null) {
+                cancelAnimationFrame(frameRef.current);
+                frameRef.current = null;
+            }
+            nextViewportRef.current = null;
         },
         [],
     );
@@ -96,18 +117,20 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         // Portal 的 React 事件会沿组件树回到画布；只有画布 DOM 内的事件才调整视口。
         if (!target || !event.currentTarget.contains(target) || target.closest(navigationBoundary)) return;
 
-        const delta = -event.deltaY;
-        const factor = Math.pow(1.1, delta / 100);
-        const newScale = Math.min(Math.max(viewport.k * factor, 0.05), 5);
         const rect = containerRef.current?.getBoundingClientRect();
         if (!rect) return;
 
+        const base = nextViewportRef.current ?? viewportRef.current;
+        const delta = -event.deltaY;
+        const factor = Math.pow(1.1, delta / 100);
+        const newScale = Math.min(Math.max(base.k * factor, 0.05), 5);
+
         const mouseX = event.clientX - rect.left;
         const mouseY = event.clientY - rect.top;
-        const worldX = (mouseX - viewport.x) / viewport.k;
-        const worldY = (mouseY - viewport.y) / viewport.k;
+        const worldX = (mouseX - base.x) / base.k;
+        const worldY = (mouseY - base.y) / base.k;
 
-        onViewportChange({
+        scheduleViewportUpdate({
             x: mouseX - worldX * newScale,
             y: mouseY - worldY * newScale,
             k: newScale,
@@ -126,12 +149,13 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         if (shouldPan) {
             event.preventDefault();
             event.currentTarget.setPointerCapture(event.pointerId);
+            const base = nextViewportRef.current ?? viewportRef.current;
             panState.current = {
                 isPanning: true,
                 startX: event.clientX,
                 startY: event.clientY,
-                initialX: viewport.x,
-                initialY: viewport.y,
+                initialX: base.x,
+                initialY: base.y,
                 hasMoved: false,
                 startedOnBackground: isBackgroundClick,
             };
@@ -163,15 +187,10 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
                 panState.current.hasMoved = true;
             }
 
-            nextViewportRef.current = {
+            scheduleViewportUpdate({
                 x: panState.current.initialX + dx,
                 y: panState.current.initialY + dy,
-                k: scaleRef.current,
-            };
-            if (frameRef.current) return;
-            frameRef.current = requestAnimationFrame(() => {
-                frameRef.current = null;
-                if (nextViewportRef.current) onViewportChange(nextViewportRef.current);
+                k: nextViewportRef.current?.k ?? viewportRef.current.k,
             });
         };
 
@@ -179,7 +198,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             if (!panState.current.isPanning) return;
 
             if (!panState.current.hasMoved && panState.current.startedOnBackground) {
-                onCanvasDeselect?.();
+                onCanvasDeselectRef.current?.();
             }
             panState.current.isPanning = false;
             setIsPanning(false);
@@ -195,7 +214,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             window.removeEventListener("pointercancel", handlePointerUp);
             document.body.style.cursor = "";
         };
-    }, [onCanvasDeselect, onViewportChange]);
+    }, [scheduleViewportUpdate]);
 
     useEffect(() => {
         const container = containerRef.current;

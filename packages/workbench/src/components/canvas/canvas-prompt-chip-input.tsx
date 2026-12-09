@@ -9,7 +9,8 @@ import { isImeComposing, isPlainEnterKey } from "@workbench/lib/keyboard-event";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import type { CanvasResourceReference } from "@workbench/lib/canvas/canvas-resource-references";
 import { useImagePreview } from "@workbench/hooks/use-image-preview";
-import { getImagePreviewRevision, loadImagePreview, previewUrlFor, subscribeImagePreviews } from "@workbench/services/image-storage";
+import { useImagePreview as useCachedImagePreview } from "@workbench/components/image-thumbnail";
+import { loadImagePreview, previewUrlFor, subscribeImagePreview } from "@workbench/services/image-storage";
 
 type Props = {
     value: string;
@@ -42,7 +43,19 @@ export function CanvasPromptChipInput({ value, references, onChange, onSubmit, c
     const [mention, setMention] = useState<MentionState | null>(null);
     const [activeIndex, setActiveIndex] = useState(0);
     const { preview: imagePreview, openImage } = useImagePreview();
-    const previewRevision = useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
+    const imageKeys = useMemo(
+        () => references.flatMap((reference) => (reference.kind === "image" && reference.storageKey ? [reference.storageKey] : [])),
+        [references],
+    );
+    const subscribeReferencePreviews = useCallback((listener: () => void) => {
+        const unsubs = imageKeys.map((key) => subscribeImagePreview(key, listener));
+        return () => { for (const unsub of unsubs) unsub(); };
+    }, [imageKeys]);
+    const getReferencePreviewSignature = useCallback(
+        () => imageKeys.map((key) => previewUrlFor(key) ?? "").join("|"),
+        [imageKeys],
+    );
+    const previewRevision = useSyncExternalStore(subscribeReferencePreviews, getReferencePreviewSignature, getReferencePreviewSignature);
     const currentReferences = useRef(references);
     useLayoutEffect(() => { currentReferences.current = references; }, [references]);
     const openReferenceImage = useCallback((reference: CanvasResourceReference) => {
@@ -284,8 +297,8 @@ function MentionMenu({ container, rect, references, activeIndex, theme, onSelect
 
 function ReferencePreview({ reference }: { reference: CanvasResourceReference }) {
     const [failed, setFailed] = useState<string>();
-    const preview = reference.kind === "image" ? previewUrlFor(reference.storageKey) : undefined;
-    if (preview && preview !== failed) return <img src={preview} alt="" onError={() => setFailed(preview)} className="size-9 rounded-md object-cover" />;
+    const preview = useCachedImagePreview(reference.kind === "image" ? reference.storageKey : undefined);
+    if (preview && preview !== failed) return <img src={preview} alt="" decoding="async" loading="lazy" onError={() => setFailed(preview)} className="size-9 rounded-md object-cover" />;
     const Icon = reference.kind === "audio" ? Music2 : reference.kind === "video" ? Video : reference.kind === "image" ? ImageIcon : FileText;
     return (
         <span className="grid size-9 shrink-0 place-items-center rounded-md bg-black/10">

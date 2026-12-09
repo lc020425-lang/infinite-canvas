@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useState } from "react";
 import type { CSSProperties } from "react";
 import { toast } from "sonner";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
@@ -14,7 +14,7 @@ import { readNodeResource } from "@workbench/lib/canvas/node-registry";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
-import { loadImagePreview, previewUrlFor, subscribeImagePreviews, getImagePreviewRevision } from "@workbench/services/image-storage";
+import { useImagePreview } from "@workbench/components/image-thumbnail";
 import { CanvasNodeBatchFrame } from "../canvas-node-batch-frame";
 import { buildImageSlotCopy, buildImageSlotRemoval, buildImageSlotSelection } from "./image-transactions";
 
@@ -28,7 +28,7 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
     const hasImage = resource?.kind === "image";
     const info = showImageInfo && hasImage ? <ImageInfoBar node={node} /> : null;
     const [failedPreview, setFailedPreview] = useState<string>();
-    useEffect(() => { if (hasImage) void loadImagePreview(resource.storageKey); }, [hasImage, resource?.storageKey]);
+    const primarySource = useImagePreview(hasImage ? resource.storageKey : undefined);
     const run = async (action: () => Promise<unknown>) => {
         try { await action(); } catch (error) {
             if (!ctx.scope.signal.aborted && !(error instanceof PluginError && ["PLUGIN_INACTIVE", "PLUGIN_SCOPE_CLOSED", "PLUGIN_PROJECT_CHANGED"].includes(error.code))) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);
@@ -55,13 +55,11 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
     const onToggleBatch = () => {
         try { ctx.setExpanded(!batchExpanded); } catch (error) { if (!ctx.scope.signal.aborted) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error); }
     };
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const images = node.metadata?.images || [];
     const batchCount = images.length;
     const isBatchRoot = batchCount > 1;
     const primaryImage = images.find((image) => image.id === node.metadata?.primaryImageId) || images[0];
     const primaryImageId = primaryImage?.id;
-    const primarySource = hasImage ? previewUrlFor(resource.storageKey) : undefined;
 
     let content;
     if (!isBatchRoot && node.metadata?.status === "loading") content = (
@@ -95,6 +93,8 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
                     <img
                         src={primarySource}
                         alt={node.title}
+                        decoding="async"
+                        loading="lazy"
                         draggable={false}
                         onDragStart={(event) => event.preventDefault()}
                         onError={() => setFailedPreview(primarySource)}
@@ -141,8 +141,7 @@ function ExpandedImageCard({ node, image, index, scope, onView, onSetPrimary, on
     const resource = readNodeResource(node, "render", scope, image.id);
     const hasImage = resource?.kind === "image";
     const [failedPreview, setFailedPreview] = useState<string>();
-    useEffect(() => { if (hasImage) void loadImagePreview(resource.storageKey); }, [hasImage, resource?.storageKey]);
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
+    const source = useImagePreview(hasImage ? resource.storageKey : undefined);
     const count = node.metadata?.images?.length || 0;
     const columns = Math.min(count, 4);
     const rows = Math.ceil(count / columns);
@@ -152,7 +151,6 @@ function ExpandedImageCard({ node, image, index, scope, onView, onSetPrimary, on
     const row = Math.floor(slot / columns);
     const x = column * (node.width + 18);
     const y = (row - rows + 1) * (node.height + 18);
-    const source = hasImage ? previewUrlFor(resource.storageKey) : undefined;
 
     return (
         <div
@@ -177,7 +175,7 @@ function ExpandedImageCard({ node, image, index, scope, onView, onSetPrimary, on
                 onView();
             }}
         >
-            {source && source !== failedPreview ? <img src={source} alt={node.title} draggable={false} onError={() => setFailedPreview(source)} className="pointer-events-none h-full w-full select-none object-contain" /> : hasImage ? <div className="grid size-full place-items-center" title="双击查看图片"><ImageIcon className="size-6 opacity-40" /></div> : <ImageSlotStatus image={image} />}
+            {source && source !== failedPreview ? <img src={source} alt={node.title} decoding="async" loading="lazy" draggable={false} onError={() => setFailedPreview(source)} className="pointer-events-none h-full w-full select-none object-contain" /> : hasImage ? <div className="grid size-full place-items-center" title="双击查看图片"><ImageIcon className="size-6 opacity-40" /></div> : <ImageSlotStatus image={image} />}
             {hasImage ? (
                 <div className="pointer-events-none absolute inset-x-2 top-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover/node:pointer-events-auto group-hover/node:opacity-100">
                     <button type="button" className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium shadow-[0_6px_18px_rgba(15,23,42,.16)] backdrop-blur-md transition hover:scale-[1.02]" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.activeText }} title="下载" onClick={(event) => (event.stopPropagation(), onDownload())}>

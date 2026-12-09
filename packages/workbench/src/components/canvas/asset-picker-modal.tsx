@@ -1,5 +1,5 @@
 import { assetKindLabels } from "@workbench/constant/labels";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Folder, Music2, Search, X } from "lucide-react";
 import { toast } from "sonner";
 import { Input } from "@infinite-canvas/plugin-sdk/ui/input";
@@ -11,8 +11,8 @@ import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import type { CanvasAssetInput } from "@infinite-canvas/plugin-sdk";
 import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plugins";
 import { cn } from "@infinite-canvas/plugin-sdk/ui/utils";
-import { getImagePreviewRevision, loadImagePreview, subscribeImagePreviews } from "@workbench/services/image-storage";
-import { assetCoverUrl, useAssetStore, type Asset } from "@workbench/stores/use-asset-store";
+import { useImagePreview } from "@workbench/components/image-thumbnail";
+import { useAssetStore, type Asset } from "@workbench/stores/use-asset-store";
 import { toCanvasAssetInput } from "@workbench/lib/asset-utils";
 import { allAssetsFolderId, assetFolderId, assetFolderTreeCounts, defaultAssetFolder, folderChildren, folderPath } from "@workbench/lib/asset-folders";
 
@@ -75,7 +75,9 @@ const kindOptions = ["all", "text", "image", "video", "audio"];
 function PickerCard({ asset, onPick }: { asset: Asset; onPick: PickAsset }) {
     const [failed, setFailed] = useState<string>();
     const { title, kind } = asset;
-    const cover = assetCoverUrl(asset);
+    const storageKey = asset.kind === "image" && !asset.coverUrl ? asset.data.storageKey : undefined;
+    const preview = useImagePreview(storageKey);
+    const cover = asset.kind === "text" ? undefined : asset.kind === "image" ? asset.coverUrl || preview : asset.coverUrl;
     return (
         <button
             type="button"
@@ -83,7 +85,7 @@ function PickerCard({ asset, onPick }: { asset: Asset; onPick: PickAsset }) {
             onClick={() => void onPick(asset)}
         >
             {cover && cover !== failed ? (
-                <img src={cover} alt={title} onError={() => setFailed(cover)} className="aspect-[4/3] w-full object-cover" />
+                <img src={cover} alt={title} decoding="async" loading="lazy" onError={() => setFailed(cover)} className="aspect-[4/3] w-full object-cover" />
             ) : (
                 <div className="flex aspect-[4/3] items-center justify-center bg-stone-100 p-3 text-center text-xs leading-5 text-stone-500 dark:bg-stone-800 dark:text-stone-400">{kind === "audio" ? <Music2 aria-hidden className="size-6" /> : title}</div>
             )}
@@ -99,10 +101,8 @@ function PickerCard({ asset, onPick }: { asset: Asset; onPick: PickAsset }) {
 }
 
 function MyAssetsTab({ onInsert }: { onInsert: PickAsset }) {
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const assets = useAssetStore((state) => state.assets);
     const folders = useAssetStore((state) => state.folders);
-    useEffect(() => { for (const asset of assets) if (asset.kind === "image") void loadImagePreview(asset.data.storageKey); }, [assets]);
     const [keyword, setKeyword] = useState("");
     const [kindFilter, setKindFilter] = useState("all");
     const [folder, setFolder] = useState<string>(allAssetsFolderId);

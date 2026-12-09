@@ -6,9 +6,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { signToken, verifyPassword, verifyToken } from "./auth.ts";
 import { fetchGeminiWithFallback, sanitizeSecret, testChannelConnection } from "./forwarder.ts";
-import { JobQueue } from "./jobs.ts";
+import { DEFAULT_MAX_QUEUE_GLOBAL, DEFAULT_MAX_QUEUE_PER_USER, JobQueue } from "./jobs.ts";
 import { GatewayStore, StoreError, isChannelCategory, isChannelProtocol, normalizeBaseUrl } from "./store.ts";
-import type { ChannelCategory, GatewayDefaults, GenerateInput, GenerateVideoInput, StoredChannel, StoredUser } from "./types.ts";
+import type { ChannelCategory, GatewayDefaults, GenerateInput, GenerateVideoInput, LogKind, StoredChannel, StoredUser } from "./types.ts";
 
 const MAX_GENERATE_BODY_BYTES = 24 * 1024 * 1024;
 const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
@@ -408,6 +408,7 @@ async function serveFile(
     contentType: string,
     cacheControl: string,
     headOnly: boolean,
+    extraHeaders?: Record<string, string>,
 ): Promise<boolean> {
     try {
         const stat = await fs.stat(filePath);
@@ -417,6 +418,7 @@ async function serveFile(
             "Content-Type": contentType,
             "Cache-Control": cacheControl,
             "Content-Length": stat.size,
+            ...(extraHeaders ?? {}),
         });
         if (headOnly) {
             res.end();
@@ -569,6 +571,9 @@ export type GatewayAppOptions = {
     uploadsRetentionDays?: number;
     textProxyHeadersTimeoutMs?: number;
     textProxyTimeoutMs?: number;
+    maxQueueGlobal?: number;
+    maxQueuePerUser?: number;
+    maxLogsByKind?: Partial<Record<LogKind, number>>;
 };
 
 export async function createGatewayApp(options: GatewayAppOptions = {}) {
@@ -584,6 +589,10 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
     const textProxyHeadersTimeoutMs = Number.isFinite(rawHeadersTimeout) && rawHeadersTimeout > 0 ? rawHeadersTimeout : DEFAULT_TEXT_PROXY_HEADERS_TIMEOUT_MS;
     const rawTotalTimeout = options.textProxyTimeoutMs ?? Number(process.env.GATEWAY_TEXT_PROXY_TIMEOUT_MS ?? String(TEXT_PROXY_TIMEOUT_MS));
     const textProxyTimeoutMs = Number.isFinite(rawTotalTimeout) && rawTotalTimeout > 0 ? rawTotalTimeout : TEXT_PROXY_TIMEOUT_MS;
+    const rawMaxQueueGlobal = options.maxQueueGlobal ?? Number(process.env.GATEWAY_MAX_QUEUE_GLOBAL ?? String(DEFAULT_MAX_QUEUE_GLOBAL));
+    const maxQueueGlobal = Number.isFinite(rawMaxQueueGlobal) && rawMaxQueueGlobal >= 1 ? Math.floor(rawMaxQueueGlobal) : DEFAULT_MAX_QUEUE_GLOBAL;
+    const rawMaxQueuePerUser = options.maxQueuePerUser ?? Number(process.env.GATEWAY_MAX_QUEUE_PER_USER ?? String(DEFAULT_MAX_QUEUE_PER_USER));
+    const maxQueuePerUser = Number.isFinite(rawMaxQueuePerUser) && rawMaxQueuePerUser >= 1 ? Math.floor(rawMaxQueuePerUser) : DEFAULT_MAX_QUEUE_PER_USER;
 
     const store = new GatewayStore({
         dataDir,
@@ -591,6 +600,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         adminPassword: options.adminPassword ?? process.env.ADMIN_PASSWORD,
         jwtSecretEnv: options.jwtSecret ?? process.env.JWT_SECRET,
         encryptionKeyEnv: options.encryptionKey ?? process.env.API_CONFIG_ENCRYPTION_KEY,
+        maxLogsByKind: options.maxLogsByKind,
     });
     await store.init();
 
@@ -603,7 +613,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         cleanupTimer.unref();
     }
 
-    const queue = new JobQueue(store);
+    const queue = new JobQueue(store, { maxQueueGlobal, maxQueuePerUser });
 
     function authenticateToken(token: string): StoredUser {
         if (!token) throw new StoreError(401, "请先登录账号");
@@ -1356,9 +1366,10 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         }
 
         const indexHtml = path.join(webDistDir, "index.html");
+        const cdnNoStore = { "CDN-Cache-Control": "no-store" };
 
         if (pathname === "/assets" || pathname === "/assets/") {
-            const served = await serveFile(res, indexHtml, "text/html; charset=utf-8", "no-cache", headOnly);
+            const served = await serveFile(res, indexHtml, "text/html; charset=utf-8", "no-cache", headOnly, cdnNoStore);
             if (!served) sendJson(res, 404, { error: "Frontend dist not found" });
             return;
         }
@@ -1395,14 +1406,21 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
                 if (resolved.startsWith(webDistDir + path.sep)) {
                     const ext = path.extname(resolved).toLowerCase();
                     const mime = STATIC_MIME[ext] ?? "application/octet-stream";
-                    const isNoCache = decoded === "index.html" || decoded === "plugin-files-sw.js";
-                    const served = await serveFile(res, resolved, mime, isNoCache ? "no-cache" : "public, max-age=3600", headOnly);
+                    const isSw = decoded === "plugin-files-sw.js";
+                    const isIndex = decoded === "index.html";
+                    const cacheControl = isSw
+                        ? "no-cache, no-store, must-revalidate"
+                        : isIndex
+                            ? "no-cache"
+                            : "public, max-age=3600";
+                    const extraHeaders = isSw || isIndex ? cdnNoStore : undefined;
+                    const served = await serveFile(res, resolved, mime, cacheControl, headOnly, extraHeaders);
                     if (served) return;
                 }
             }
         }
 
-        const served = await serveFile(res, indexHtml, "text/html; charset=utf-8", "no-cache", headOnly);
+        const served = await serveFile(res, indexHtml, "text/html; charset=utf-8", "no-cache", headOnly, cdnNoStore);
         if (!served) sendJson(res, 404, { error: "Frontend dist not found" });
     }
 

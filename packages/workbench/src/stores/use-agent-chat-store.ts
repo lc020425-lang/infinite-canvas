@@ -148,6 +148,12 @@ function writeThread(write: ChatWrite, manualDeletion = false) {
             }
             return { deletions, storageError: loadFailed || [...failed].some((id) => !deletions.has(id)) };
         });
+        if (current) {
+            const nextWrite = dirty.get(write.id);
+            if (nextWrite && nextWrite !== write && nextWrite.thread && !loadFailed && !useAgentChatStore.getState().storageError) {
+                void writeThread(nextWrite);
+            }
+        }
     };
     void promise.then(release, () => {
         if (dirty.get(write.id) === write) failed.add(write.id);
@@ -157,9 +163,9 @@ function writeThread(write: ChatWrite, manualDeletion = false) {
 }
 
 function saveThread(thread: AgentThread) {
-    const write = { id: thread.id, projectId: thread.projectId, thread };
+    const write: ChatWrite = { id: thread.id, projectId: thread.projectId, thread };
     dirty.set(thread.id, write);
-    if (!useAgentChatStore.getState().storageError) void writeThread(write);
+    if (!useAgentChatStore.getState().storageError && !pending.has(thread.id)) void writeThread(write);
 }
 
 async function flushChatWrites(projectId?: string) {

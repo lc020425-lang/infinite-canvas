@@ -1,7 +1,7 @@
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import { useAssetStore, type Asset } from "@workbench/stores/use-asset-store";
 import { mediaBlobMetadata, uploadMediaFile } from "./file-storage";
-import { imageBlobDimensions, resolveImageInput, saveImageBlob, uploadImage, type UploadedImage } from "./image-storage";
+import { imageBlobDimensions, readImageBlob, resolveImageInput, saveImageBlob } from "./image-storage";
 
 type AssetDetails = Pick<Asset, "title" | "source" | "note"> & Partial<Pick<Asset, "coverUrl" | "metadata" | "folderId">>;
 
@@ -23,9 +23,13 @@ export async function saveMediaAsset(source: Blob | string | null, kind: "image"
         if ("blob" in input) {
             const meta = await localMediaData(input.blob, kind, signal);
             data = { ...meta, storageKey: await saveImageBlob(input.blob) };
-        } else {
-            const image: UploadedImage = "external" in input ? input.external : await uploadImage(input.url, { signal });
+        } else if ("external" in input) {
+            const image = input.external;
             data = { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType };
+        } else {
+            const blob = await readImageBlob(input.storageKey, undefined, { signal });
+            const meta = await localMediaData(blob, kind, signal);
+            data = { ...meta, storageKey: input.storageKey };
         }
     } else if (typeof source === "string") {
         const media = await uploadMediaFile(source, kind, signal);

@@ -2,13 +2,13 @@ import { FileText, Image as ImageIcon, Music2, Plus, Puzzle, Video, X } from "lu
 import { HoverCard } from "radix-ui";
 import { toast } from "sonner";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { MediaPlayer } from "@workbench/components/media-player";
+import { useImagePreview } from "@workbench/components/image-thumbnail";
 import { readNodeResource, useNodeRegistryVersion } from "@workbench/lib/canvas/node-registry";
 import { getGroupResourceNodes } from "@workbench/lib/canvas/canvas-resource-references";
-import { getImagePreviewRevision, loadImagePreview, previewUrlFor, subscribeImagePreviews } from "@workbench/services/image-storage";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { CanvasNodeType } from "@infinite-canvas/shared/canvas/schema/canvas";
 import type { ReadonlyCanvasNode } from "@infinite-canvas/plugin-sdk";
@@ -36,13 +36,11 @@ export function CanvasNodeReferenceBar({ nodeId, scope, nodes, connectedNodes, o
 
 function ReferenceItem({ node, scope, onRemove }: { node: ReadonlyCanvasNode; scope: ScopeBinding; onRemove: () => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const resource = readNodeResource(node, "render", scope);
-    const thumbnail = resource?.kind === "image" ? previewUrlFor(resource.storageKey) : undefined;
+    const thumbnail = useImagePreview(resource?.kind === "image" ? resource.storageKey : undefined);
     const [failed, setFailed] = useState<string>();
     const trigger = useRef<HTMLDivElement>(null);
     const [popover, setPopover] = useState<AbortController | null>(null);
-    useEffect(() => { if (resource?.kind === "image") void loadImagePreview(resource.storageKey); }, [resource?.kind, resource?.storageKey]);
     useEffect(() => () => popover?.abort(), [popover]);
     const Icon = resource?.kind === "image" ? ImageIcon : resource?.kind === "video" ? Video : resource?.kind === "audio" ? Music2 : resource?.kind === "text" ? FileText : Puzzle;
     return (
@@ -52,7 +50,7 @@ function ReferenceItem({ node, scope, onRemove }: { node: ReadonlyCanvasNode; sc
         }}>
             <HoverCard.Trigger asChild><div ref={trigger} tabIndex={0} aria-label={node.title} className="group relative grid size-12 shrink-0 place-items-center rounded-xl border" style={{ background: theme.toolbar.activeBg, borderColor: theme.toolbar.border }}>
                 <span className="grid size-full place-items-center overflow-hidden rounded-[inherit]">
-                    {thumbnail && thumbnail !== failed ? <img src={thumbnail} alt="" onError={() => setFailed(thumbnail)} className="size-full object-cover" /> : <Icon className="size-4 opacity-65" />}
+                    {thumbnail && thumbnail !== failed ? <img src={thumbnail} alt="" decoding="async" loading="lazy" onError={() => setFailed(thumbnail)} className="size-full object-cover" /> : <Icon className="size-4 opacity-65" />}
                 </span>
                 <button type="button" className="absolute right-0 top-0 grid size-5 place-items-center rounded-full border opacity-0 shadow-sm transition-opacity group-hover:opacity-100 focus-visible:opacity-100" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }} aria-label="断开参考连接" title="断开参考连接" onMouseDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); onRemove(); }}><X className="size-3" /></button>
             </div></HoverCard.Trigger>
@@ -70,9 +68,9 @@ function ReferencePreview({ node, resource, scope, signal }: { node: ReadonlyCan
     const [failed, setFailed] = useState<string>();
     const resourceSignal = resource?.signal;
     const playbackSignal = useMemo(() => resourceSignal ? AbortSignal.any([resourceSignal, scope.signal, signal]) : signal, [resourceSignal, scope.signal, signal]);
-    const preview = resource?.kind === "image" ? previewUrlFor(resource.storageKey) : undefined;
+    const preview = useImagePreview(resource?.kind === "image" ? resource.storageKey : undefined);
     if (resource?.kind === "image") return <div className="w-72 space-y-2">
-        {preview && preview !== failed ? <img src={preview} alt={node.title} onError={() => setFailed(preview)} className="max-h-52 w-full rounded-lg object-contain" /> : <div className="grid h-32 place-items-center"><ImageIcon className="size-6 opacity-50" /></div>}
+        {preview && preview !== failed ? <img src={preview} alt={node.title} decoding="async" onError={() => setFailed(preview)} className="max-h-52 w-full rounded-lg object-contain" /> : <div className="grid h-32 place-items-center"><ImageIcon className="size-6 opacity-50" /></div>}
         <button type="button" className="rounded-md px-2 py-1 text-xs hover:bg-black/5 dark:hover:bg-white/10" onClick={() => {
             void executeCommand(nodePreviewImage, { nodeId: node.id }, { scope, signal: resource.signal }).catch((error) => {
                 if (!scope.signal.aborted && !resource.signal.aborted && !(error instanceof PluginError && ["PLUGIN_INACTIVE", "PLUGIN_SCOPE_CLOSED", "PLUGIN_PROJECT_CHANGED"].includes(error.code))) void toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);

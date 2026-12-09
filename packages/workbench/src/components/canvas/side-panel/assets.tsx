@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { Popover, PopoverContent, PopoverTrigger } from "@infinite-canvas/plugin-sdk/ui/popover";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { ListEmpty } from "@workbench/components/ui/list-empty";
@@ -14,7 +14,7 @@ import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { toCanvasAssetInput } from "@workbench/lib/asset-utils";
 import { runPluginCallback } from "@workbench/lib/plugins/runtime";
 import { saveMediaAsset } from "@workbench/services/asset-upload";
-import { getImagePreviewRevision, loadImagePreview, previewUrlFor, subscribeImagePreviews } from "@workbench/services/image-storage";
+import { useImagePreview, useNearViewport } from "@workbench/components/image-thumbnail";
 import { useAssetStore, type Asset } from "@workbench/stores/use-asset-store";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { allAssetsFolderId, assetFolderId, assetFolderTreeCounts, defaultAssetFolder, folderChildren, folderPath } from "@workbench/lib/asset-folders";
@@ -138,12 +138,12 @@ function AssetCard({ asset, onInsert, onRemove }: { asset: Asset; onInsert: () =
 }
 
 function AssetCover({ asset }: { asset: Asset }) {
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const [failed, setFailed] = useState<string>();
-    const storageKey = asset.kind === "image" ? asset.data.storageKey : undefined;
-    useEffect(() => { if (asset.kind === "image") void loadImagePreview(storageKey); }, [asset.kind, storageKey]);
+    const storageKey = asset.kind === "image" && !asset.coverUrl ? asset.data.storageKey : undefined;
+    const { ref, visible } = useNearViewport<HTMLDivElement>(Boolean(storageKey));
+    const cachedPreview = useImagePreview(storageKey, visible);
     if (asset.kind === "text") return <div className="size-full overflow-hidden whitespace-pre-wrap break-words p-2.5 text-[11px] leading-snug opacity-80">{asset.data.content}</div>;
     const Icon = asset.kind === "video" ? Video : asset.kind === "audio" ? Music2 : ImageIcon;
-    const preview = asset.coverUrl || previewUrlFor(storageKey);
-    return preview && preview !== failed ? <img src={preview} alt="" onError={() => setFailed(preview)} className="size-full object-cover transition duration-300 group-hover:scale-[1.04]" /> : <div className="grid size-full place-items-center"><Icon className="size-6 opacity-50" /></div>;
+    const preview = asset.coverUrl || cachedPreview;
+    return <div ref={ref} className="size-full">{preview && preview !== failed ? <img src={preview} alt="" decoding="async" loading="lazy" onError={() => setFailed(preview)} className="size-full object-cover transition duration-300 group-hover:scale-[1.04]" /> : <div className="grid size-full place-items-center"><Icon className="size-6 opacity-50" /></div>}</div>;
 }

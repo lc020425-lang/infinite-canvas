@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { forwardRef, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, MouseEvent, PointerEvent, TextareaHTMLAttributes } from "react";
 import { createPortal } from "react-dom";
 import { FileText, Image as ImageIcon, Music2, Video } from "lucide-react";
@@ -7,7 +7,7 @@ import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { isImeComposing, isPlainEnterKey } from "@workbench/lib/keyboard-event";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import type { CanvasResourceReference } from "@workbench/lib/canvas/canvas-resource-references";
-import { getImagePreviewRevision, loadImagePreview, previewUrlFor, subscribeImagePreviews } from "@workbench/services/image-storage";
+import { useImagePreview } from "@workbench/components/image-thumbnail";
 
 type MentionState = {
     start: number;
@@ -298,11 +298,9 @@ function MentionMenu({ textarea, caretIndex, references, activeIndex, theme, onS
 }
 
 function ReferencePreview({ reference }: { reference: CanvasResourceReference }) {
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const [failed, setFailed] = useState<string>();
-    useEffect(() => { if (reference.kind === "image") void loadImagePreview(reference.storageKey); }, [reference.kind, reference.storageKey]);
-    const preview = reference.kind === "image" ? previewUrlFor(reference.storageKey) : undefined;
-    if (preview && preview !== failed) return <img src={preview} alt="" onError={() => setFailed(preview)} className="size-9 rounded-md object-cover" />;
+    const preview = useImagePreview(reference.kind === "image" ? reference.storageKey : undefined);
+    if (preview && preview !== failed) return <img src={preview} alt="" decoding="async" loading="lazy" onError={() => setFailed(preview)} className="size-9 rounded-md object-cover" />;
     const Icon = reference.kind === "audio" ? Music2 : reference.kind === "video" ? Video : reference.kind === "image" ? ImageIcon : FileText;
     return (
         <span className="grid size-9 shrink-0 place-items-center rounded-md bg-black/10">

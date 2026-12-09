@@ -283,16 +283,16 @@ async function adminRequest<T>(path: string, init: RequestInit = {}, requireAuth
     return data as T;
 }
 
-export function fetchHealth(): Promise<AdminHealth> {
-    return adminRequest<AdminHealth>("health", { method: "GET" }, false);
+export function fetchHealth(signal?: AbortSignal): Promise<AdminHealth> {
+    return adminRequest<AdminHealth>("health", { method: "GET", signal }, false);
 }
 
-export function fetchOverview(days: 1 | 7 | 14 | 30): Promise<AdminOverview> {
-    return adminRequest<AdminOverview>(`admin/overview?days=${days}`, { method: "GET" });
+export function fetchOverview(days: 1 | 7 | 14 | 30, signal?: AbortSignal): Promise<AdminOverview> {
+    return adminRequest<AdminOverview>(`admin/overview?days=${days}`, { method: "GET", signal });
 }
 
-export function fetchChannels(): Promise<AdminChannelsResponse> {
-    return adminRequest<AdminChannelsResponse>("admin/channels", { method: "GET" });
+export function fetchChannels(signal?: AbortSignal): Promise<AdminChannelsResponse> {
+    return adminRequest<AdminChannelsResponse>("admin/channels", { method: "GET", signal });
 }
 
 export function createChannel(payload: AdminChannelInput): Promise<{ channel: AdminChannel }> {
@@ -322,8 +322,8 @@ export function updateSettings(payload: { concurrencyLimit?: number; defaults?: 
     return adminRequest<{ concurrencyLimit: number; defaults: AdminDefaults }>("admin/settings", { method: "PUT", body: JSON.stringify(payload) });
 }
 
-export function fetchUsers(): Promise<AdminUsersResponse> {
-    return adminRequest<AdminUsersResponse>("admin/users", { method: "GET" });
+export function fetchUsers(signal?: AbortSignal): Promise<AdminUsersResponse> {
+    return adminRequest<AdminUsersResponse>("admin/users", { method: "GET", signal });
 }
 
 export function createUser(payload: AdminUserCreateInput): Promise<{ user: AdminUser }> {
@@ -338,7 +338,7 @@ export function deleteUser(id: string): Promise<{ ok: boolean }> {
     return adminRequest<{ ok: boolean }>(`admin/users/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export function fetchLogs(query: AdminLogsQuery): Promise<AdminLogsResponse> {
+export function fetchLogs(query: AdminLogsQuery, signal?: AbortSignal): Promise<AdminLogsResponse> {
     const params = new URLSearchParams();
     if (query.kind && query.kind !== "all") params.set("kind", query.kind);
     if (query.status && query.status !== "all") params.set("status", query.status);
@@ -348,7 +348,7 @@ export function fetchLogs(query: AdminLogsQuery): Promise<AdminLogsResponse> {
     if (query.q && query.q.trim()) params.set("q", query.q.trim());
     params.set("page", String(query.page ?? 1));
     params.set("pageSize", String(query.pageSize ?? 20));
-    return adminRequest<AdminLogsResponse>(`admin/logs?${params.toString()}`, { method: "GET" });
+    return adminRequest<AdminLogsResponse>(`admin/logs?${params.toString()}`, { method: "GET", signal });
 }
 
 export function clearCompletedLogs(): Promise<{ cleared: number }> {

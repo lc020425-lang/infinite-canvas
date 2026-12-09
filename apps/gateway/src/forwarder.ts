@@ -1,11 +1,14 @@
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
+import fs from "node:fs/promises";
 import net from "node:net";
-import { normalizeBaseUrl } from "./store.ts";
+import path from "node:path";
+import { buildUploadMeta, normalizeBaseUrl } from "./store.ts";
 import type { ChannelProtocol, GenerateInput, GenerateVideoInput } from "./types.ts";
 import { forwardVideoByProtocol, type VideoForwardResult } from "./video-forwarder.ts";
 
-const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+export const MAX_RESPONSE_PAYLOAD_BYTES = 64 * 1024 * 1024;
 const UPSTREAM_REQUEST_TIMEOUT_MS = 180_000;
 const TEST_REQUEST_TIMEOUT_MS = 15_000;
 const TUHUI_POLL_INTERVAL_MS = 1500;
@@ -21,8 +24,20 @@ export class ForwarderError extends Error {
     }
 }
 
+export type SavedUploadFile = {
+    filename: string;
+    url: string;
+    mimeType: string;
+};
+
+export type ForwardMediaOptions = {
+    uploadsDir?: string;
+    maxBytes?: number;
+};
+
 export type ForwardResult = {
-    bytes: Uint8Array;
+    bytes?: Uint8Array;
+    savedFile?: SavedUploadFile;
     mimeType: string;
     upstreamStatus: number;
 };
@@ -163,19 +178,41 @@ export async function assertPublicHttpUrl(url: URL): Promise<void> {
     }
 }
 
-export function parseDataUrl(source: string): { mimeType: string; base64: string; bytes: Uint8Array } | null {
+/** Zero-copy Buffer view over any Uint8Array (Buffer itself is already a Uint8Array). */
+export function asBuffer(bytes: Uint8Array): Buffer {
+    return Buffer.isBuffer(bytes)
+        ? bytes
+        : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/** Zero-copy Uint8Array<ArrayBuffer> view for Blob/fetch BodyInit without cloning bytes. */
+export function asBlobPart(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+    return new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
+}
+
+export function stripDataUrl(source: string): { mimeType: string; base64: string } | null {
     const match = source.match(/^\s*data:([^;,]+)(?:;[^;,]*)*;base64,([\s\S]+)$/i);
     if (!match) return null;
     const mimeType = match[1].trim().toLowerCase();
-    const base64 = match[2].replace(/\s+/g, "");
+    const rawBase64 = match[2];
+    const base64 = /\s/.test(rawBase64) ? rawBase64.replace(/\s+/g, "") : rawBase64;
     if (!base64) return null;
-    const bytes = Uint8Array.from(Buffer.from(base64, "base64"));
-    return { mimeType, base64, bytes };
+    return { mimeType, base64 };
+}
+
+export function parseDataUrl(source: string): { mimeType: string; base64: string; bytes: Uint8Array } | null {
+    const stripped = stripDataUrl(source);
+    if (!stripped) return null;
+    // Buffer IS a Uint8Array — single decode, zero extra copy.
+    const bytes = Buffer.from(stripped.base64, "base64");
+    return { mimeType: stripped.mimeType, base64: stripped.base64, bytes };
 }
 
 export function decodeBase64Image(raw: string, fallbackMime = "image/png"): { bytes: Uint8Array; mimeType: string } {
     const parsed = parseDataUrl(raw);
-    const bytes = parsed ? parsed.bytes : Uint8Array.from(Buffer.from(raw.replace(/\s+/g, ""), "base64"));
+    const bytes = parsed
+        ? parsed.bytes
+        : Buffer.from(/\s/.test(raw) ? raw.replace(/\s+/g, "") : raw, "base64");
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
         throw new ForwarderError("上游返回的图片数据无效");
     }
@@ -185,26 +222,140 @@ export function decodeBase64Image(raw: string, fallbackMime = "image/png"): { by
     return { bytes, mimeType };
 }
 
-export async function resolveImageBytes(
+/** Bounded streaming reader: cancels upstream stream immediately when bytes exceed maxBytes. */
+export async function readResponseBytesBounded(
+    response: Response,
+    maxBytes: number,
+    tooLargeMessage: string,
+): Promise<Buffer> {
+    const contentLength = Number(response.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new ForwarderError(tooLargeMessage, `Content-Length ${contentLength} exceeded ${maxBytes} bytes`, response.status);
+    }
+    if (!response.body) {
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (buf.byteLength > maxBytes) {
+            throw new ForwarderError(tooLargeMessage, `Body size ${buf.byteLength} exceeded ${maxBytes} bytes`, response.status);
+        }
+        return buf;
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let exceeded = false;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+                exceeded = true;
+                break;
+            }
+            chunks.push(value);
+        }
+    } finally {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+    }
+    if (exceeded) {
+        throw new ForwarderError(tooLargeMessage, `Streamed body exceeded ${maxBytes} bytes`, response.status);
+    }
+    if (chunks.length === 0) return Buffer.alloc(0);
+    if (chunks.length === 1) return asBuffer(chunks[0]);
+    return Buffer.concat(chunks, totalBytes);
+}
+
+/**
+ * Streams a fetch Response directly into a temp file under uploadsDir with a running byte counter.
+ * Aborts immediately and unlinks the temp file on oversize or any stream/IO error (100% lossless).
+ */
+export async function streamResponseToTempFile(
+    response: Response,
+    uploadsDir: string,
+    maxBytes: number,
+): Promise<{ exceeded: true } | { exceeded: false; tmpPath: string; totalBytes: number; headerBytes: Uint8Array }> {
+    const contentLength = Number(response.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        return { exceeded: true };
+    }
+    const tmpPath = path.join(uploadsDir, `.tmp_dl_${Date.now()}_${crypto.randomBytes(6).toString("hex")}.tmp`);
+    const headerBuf = new Uint8Array(12);
+    let headerLen = 0;
+
+    if (!response.body) {
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (buf.byteLength > maxBytes) {
+            return { exceeded: true };
+        }
+        const copyLen = Math.min(headerBuf.byteLength, buf.byteLength);
+        headerBuf.set(buf.subarray(0, copyLen), 0);
+        headerLen = copyLen;
+        try {
+            await fs.writeFile(tmpPath, buf);
+        } catch (error) {
+            await fs.unlink(tmpPath).catch(() => undefined);
+            throw error;
+        }
+        return { exceeded: false, tmpPath, totalBytes: buf.byteLength, headerBytes: headerBuf.subarray(0, headerLen) };
+    }
+
+    const reader = response.body.getReader();
+    let fh: fs.FileHandle | null = null;
+    let totalBytes = 0;
+    let exceeded = false;
+    let failed = false;
+    try {
+        fh = await fs.open(tmpPath, "w");
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+                exceeded = true;
+                break;
+            }
+            if (headerLen < headerBuf.byteLength) {
+                const take = Math.min(headerBuf.byteLength - headerLen, value.byteLength);
+                headerBuf.set(value.subarray(0, take), headerLen);
+                headerLen += take;
+            }
+            let offset = 0;
+            while (offset < value.byteLength) {
+                const { bytesWritten } = await fh.write(value, offset, value.byteLength - offset);
+                if (bytesWritten <= 0) throw new Error("Short write to temp upload file");
+                offset += bytesWritten;
+            }
+        }
+    } catch (error) {
+        failed = true;
+        throw error;
+    } finally {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+        if (fh) {
+            await fh.close().catch(() => undefined);
+        }
+        if (exceeded || failed) {
+            await fs.unlink(tmpPath).catch(() => undefined);
+        }
+    }
+    if (exceeded) {
+        return { exceeded: true };
+    }
+    return { exceeded: false, tmpPath, totalBytes, headerBytes: headerBuf.subarray(0, headerLen) };
+}
+
+async function fetchImageResponse(
     source: string,
     extraHeaders?: Record<string, string>,
     secret?: string,
     options?: { blockPrivateNetwork?: boolean; geminiApiKey?: string },
-): Promise<{ bytes: Uint8Array; mimeType: string }> {
-    const parsed = parseDataUrl(source);
-    if (parsed) {
-        if (parsed.bytes.byteLength === 0 || parsed.bytes.byteLength > MAX_IMAGE_BYTES) {
-            throw new ForwarderError("图片大小超出限制或内容为空");
-        }
-        const sniffed = sniffImageMimeType(parsed.bytes);
-        const mimeType = parsed.mimeType.startsWith("image/")
-            ? (sniffed ?? parsed.mimeType)
-            : (sniffed ?? "");
-        if (!mimeType.startsWith("image/")) {
-            throw new ForwarderError("上游返回的图片格式不受支持");
-        }
-        return { bytes: parsed.bytes, mimeType };
-    }
+): Promise<Response> {
     let currentUrl: URL;
     try {
         currentUrl = new URL(source);
@@ -263,27 +414,117 @@ export async function resolveImageBytes(
         await response.body?.cancel().catch(() => undefined);
         throw new ForwarderError(`下载生成图片失败（HTTP ${response.status}）`, undefined, response.status);
     }
-    const contentLength = Number(response.headers.get("content-length") ?? "0");
-    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
-        await response.body?.cancel().catch(() => undefined);
-        throw new ForwarderError("上游返回的图片大小超出限制");
-    }
-    const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-    const arrayBuffer = await response.arrayBuffer();
-    if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > MAX_IMAGE_BYTES) {
-        throw new ForwarderError("上游返回的图片大小异常");
-    }
-    const bytes = new Uint8Array(arrayBuffer);
-    const sniffed = sniffImageMimeType(bytes);
-    const resolvedMime = contentType.startsWith("image/")
+    return response;
+}
+
+function resolveValidatedImageMime(contentType: string, sniffed: string | null): string {
+    return contentType.startsWith("image/")
         ? (sniffed ?? contentType)
         : (sniffed && (!contentType || contentType === "application/octet-stream" || contentType === "binary/octet-stream")
             ? sniffed
             : "");
+}
+
+export async function resolveImageBytes(
+    source: string,
+    extraHeaders?: Record<string, string>,
+    secret?: string,
+    options?: { blockPrivateNetwork?: boolean; geminiApiKey?: string; maxBytes?: number },
+): Promise<{ bytes: Uint8Array; mimeType: string }> {
+    const maxBytes = options?.maxBytes ?? MAX_IMAGE_BYTES;
+    const parsed = parseDataUrl(source);
+    if (parsed) {
+        if (parsed.bytes.byteLength === 0 || parsed.bytes.byteLength > maxBytes) {
+            throw new ForwarderError("图片大小超出限制或内容为空");
+        }
+        const sniffed = sniffImageMimeType(parsed.bytes);
+        const mimeType = parsed.mimeType.startsWith("image/")
+            ? (sniffed ?? parsed.mimeType)
+            : (sniffed ?? "");
+        if (!mimeType.startsWith("image/")) {
+            throw new ForwarderError("上游返回的图片格式不受支持");
+        }
+        return { bytes: parsed.bytes, mimeType };
+    }
+    const response = await fetchImageResponse(source, extraHeaders, secret, options);
+    const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    const bytes = await readResponseBytesBounded(response, maxBytes, "上游返回的图片大小超出限制");
+    if (bytes.byteLength === 0) {
+        throw new ForwarderError("上游返回的图片大小异常");
+    }
+    const sniffed = sniffImageMimeType(bytes);
+    const resolvedMime = resolveValidatedImageMime(contentType, sniffed);
     if (!resolvedMime.startsWith("image/")) {
         throw new ForwarderError("上游返回的内容不是有效图片", `Unexpected content-type: ${contentType}`);
     }
     return { bytes, mimeType: resolvedMime };
+}
+
+/** Single-decode base64 resolver for reference images (avoids re-encoding data URLs or copying Buffers). */
+export async function resolveImageBase64(
+    source: string,
+    extraHeaders?: Record<string, string>,
+    secret?: string,
+    options?: { blockPrivateNetwork?: boolean; geminiApiKey?: string; maxBytes?: number },
+): Promise<{ base64: string; mimeType: string }> {
+    const maxBytes = options?.maxBytes ?? MAX_IMAGE_BYTES;
+    const parsed = parseDataUrl(source);
+    if (parsed) {
+        if (parsed.bytes.byteLength === 0 || parsed.bytes.byteLength > maxBytes) {
+            throw new ForwarderError("图片大小超出限制或内容为空");
+        }
+        const sniffed = sniffImageMimeType(parsed.bytes);
+        const mimeType = parsed.mimeType.startsWith("image/")
+            ? (sniffed ?? parsed.mimeType)
+            : (sniffed ?? "");
+        if (!mimeType.startsWith("image/")) {
+            throw new ForwarderError("上游返回的图片格式不受支持");
+        }
+        return { base64: parsed.base64, mimeType };
+    }
+    const resolved = await resolveImageBytes(source, extraHeaders, secret, options);
+    return { base64: asBuffer(resolved.bytes).toString("base64"), mimeType: resolved.mimeType };
+}
+
+/**
+ * Downloads a generated image directly to uploadsDir via streaming temp file + atomic rename
+ * when uploadsDir is provided, or bounded in-memory buffer otherwise.
+ */
+export async function downloadImageAsset(
+    source: string,
+    extraHeaders?: Record<string, string>,
+    secret?: string,
+    options?: { blockPrivateNetwork?: boolean; geminiApiKey?: string; uploadsDir?: string; maxBytes?: number },
+): Promise<{ bytes?: Uint8Array; savedFile?: SavedUploadFile; mimeType: string }> {
+    if (!options?.uploadsDir || source.trimStart().toLowerCase().startsWith("data:")) {
+        return resolveImageBytes(source, extraHeaders, secret, options);
+    }
+    const maxBytes = options.maxBytes ?? MAX_IMAGE_BYTES;
+    const response = await fetchImageResponse(source, extraHeaders, secret, options);
+    const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    const streamed = await streamResponseToTempFile(response, options.uploadsDir, maxBytes);
+    if (streamed.exceeded) {
+        throw new ForwarderError("上游返回的图片大小超出限制");
+    }
+    if (streamed.totalBytes === 0) {
+        await fs.unlink(streamed.tmpPath).catch(() => undefined);
+        throw new ForwarderError("上游返回的图片大小异常");
+    }
+    const sniffed = sniffImageMimeType(streamed.headerBytes);
+    const resolvedMime = resolveValidatedImageMime(contentType, sniffed);
+    if (!resolvedMime.startsWith("image/")) {
+        await fs.unlink(streamed.tmpPath).catch(() => undefined);
+        throw new ForwarderError("上游返回的内容不是有效图片", `Unexpected content-type: ${contentType}`);
+    }
+    const meta = buildUploadMeta(resolvedMime);
+    const finalPath = path.join(options.uploadsDir, meta.filename);
+    try {
+        await fs.rename(streamed.tmpPath, finalPath);
+    } catch (error) {
+        await fs.unlink(streamed.tmpPath).catch(() => undefined);
+        throw error;
+    }
+    return { savedFile: meta, mimeType: meta.mimeType };
 }
 
 const GEMINI_SUPPORTED_ASPECT_RATIOS: ReadonlyArray<readonly [string, number]> = [
@@ -405,9 +646,13 @@ function computePixelSize(input: GenerateInput): string | undefined {
     return `${width}x${height}`;
 }
 
-export async function readResponsePayload(response: Response): Promise<unknown> {
-    const text = await response.text();
-    if (!text) return null;
+export async function readResponsePayload(
+    response: Response,
+    maxBytes = MAX_RESPONSE_PAYLOAD_BYTES,
+): Promise<unknown> {
+    const buf = await readResponseBytesBounded(response, maxBytes, "上游响应内容过大");
+    if (buf.byteLength === 0) return null;
+    const text = buf.toString("utf8");
     try {
         return JSON.parse(text);
     } catch {
@@ -416,7 +661,10 @@ export async function readResponsePayload(response: Response): Promise<unknown> 
 }
 
 /** Collects delta.content, delta.images, and terminal error from an OpenAI-compatible SSE stream. */
-export async function consumeChatSseStream(response: Response): Promise<{
+export async function consumeChatSseStream(
+    response: Response,
+    maxBytes = MAX_RESPONSE_PAYLOAD_BYTES,
+): Promise<{
     content: string;
     images: unknown[];
     error?: unknown;
@@ -428,6 +676,7 @@ export async function consumeChatSseStream(response: Response): Promise<{
     let content = "";
     const images: unknown[] = [];
     let streamError: unknown;
+    let totalBytes = 0;
 
     const processBlock = (block: string) => {
         for (const rawLine of block.split(/\r?\n/)) {
@@ -465,6 +714,10 @@ export async function consumeChatSseStream(response: Response): Promise<{
         for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+                throw new ForwarderError("上游流式响应内容过大", `SSE stream exceeded ${maxBytes} bytes`, response.status);
+            }
             buffer += decoder.decode(value, { stream: true });
             const parts = buffer.split(/\r?\n\r?\n/);
             buffer = parts.pop() ?? "";
@@ -479,7 +732,12 @@ export async function consumeChatSseStream(response: Response): Promise<{
     return { content, images, error: streamError };
 }
 
-async function forwardOpenAiImage(baseUrl: string, apiKey: string, input: GenerateInput): Promise<ForwardResult> {
+async function forwardOpenAiImage(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateInput,
+    options?: ForwardMediaOptions,
+): Promise<ForwardResult> {
     const base = normalizeBaseUrl(baseUrl);
     const v1Root = /\/v1$/i.test(base) ? base : `${base}/v1`;
     const authHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
@@ -501,7 +759,7 @@ async function forwardOpenAiImage(baseUrl: string, apiKey: string, input: Genera
         for (let i = 0; i < refs.length; i++) {
             const img = await resolveImageBytes(refs[i], undefined, apiKey, { blockPrivateNetwork: true });
             const ext = img.mimeType.split("/")[1] || "png";
-            form.append(fieldName, new Blob([Buffer.from(img.bytes)], { type: img.mimeType }), `ref-${i}.${ext}`);
+            form.append(fieldName, new Blob([asBlobPart(img.bytes)], { type: img.mimeType }), `ref-${i}.${ext}`);
         }
         response = await fetch(`${v1Root}/images/edits`, {
             method: "POST",
@@ -575,7 +833,12 @@ async function forwardOpenAiImage(baseUrl: string, apiKey: string, input: Genera
     if (typeof first === "string") {
         const resolvedUrl = first.startsWith("data:") ? first : new URL(first, `${base}/`).href;
         const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
-        const resolved = await resolveImageBytes(resolvedUrl, sameOrigin && apiKey ? authHeaders : undefined, apiKey);
+        const resolved = await downloadImageAsset(
+            resolvedUrl,
+            sameOrigin && apiKey ? authHeaders : undefined,
+            apiKey,
+            options,
+        );
         return { ...resolved, upstreamStatus: response.status };
     }
     if (first && typeof first === "object") {
@@ -592,24 +855,34 @@ async function forwardOpenAiImage(baseUrl: string, apiKey: string, input: Genera
         if (typeof first.url === "string" && first.url) {
             const resolvedUrl = first.url.startsWith("data:") ? first.url : new URL(first.url, `${base}/`).href;
             const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
-            const resolved = await resolveImageBytes(resolvedUrl, sameOrigin && apiKey ? authHeaders : undefined, apiKey);
+            const resolved = await downloadImageAsset(
+                resolvedUrl,
+                sameOrigin && apiKey ? authHeaders : undefined,
+                apiKey,
+                options,
+            );
             return { ...resolved, upstreamStatus: response.status };
         }
     }
     throw new ForwarderError("上游服务未返回有效图片数据", "Missing b64_json/url in OpenAI response", response.status);
 }
 
-async function forwardGeminiImage(baseUrl: string, apiKey: string, input: GenerateInput): Promise<ForwardResult> {
+async function forwardGeminiImage(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateInput,
+    options?: ForwardMediaOptions,
+): Promise<ForwardResult> {
     const base = normalizeBaseUrl(baseUrl);
     const v1betaRoot = `${base.replace(/\/v1(?:beta)?$/i, "")}/v1beta`;
     const refs = input.sourceImages ?? input.referenceImages ?? [];
     const parts: Array<Record<string, unknown>> = [{ text: input.prompt }];
     for (const ref of refs) {
-        const resolved = await resolveImageBytes(ref, undefined, apiKey, { blockPrivateNetwork: true });
+        const resolved = await resolveImageBase64(ref, undefined, apiKey, { blockPrivateNetwork: true });
         parts.push({
             inlineData: {
                 mimeType: resolved.mimeType,
-                data: Buffer.from(resolved.bytes).toString("base64"),
+                data: resolved.base64,
             },
         });
     }
@@ -684,11 +957,14 @@ async function forwardGeminiImage(baseUrl: string, apiKey: string, input: Genera
                     : new URL(part.fileData.fileUri, `${base}/`).href;
                 const sameOrigin = !resolvedUri.startsWith("data:") && new URL(resolvedUri).origin === new URL(base).origin;
                 const useGeminiAuth = Boolean(apiKey) && (sameOrigin || isOfficialGoogleHost(resolvedUri));
-                const resolved = await resolveImageBytes(
+                const resolved = await downloadImageAsset(
                     resolvedUri,
                     undefined,
                     apiKey,
-                    useGeminiAuth ? { geminiApiKey: apiKey } : undefined,
+                    {
+                        ...(options ?? {}),
+                        ...(useGeminiAuth ? { geminiApiKey: apiKey } : {}),
+                    },
                 );
                 return { ...resolved, upstreamStatus: response.status };
             }
@@ -698,7 +974,12 @@ async function forwardGeminiImage(baseUrl: string, apiKey: string, input: Genera
     throw new ForwarderError("Gemini 服务未返回图片结果", "No inlineData in Gemini candidates", response.status);
 }
 
-async function forwardTuhuiUpstream(baseUrl: string, apiKey: string, input: GenerateInput): Promise<ForwardResult> {
+async function forwardTuhuiUpstream(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateInput,
+    options?: ForwardMediaOptions,
+): Promise<ForwardResult> {
     const base = normalizeBaseUrl(baseUrl);
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
@@ -797,10 +1078,11 @@ async function forwardTuhuiUpstream(baseUrl: string, apiKey: string, input: Gene
                 ? state.imageUrl
                 : new URL(state.imageUrl, `${base}/`).href;
             const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
-            const downloaded = await resolveImageBytes(
+            const downloaded = await downloadImageAsset(
                 resolvedUrl,
                 sameOrigin && apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
                 apiKey,
+                options,
             );
             return { ...downloaded, upstreamStatus: statusResp.status };
         }
@@ -897,7 +1179,12 @@ function extractChatImageCandidate(payload: unknown): { source?: string; b64?: s
     return null;
 }
 
-async function forwardOpenAiChat(baseUrl: string, apiKey: string, input: GenerateInput): Promise<ForwardResult> {
+async function forwardOpenAiChat(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateInput,
+    options?: ForwardMediaOptions,
+): Promise<ForwardResult> {
     const base = normalizeBaseUrl(baseUrl);
     const v1Root = /\/v1$/i.test(base) ? base : `${base}/v1`;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -1003,10 +1290,11 @@ async function forwardOpenAiChat(baseUrl: string, apiKey: string, input: Generat
             ? candidate.source
             : new URL(candidate.source, `${base}/`).href;
         const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
-        const resolved = await resolveImageBytes(
+        const resolved = await downloadImageAsset(
             resolvedUrl,
             sameOrigin && apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
             apiKey,
+            options,
         );
         return { ...resolved, upstreamStatus: response.status };
     }
@@ -1018,18 +1306,19 @@ export async function forwardImageGeneration(
     baseUrl: string,
     apiKey: string,
     input: GenerateInput,
+    options?: ForwardMediaOptions,
 ): Promise<ForwardResult> {
     if (protocol === "openai-image") {
-        return forwardOpenAiImage(baseUrl, apiKey, input);
+        return forwardOpenAiImage(baseUrl, apiKey, input, options);
     }
     if (protocol === "openai-chat") {
-        return forwardOpenAiChat(baseUrl, apiKey, input);
+        return forwardOpenAiChat(baseUrl, apiKey, input, options);
     }
     if (protocol === "gemini-image") {
-        return forwardGeminiImage(baseUrl, apiKey, input);
+        return forwardGeminiImage(baseUrl, apiKey, input, options);
     }
     if (protocol === "tuhui-upstream") {
-        return forwardTuhuiUpstream(baseUrl, apiKey, input);
+        return forwardTuhuiUpstream(baseUrl, apiKey, input, options);
     }
     throw new ForwarderError("不支持的生图上游协议类型");
 }
@@ -1039,8 +1328,9 @@ export async function forwardVideoGeneration(
     baseUrl: string,
     apiKey: string,
     input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
 ): Promise<VideoForwardResult> {
-    return forwardVideoByProtocol(protocol, baseUrl, apiKey, input);
+    return forwardVideoByProtocol(protocol, baseUrl, apiKey, input, options);
 }
 
 function extractOpenAiModelIds(payload: unknown): string[] {

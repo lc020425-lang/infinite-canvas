@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { AdminApiError, clearCompletedLogs, fetchLogs, formatDateTime, formatDurationMs, normalizeLogStatus, resolvePreviewUrl, type AdminCategory, type AdminLogItem } from "./api";
 import { RefreshIcon, SearchIcon, TrashIcon, XIcon } from "./icons";
+import { useVisibleInterval } from "./use-visible-interval";
 
 type LogsViewProps = {
     refreshKey: number;
@@ -72,6 +73,7 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
     const [selectedLogFallback, setSelectedLogFallback] = useState<AdminLogItem | null>(null);
     const [brokenMediaUrls, setBrokenMediaUrls] = useState<Set<string>>(() => new Set());
     const loadSeqRef = useRef(0);
+    const loadAbortRef = useRef<AbortController | null>(null);
 
     const markMediaBroken = useCallback((url: string) => {
         setBrokenMediaUrls((prev) => {
@@ -84,18 +86,26 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
 
     const load = useCallback(
         async (silent = false, overridePage?: number) => {
+            // A background tick never stacks on top of a request that is still in flight.
+            if (silent && loadAbortRef.current) return;
+            loadAbortRef.current?.abort();
+            const controller = new AbortController();
+            loadAbortRef.current = controller;
             const seq = ++loadSeqRef.current;
             const targetPage = overridePage ?? page;
             if (!silent) setLoading(true);
             setError("");
             try {
-                const res = await fetchLogs({
-                    kind: kindFilter,
-                    status: statusFilter,
-                    q: searchQuery,
-                    page: targetPage,
-                    pageSize: PAGE_SIZE,
-                });
+                const res = await fetchLogs(
+                    {
+                        kind: kindFilter,
+                        status: statusFilter,
+                        q: searchQuery,
+                        page: targetPage,
+                        pageSize: PAGE_SIZE,
+                    },
+                    controller.signal,
+                );
                 if (seq !== loadSeqRef.current) return;
                 const maxPage = Math.max(1, Math.ceil(res.total / PAGE_SIZE));
                 if (targetPage > maxPage) {
@@ -105,13 +115,14 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
                 setItems(res.items);
                 setTotal(res.total);
             } catch (cause) {
-                if (seq !== loadSeqRef.current) return;
+                if (controller.signal.aborted || seq !== loadSeqRef.current) return;
                 if (cause instanceof AdminApiError && (cause.status === 401 || cause.status === 403)) {
                     onUnauthorized();
                     return;
                 }
                 setError(cause instanceof Error ? cause.message : "加载生成日志失败");
             } finally {
+                if (loadAbortRef.current === controller) loadAbortRef.current = null;
                 if (seq === loadSeqRef.current && !silent) setLoading(false);
             }
         },
@@ -122,13 +133,9 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
         void load();
     }, [load, refreshKey]);
 
-    useEffect(() => {
-        if (!autoRefresh) return;
-        const timer = window.setInterval(() => {
-            void load(true);
-        }, 5000);
-        return () => window.clearInterval(timer);
-    }, [autoRefresh, load]);
+    useEffect(() => () => loadAbortRef.current?.abort(), []);
+
+    useVisibleInterval(() => void load(true), 5000, autoRefresh);
 
     function handleSearchSubmit(event: FormEvent) {
         event.preventDefault();

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { SelectMenu, type SelectMenuOption } from "./SelectMenu";
 import { AdminApiError, createUser, deleteUser, fetchUsers, formatDateTime, updateUser, type AdminUser } from "./api";
 import { EditIcon, EyeIcon, EyeOffIcon, PlusIcon, RefreshIcon, TrashIcon, XIcon } from "./icons";
@@ -44,22 +44,34 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
         [onUnauthorized],
     );
 
+    const loadAbortRef = useRef<AbortController | null>(null);
+
     const load = useCallback(async () => {
+        loadAbortRef.current?.abort();
+        const controller = new AbortController();
+        loadAbortRef.current = controller;
         setLoading(true);
         setError("");
         try {
-            const res = await fetchUsers();
+            const res = await fetchUsers(controller.signal);
+            if (controller.signal.aborted) return;
             setUsers(res.users);
         } catch (cause) {
+            if (controller.signal.aborted) return;
             if (!handleAuthError(cause)) setError(cause instanceof Error ? cause.message : "加载账户列表失败");
         } finally {
-            setLoading(false);
+            if (loadAbortRef.current === controller) {
+                loadAbortRef.current = null;
+                setLoading(false);
+            }
         }
     }, [handleAuthError]);
 
     useEffect(() => {
         void load();
     }, [load, refreshKey]);
+
+    useEffect(() => () => loadAbortRef.current?.abort(), []);
 
     function openCreateModal() {
         setEditingUser(null);

@@ -72,7 +72,7 @@ import {
     isAudioFile,
     resetInterruptedGeneration,
 } from "@workbench/lib/canvas/canvas-generation-helpers";
-import { getNodeDefinition, useNodeRegistryVersion } from "@workbench/lib/canvas/node-registry";
+import { getNodeDefinition, getNodePluginId, useNodeRegistryVersion } from "@workbench/lib/canvas/node-registry";
 import { registerBuiltinNodes } from "@workbench/components/canvas/nodes/builtin-nodes";
 import { CanvasRefreshShell } from "@workbench/components/canvas/canvas-refresh-shell";
 import { ConnectionCreateMenu, NodeCreateMenu, type PendingConnectionCreate } from "@workbench/components/canvas/canvas-create-menus";
@@ -162,7 +162,8 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         movedIds: new Set(),
     });
 
-    const currentProject = useCanvasStore((state) => state.projects.find((project) => project.id === projectId));
+    const currentProjectTitle = useCanvasStore((state) => state.projects.find((item) => item.id === projectId)?.title) ?? project.title;
+    const backgroundMode = useCanvasStore((state) => state.projects.find((item) => item.id === projectId)?.backgroundMode) ?? project.backgroundMode;
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
     const { nodes, connections, viewport } = snapshot;
@@ -173,6 +174,10 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     const setViewport = useCallback((value: SetStateAction<ViewportTransform>) => {
         void executeCommand(canvasViewport, typeof value === "function" ? value(session.getSnapshot().viewport) : value, commandOptions).catch((error) => { if (!session.signal.aborted) void toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error); });
     }, [commandOptions, session]);
+    const handleViewportChange = useCallback((next: ViewportTransform) => {
+        setViewport(next);
+        setContextMenu(null);
+    }, [setViewport]);
     const [size, setSize] = useState({ width: 1200, height: 720 });
     const selectedNodeIds = useMemo(() => new Set(snapshot.selection.nodeIds), [snapshot.selection.nodeIds]);
     const selectedConnectionId = snapshot.selection.connectionId;
@@ -529,7 +534,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     }, [nodes, connections, referencePickerNodeId]);
     useAgentBridge({
         session,
-        title: currentProject?.title ?? project.title,
+        title: currentProjectTitle,
         setContextMenu,
     });
 
@@ -1099,11 +1104,8 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                     containerRef={containerRef}
                     viewport={viewport}
                     tool={canvasTool}
-                    backgroundMode={currentProject!.backgroundMode}
-                    onViewportChange={(next) => {
-                        setViewport(next);
-                        setContextMenu(null);
-                    }}
+                    backgroundMode={backgroundMode}
+                    onViewportChange={handleViewportChange}
                     onCanvasMouseDown={(event) => {
                         if (!referencePickerNodeId) handleCanvasMouseDown(event);
                     }}
@@ -1139,35 +1141,39 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                         {connectingParams ? <ActiveConnectionPath node={nodeById.get(connectingParams.nodeId)} handle={connectingParams} mouseWorld={mouseWorld} target={connectionTargetNodeId ? nodeById.get(connectionTargetNodeId) : undefined} /> : null}
                     </svg>
 
-                    {visibleNodes.map((node) => (
-                        <CanvasNode
-                            key={node.id}
-                            data={node}
-                            scale={viewport.k}
-                            isSelected={selectedNodeIds.has(node.id)}
-                            isRelated={relatedHighlight.nodeIds.has(node.id)}
-                            isFocusRelated={activeNodeId === node.id}
-                            isConnectionTarget={connectionTargetNodeId === node.id}
-                            isConnecting={Boolean(connectingParams)}
-                            referenceSelectionState={!referenceConnectedNodeIds ? undefined : node.id === referencePickerNodeId ? "target" : referenceConnectedNodeIds.has(node.id) || !isCanvasReferenceNode(node, nodes) ? "disabled" : "available"}
-                            showPanel={!fullscreenNode && !isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel}
-                            isGroupDropTarget={dropTargetGroupId === node.id}
-                            pluginHost={pluginHost}
-                            registryVersion={nodeRegistryVersion}
-                            renderPanel={dialogNodeId === node.id ? renderPluginPanel : undefined}
-                            onMouseDown={handleNodeMouseDown}
-                            onSelectCapture={handleNodeSelectCapture}
-                            onHoverStart={handleNodeHoverStart}
-                            onHoverEnd={handleNodeHoverEnd}
-                            onConnectStart={handleConnectStart}
-                            onResizeStart={handleNodeResizeStart}
-                            onResize={handleNodeResize}
-                            onResizeEnd={handleNodeResizeEnd}
-                            onTitleChange={handleNodeTitleChange}
-                            onSelectReference={referenceConnectedNodeIds ? selectNodeReference : undefined}
-                            onContextMenu={handleNodeContextMenu}
-                        />
-                    ))}
+                    {visibleNodes.map((node) => {
+                        const showPanel = !fullscreenNode && !isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel;
+                        const needsReactiveScale = showPanel || getNodePluginId(node.type) !== "builtin";
+                        return (
+                            <CanvasNode
+                                key={node.id}
+                                data={node}
+                                scale={needsReactiveScale ? viewport.k : 1}
+                                isSelected={selectedNodeIds.has(node.id)}
+                                isRelated={relatedHighlight.nodeIds.has(node.id)}
+                                isFocusRelated={activeNodeId === node.id}
+                                isConnectionTarget={connectionTargetNodeId === node.id}
+                                isConnecting={Boolean(connectingParams)}
+                                referenceSelectionState={!referenceConnectedNodeIds ? undefined : node.id === referencePickerNodeId ? "target" : referenceConnectedNodeIds.has(node.id) || !isCanvasReferenceNode(node, nodes) ? "disabled" : "available"}
+                                showPanel={showPanel}
+                                isGroupDropTarget={dropTargetGroupId === node.id}
+                                pluginHost={pluginHost}
+                                registryVersion={nodeRegistryVersion}
+                                renderPanel={dialogNodeId === node.id ? renderPluginPanel : undefined}
+                                onMouseDown={handleNodeMouseDown}
+                                onSelectCapture={handleNodeSelectCapture}
+                                onHoverStart={handleNodeHoverStart}
+                                onHoverEnd={handleNodeHoverEnd}
+                                onConnectStart={handleConnectStart}
+                                onResizeStart={handleNodeResizeStart}
+                                onResize={handleNodeResize}
+                                onResizeEnd={handleNodeResizeEnd}
+                                onTitleChange={handleNodeTitleChange}
+                                onSelectReference={referenceConnectedNodeIds ? selectNodeReference : undefined}
+                                onContextMenu={handleNodeContextMenu}
+                            />
+                        );
+                    })}
 
                     {selectionBox ? (
                         <svg

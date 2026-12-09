@@ -2,11 +2,11 @@ import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { Input } from "@infinite-canvas/plugin-sdk/ui/input";
 import { Textarea } from "@infinite-canvas/plugin-sdk/ui/textarea";
 import { LoaderCircle } from "lucide-react";
-import { useEffect, useId, useState, useSyncExternalStore } from "react";
+import { useId, useState } from "react";
 import { toast } from "sonner";
 import { MediaPlayer } from "@workbench/components/media-player";
+import { useImagePreview } from "@workbench/components/image-thumbnail";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
-import { getImagePreviewRevision, loadImagePreview, previewUrlFor, subscribeImagePreviews } from "@workbench/services/image-storage";
 import { flushAssetWrites, useAssetStore, type Asset } from "@workbench/stores/use-asset-store";
 import { AssetDialog } from "./asset-dialog";
 
@@ -19,12 +19,8 @@ export function AssetEditor({ asset, trigger, onClosed }: { asset: Asset; trigge
     const [error, setError] = useState("");
     const [failedPreview, setFailedPreview] = useState<string>();
     const updateAsset = useAssetStore((state) => state.updateAsset);
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
-    const image = asset.kind === "image" ? asset : null;
-    useEffect(() => {
-        if (image) void loadImagePreview(image.data.storageKey);
-    }, [image, image?.data.storageKey]);
-    const preview = asset.kind === "image" ? asset.coverUrl || previewUrlFor(asset.data.storageKey) : undefined;
+    const cachedPreview = useImagePreview(asset.kind === "image" && !asset.coverUrl ? asset.data.storageKey : undefined);
+    const preview = asset.kind === "image" ? asset.coverUrl || cachedPreview : undefined;
 
     const save = async () => {
         const nextTitle = title.trim();
@@ -65,7 +61,7 @@ export function AssetEditor({ asset, trigger, onClosed }: { asset: Asset; trigge
             </div> : <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg border border-stone-200 bg-stone-950 dark:border-stone-800">
                 {asset.kind === "image" ? (
                     preview && preview !== failedPreview
-                        ? <img src={preview} alt="" onError={() => setFailedPreview(preview)} className="mx-auto block max-h-full max-w-full object-contain" />
+                        ? <img src={preview} alt="" decoding="async" onError={() => setFailedPreview(preview)} className="mx-auto block max-h-full max-w-full object-contain" />
                         : <div className="grid min-h-40 place-items-center text-sm text-stone-400">暂无预览</div>
                 ) : asset.kind === "video" ? (
                     <MediaPlayer key={asset.id} source={{ kind: "video", storageKey: asset.data.storageKey, url: asset.data.url }} className="max-h-full w-full" />

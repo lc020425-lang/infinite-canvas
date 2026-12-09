@@ -10,6 +10,7 @@ import { gatewayGroup, gatewayId, gatewayMember } from "@workbench/services/tuhu
 import { hasToolCall, type ModelMessage } from "ai";
 import type { TextAgentResult } from "@workbench/services/api/text-agent";
 import { formatTextAgentError } from "@workbench/services/api/text-agent-errors";
+import { sanitizeMessagesForPersistence } from "@workbench/services/api/text-agent-tool-images";
 import type { ReferenceImage } from "@workbench/types/image";
 import { agentTitle, deleteAgentThread, readAgentThreads, saveAgentThread, type CreateAgentItem, type CreateAgentThread } from "@workbench/services/create/agent-logs";
 import { createAgentSystemPrompt, createCreateAgentTools } from "./create-agent-tools";
@@ -157,6 +158,13 @@ export function useCreateAgent({ config, openConfigDialog }: {
         const toolItemIds = new Map<string, string>();
         let assistantId = "";
         let pendingReasoning = "";
+        let stepItemsReady = false;
+        let stepMessagesReady = false;
+        const persistStep = () => {
+            stepItemsReady = false;
+            stepMessagesReady = false;
+            commit(latest, true);
+        };
         try {
             const requestConfig = resolveModelRequestConfig(liveConfig, liveConfig.textModel);
             requestConfig.reasoningEffort = requestConfig.agentSettings?.reasoningEffort ?? liveConfig.reasoningEffort;
@@ -173,7 +181,7 @@ export function useCreateAgent({ config, openConfigDialog }: {
                 onAgentContextCompacted: (compactedMessages, usage) => {
                     latest = {
                         ...latest,
-                        messages: compactedMessages.slice(1),
+                        messages: sanitizeMessagesForPersistence(compactedMessages.slice(1)),
                         contextTokens: undefined,
                         updatedAt: Date.now(),
                         items: [...latest.items, { id: nanoid(), role: "notice", text: "已压缩较早的对话，保留最近两轮原文。", usage: usageOf(usage), createdAt: Date.now() }],
@@ -186,6 +194,7 @@ export function useCreateAgent({ config, openConfigDialog }: {
                 },
                 onAgentEvent: (event) => {
                     if (event.type === "start-step") {
+                        if (stepItemsReady || stepMessagesReady) persistStep();
                         assistantId = nanoid();
                         const reasoning = pendingReasoning || undefined;
                         pendingReasoning = "";
@@ -200,7 +209,6 @@ export function useCreateAgent({ config, openConfigDialog }: {
                         const draft = event.toolName === "generate_image" || event.toolName === "generate_video" || event.toolName === "generate_audio";
                         toolItemIds.set(event.toolCallId, id);
                         update([...latest.items, { id, role: "tool", toolName: event.toolName, input: event.input, status: "running", createdAt: Date.now(), references: draft ? options.references : undefined }]);
-                        commit(latest, true);
                     } else if (event.type === "tool-result") {
                         const id = toolItemIds.get(event.toolCallId);
                         if (!id) return;
@@ -208,12 +216,10 @@ export function useCreateAgent({ config, openConfigDialog }: {
                         const failed = Boolean(output && output.ok === false);
                         const waiting = output?.status === "awaiting_confirmation";
                         update(latest.items.map((item) => item.id === id && item.role === "tool" ? { ...item, status: failed ? "failed" : waiting ? "waiting" : "done", output: safeOutput(event.output) } : item));
-                        commit(latest, true);
                     } else if (event.type === "tool-error") {
                         const id = toolItemIds.get(event.toolCallId);
                         if (!id) return;
                         update(latest.items.map((item) => item.id === id && item.role === "tool" ? { ...item, status: "failed", output: "工具没有完成，请稍后重试。" } : item));
-                        commit(latest, true);
                     } else if (event.type === "finish-step") {
                         const usage = usageOf(event.usage);
                         latest = {
@@ -221,14 +227,19 @@ export function useCreateAgent({ config, openConfigDialog }: {
                             contextTokens: event.usage.inputTokens !== undefined && event.usage.outputTokens !== undefined ? event.usage.inputTokens + event.usage.outputTokens : latest.contextTokens,
                         };
                         update(latest.items.map((item) => item.id === assistantId && item.role === "assistant" ? { ...item, status: "done", usage } : item));
-                        commit(latest, true);
+                        stepItemsReady = true;
+                        if (stepMessagesReady) persistStep();
                     }
                 },
                 onAgentStepEnd: (step) => {
-                    latest = { ...latest, messages: [...latest.messages, ...step.response.messages], updatedAt: Date.now() };
-                    commit(latest, true);
+                    const persisted = sanitizeMessagesForPersistence(step.response.messages);
+                    latest = { ...latest, messages: [...latest.messages, ...persisted], updatedAt: Date.now() };
+                    commit(latest, false);
+                    stepMessagesReady = true;
+                    if (stepItemsReady) persistStep();
                 },
             });
+            if (stepItemsReady || stepMessagesReady) persistStep();
             if (typeof result === "string" || !result.messages) throw new Error("TEXT_TOOLS_UNSUPPORTED");
             signal.throwIfAborted();
             const lastUser = latest.items.findLastIndex((item) => item.role === "user");

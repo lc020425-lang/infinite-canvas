@@ -6,7 +6,7 @@ import { Check, CircleX, CodeXml, Download, Pencil, Plus, RotateCcw, Search, Tra
 import { saveAs } from "file-saver";
 import { nanoid } from "nanoid";
 import { Dialog, DropdownMenu } from "radix-ui";
-import { useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { defaultCallScriptId } from "@workbench/lib/model-utils";
@@ -18,12 +18,13 @@ import { callScriptsReady, listCallScripts, useCallScriptStore } from "@workbenc
 const isProtectedCallScript = (id: string) => protectedBuiltinCallScriptIds.has(id) || id === "tuhui-image" || id === "tuhui-video";
 import { useConfigStore } from "@workbench/stores/use-config-store";
 import { modelCapabilities, type CallScript, type ModelCapability } from "@infinite-canvas/shared/models";
-import { ModelScriptEditor } from "./model-script-editor";
 import { ChannelSegments } from "./channel-segments";
 import { ChannelRemoveConfirmation } from "./channel-remove-confirmation";
 import { ListEmpty } from "@workbench/components/ui/list-empty";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import styles from "./app-config-modal.module.css";
+
+const LazyModelScriptEditor = lazy(() => import("./model-script-editor").then((mod) => ({ default: mod.ModelScriptEditor })));
 
 export function ModelCallSelectModal({ model, trigger, onSelect, onClose }: { model: ChannelModel; trigger: HTMLButtonElement; onSelect: (model: ChannelModel) => void; onClose: () => void }) {
     const saved = useCallScriptStore((state) => state.scripts);
@@ -211,13 +212,13 @@ export function ModelCallSelectModal({ model, trigger, onSelect, onClose }: { mo
                             </div>
                         </div>
                         <footer className="mt-3 flex justify-end"><Dialog.Close asChild><Button type="button" variant="outline" aria-label="取消">取 消</Button></Dialog.Close></footer>
-                        {editing && panel && <ModelScriptEditor value={editing} modelName={model.name} container={panel} onSave={(script) => {
+                        {editing && panel && <Suspense fallback={null}><LazyModelScriptEditor value={editing} modelName={model.name} container={panel} onSave={(script) => {
                             setEditing(null);
                             setCategory(builtinCallScripts.some((item) => item.id === script.id) ? "builtin" : "custom");
                             setCapability(script.capability);
                             setSearch("");
                             toast.success("脚本已保存，可在列表中选择使用", workbenchMessageOptions.success);
-                        }} onClose={() => setEditing(null)} />}
+                        }} onClose={() => setEditing(null)} /></Suspense>}
                     </Dialog.Content>
                 </Dialog.Overlay>
             </Dialog.Portal>

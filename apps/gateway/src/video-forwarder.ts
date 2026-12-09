@@ -1,18 +1,27 @@
-import { normalizeBaseUrl } from "./store.ts";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { buildUploadMeta, normalizeBaseUrl } from "./store.ts";
 import {
     ForwarderError,
+    asBlobPart,
     consumeChatSseStream,
     extractUpstreamError,
     fetchGeminiWithFallback,
     isOfficialGoogleHost,
     parseDataUrl,
+    readResponseBytesBounded,
     readResponsePayload,
+    resolveImageBase64,
     resolveImageBytes,
     sanitizeSecret,
+    streamResponseToTempFile,
+    stripDataUrl,
+    type ForwardMediaOptions,
+    type SavedUploadFile,
 } from "./forwarder.ts";
 import type { ChannelProtocol, GenerateVideoInput } from "./types.ts";
 
-const MAX_VIDEO_BYTES = 128 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 128 * 1024 * 1024;
 const FLOW2API_VIDEO_TIMEOUT_MS = 15 * 60 * 1000;
 const VIDEO_SUBMIT_TIMEOUT_MS = 120_000;
 const VIDEO_POLL_INTERVAL_MS = 2500;
@@ -20,6 +29,7 @@ const VIDEO_POLL_TIMEOUT_MS = 10 * 60 * 1000;
 
 export type VideoForwardResult = {
     bytes?: Uint8Array;
+    savedFile?: SavedUploadFile;
     mimeType: string;
     externalUrl?: string;
     upstreamStatus: number;
@@ -48,14 +58,19 @@ function resolveVideoRoot(baseUrl: string, suffix: string): string {
     return base.replace(/\/v1$/i, "") + suffix;
 }
 
-async function downloadVideoAsset(
+export async function downloadVideoAsset(
     urlStr: string,
     extraHeaders?: Record<string, string>,
     secret?: string,
-    options?: { geminiApiKey?: string },
-): Promise<{ bytes?: Uint8Array; mimeType: string; externalUrl?: string }> {
+    options?: { geminiApiKey?: string; uploadsDir?: string; maxBytes?: number; errorPrefix?: string },
+): Promise<{ bytes?: Uint8Array; savedFile?: SavedUploadFile; mimeType: string; externalUrl?: string }> {
+    const maxBytes = options?.maxBytes ?? MAX_VIDEO_BYTES;
+    const errorPrefix = options?.errorPrefix ?? "下载生成视频失败";
     const parsedData = parseDataUrl(urlStr);
     if (parsedData) {
+        if (parsedData.bytes.byteLength === 0) {
+            throw new ForwarderError("上游返回的视频文件为空");
+        }
         return { bytes: parsedData.bytes, mimeType: parsedData.mimeType || "video/mp4" };
     }
     let url: URL;
@@ -80,7 +95,7 @@ async function downloadVideoAsset(
             });
         if (!res.ok) {
             await res.body?.cancel().catch(() => undefined);
-            throw new ForwarderError(`下载生成视频失败（HTTP ${res.status}）`, undefined, res.status);
+            throw new ForwarderError(`${errorPrefix}（HTTP ${res.status}）`, undefined, res.status);
         }
         const contentLength = Number(res.headers.get("content-length") ?? "0");
         const rawMime = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
@@ -89,21 +104,45 @@ async function downloadVideoAsset(
             throw new ForwarderError("上游返回的内容不是有效视频文件", `Unexpected content-type: ${rawMime}`);
         }
         const mimeType = rawMime.startsWith("video/") ? rawMime : "video/mp4";
-        if (contentLength > MAX_VIDEO_BYTES) {
+        if (Number.isFinite(contentLength) && contentLength > maxBytes) {
             await res.body?.cancel().catch(() => undefined);
             return { mimeType, externalUrl: url.href };
         }
-        const buf = new Uint8Array(await res.arrayBuffer());
+        if (options?.uploadsDir) {
+            const streamed = await streamResponseToTempFile(res, options.uploadsDir, maxBytes);
+            if (streamed.exceeded) {
+                return { mimeType, externalUrl: url.href };
+            }
+            if (streamed.totalBytes === 0) {
+                await fs.unlink(streamed.tmpPath).catch(() => undefined);
+                throw new ForwarderError("上游返回的视频文件为空");
+            }
+            const meta = buildUploadMeta(mimeType);
+            const finalPath = path.join(options.uploadsDir, meta.filename);
+            try {
+                await fs.rename(streamed.tmpPath, finalPath);
+            } catch (renameError) {
+                await fs.unlink(streamed.tmpPath).catch(() => undefined);
+                throw renameError;
+            }
+            return { savedFile: meta, mimeType: meta.mimeType };
+        }
+        let buf: Buffer;
+        try {
+            buf = await readResponseBytesBounded(res, maxBytes, "__VIDEO_EXCEEDED__");
+        } catch (err) {
+            if (err instanceof ForwarderError && err.publicMessage === "__VIDEO_EXCEEDED__") {
+                return { mimeType, externalUrl: url.href };
+            }
+            throw err;
+        }
         if (buf.byteLength === 0) {
             throw new ForwarderError("上游返回的视频文件为空");
-        }
-        if (buf.byteLength > MAX_VIDEO_BYTES) {
-            return { mimeType, externalUrl: url.href };
         }
         return { bytes: buf, mimeType };
     } catch (error) {
         if (error instanceof ForwarderError) throw error;
-        throw new ForwarderError("下载生成视频失败", sanitizeSecret(String(error), secret));
+        throw new ForwarderError(errorPrefix, sanitizeSecret(String(error), secret));
     }
 }
 
@@ -149,7 +188,12 @@ function extractVideoUrlFromChatText(text: string): string | null {
 }
 
 /** 1. flow2api-video: POST /v1/chat/completions with stream:true SSE keep-alives */
-async function forwardFlow2ApiVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+async function forwardFlow2ApiVideo(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
+): Promise<VideoForwardResult> {
     const base = normalizeBaseUrl(baseUrl);
     const v1Root = /\/v1$/i.test(base) ? base : `${base}/v1`;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -226,12 +270,18 @@ async function forwardFlow2ApiVideo(baseUrl: string, apiKey: string, input: Gene
         resolvedUrl,
         sameOrigin && apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
         apiKey,
+        options,
     );
     return { ...downloaded, upstreamStatus: response.status };
 }
 
 /** 2. openai-video: POST /v1/videos -> GET /v1/videos/{id} (+ /{id}/content) */
-async function forwardOpenAiVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+async function forwardOpenAiVideo(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
+): Promise<VideoForwardResult> {
     const base = normalizeBaseUrl(baseUrl);
     const v1Root = /\/v1$/i.test(base) ? base : `${base}/v1`;
     const authHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
@@ -250,7 +300,7 @@ async function forwardOpenAiVideo(baseUrl: string, apiKey: string, input: Genera
     const images = input.images ?? [];
     for (let i = 0; i < images.length; i++) {
         const img = await resolveImageBytes(images[i], undefined, apiKey, { blockPrivateNetwork: true });
-        const blob = new Blob([Buffer.from(img.bytes)], { type: img.mimeType });
+        const blob = new Blob([asBlobPart(img.bytes)], { type: img.mimeType });
         if (images.length === 1 && input.mode !== "reference") {
             form.append("input_reference", blob, "reference.png");
         } else {
@@ -312,12 +362,17 @@ async function forwardOpenAiVideo(baseUrl: string, apiKey: string, input: Genera
 
     const resolvedUrl = done.url!.startsWith("data:") ? done.url! : new URL(done.url!, `${base}/`).href;
     const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
-    const downloaded = await downloadVideoAsset(resolvedUrl, sameOrigin ? authHeaders : undefined, apiKey);
+    const downloaded = await downloadVideoAsset(resolvedUrl, sameOrigin ? authHeaders : undefined, apiKey, options);
     return { ...downloaded, upstreamStatus: 200 };
 }
 
 /** 3. grok-video: POST /v1/videos/generations -> GET /v1/videos/{request_id} */
-async function forwardGrokVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+async function forwardGrokVideo(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
+): Promise<VideoForwardResult> {
     const root = resolveVideoRoot(baseUrl, "/v1/videos");
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
@@ -380,7 +435,7 @@ async function forwardGrokVideo(baseUrl: string, apiKey: string, input: Generate
         },
     );
 
-    const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey);
+    const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey, options);
     return { ...downloaded, upstreamStatus: 200 };
 }
 
@@ -491,7 +546,7 @@ async function uploadGeminiFile(
             "X-Goog-Upload-Offset": "0",
             "X-Goog-Upload-Command": "upload, finalize",
         },
-        body: new Uint8Array(bytes),
+        body: asBlobPart(bytes),
         signal: AbortSignal.timeout(120_000),
     }).catch((err: unknown) => {
         throw new ForwarderError("传输 Gemini 参考素材失败", sanitizeSecret(String(err), apiKey));
@@ -550,7 +605,12 @@ async function uploadGeminiFile(
     };
 }
 
-async function forwardGeminiOmniVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+async function forwardGeminiOmniVideo(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
+): Promise<VideoForwardResult> {
     const base = normalizeBaseUrl(baseUrl);
     const apiOrigin = base.replace(/\/v1(?:beta)?$/i, "");
     const v1betaRoot = `${apiOrigin}/v1beta`;
@@ -673,48 +733,30 @@ async function forwardGeminiOmniVideo(baseUrl: string, apiKey: string, input: Ge
 
     const fileMatch = videoUri.match(/files\/([A-Za-z0-9_-]+)/);
     const downloadUrl = fileMatch ? `${v1betaRoot}/files/${fileMatch[1]}:download?alt=media` : videoUri;
-    const dlResp = await fetchGeminiWithFallback(downloadUrl, apiKey, {
-        method: "GET",
-        signal: AbortSignal.timeout(180_000),
-    }).catch((err: unknown) => {
-        throw new ForwarderError("下载 Gemini Omni 视频失败", sanitizeSecret(String(err), apiKey));
+    const downloaded = await downloadVideoAsset(downloadUrl, undefined, apiKey, {
+        ...(options ?? {}),
+        geminiApiKey: apiKey,
+        errorPrefix: "下载 Gemini Omni 视频失败",
     });
-    if (!dlResp.ok) {
-        const errPayload = await readResponsePayload(dlResp);
-        throw new ForwarderError(extractUpstreamError(errPayload, `下载 Gemini Omni 视频失败（HTTP ${dlResp.status}）`, apiKey), undefined, dlResp.status);
-    }
-    const rawMime = (dlResp.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-    const mimeType = rawMime.startsWith("video/") ? rawMime : "video/mp4";
-    if (rawMime.startsWith("text/html") || rawMime.includes("application/json")) {
-        await dlResp.body?.cancel().catch(() => undefined);
-        throw new ForwarderError("上游返回的内容不是有效视频文件", `Unexpected content-type: ${rawMime}`);
-    }
-    const contentLength = Number(dlResp.headers.get("content-length") ?? "0");
-    if (contentLength > MAX_VIDEO_BYTES) {
-        await dlResp.body?.cancel().catch(() => undefined);
-        return { mimeType, externalUrl: downloadUrl, upstreamStatus: 200 };
-    }
-    const buf = new Uint8Array(await dlResp.arrayBuffer());
-    if (buf.byteLength === 0) {
-        throw new ForwarderError("上游返回的视频文件为空");
-    }
-    if (buf.byteLength > MAX_VIDEO_BYTES) {
-        return { mimeType, externalUrl: downloadUrl, upstreamStatus: 200 };
-    }
-    return { bytes: buf, mimeType, upstreamStatus: 200 };
+    return { ...downloaded, upstreamStatus: 200 };
 }
 
-async function forwardGeminiVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+async function forwardGeminiVideo(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
+): Promise<VideoForwardResult> {
     if (isGeminiOmniVideoModel(input.model)) {
-        return forwardGeminiOmniVideo(baseUrl, apiKey, input);
+        return forwardGeminiOmniVideo(baseUrl, apiKey, input, options);
     }
     const base = normalizeBaseUrl(baseUrl);
     const v1betaRoot = `${base.replace(/\/v1(?:beta)?$/i, "")}/v1beta`;
     const instance: Record<string, unknown> = { prompt: input.prompt };
     const images = input.images ?? [];
     const inlineImg = async (src: string) => {
-        const img = await resolveImageBytes(src, undefined, apiKey, { blockPrivateNetwork: true });
-        return { bytesBase64Encoded: Buffer.from(img.bytes).toString("base64"), mimeType: img.mimeType };
+        const img = await resolveImageBase64(src, undefined, apiKey, { blockPrivateNetwork: true });
+        return { bytesBase64Encoded: img.base64, mimeType: img.mimeType };
     };
     if (images.length > 0) {
         if (input.mode === "reference") {
@@ -783,19 +825,27 @@ async function forwardGeminiVideo(baseUrl: string, apiKey: string, input: Genera
         resolvedUrl,
         undefined,
         apiKey,
-        useGeminiAuth ? { geminiApiKey: apiKey } : undefined,
+        {
+            ...(options ?? {}),
+            ...(useGeminiAuth ? { geminiApiKey: apiKey } : {}),
+        },
     );
     return { ...downloaded, upstreamStatus: 200 };
 }
 
 /** 5. kling-video: POST /v1/videos/{text2video|image2video} */
-async function forwardKlingVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+async function forwardKlingVideo(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
+): Promise<VideoForwardResult> {
     const root = resolveVideoRoot(baseUrl, "/v1/videos");
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
     const images = input.images ?? [];
-    const toKlingImage = (src: string) => parseDataUrl(src)?.base64 ?? src;
+    const toKlingImage = (src: string) => stripDataUrl(src)?.base64 ?? src;
     const operation = images.length > 0 ? "image2video" : "text2video";
     const body: Record<string, unknown> = {
         model_name: input.model,
@@ -841,12 +891,17 @@ async function forwardKlingVideo(baseUrl: string, apiKey: string, input: Generat
         },
     );
 
-    const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey);
+    const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey, options);
     return { ...downloaded, upstreamStatus: 200 };
 }
 
 /** 6. hailuo-video (MiniMax): POST /v1/video_generation -> query + /files/retrieve */
-async function forwardHailuoVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+async function forwardHailuoVideo(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
+): Promise<VideoForwardResult> {
     const root = resolveVideoRoot(baseUrl, "/v1");
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
@@ -899,12 +954,17 @@ async function forwardHailuoVideo(baseUrl: string, apiKey: string, input: Genera
     if (!fileResp.ok || !fileData?.file?.download_url) {
         throw new ForwarderError("无法获取海螺视频下载地址", undefined, fileResp.status);
     }
-    const downloaded = await downloadVideoAsset(fileData.file.download_url, undefined, apiKey);
+    const downloaded = await downloadVideoAsset(fileData.file.download_url, undefined, apiKey, options);
     return { ...downloaded, upstreamStatus: 200 };
 }
 
 /** 7. seedance-video (Volcengine Ark / Doubao): POST /api/v3/contents/generations/tasks */
-async function forwardSeedanceVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+async function forwardSeedanceVideo(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
+): Promise<VideoForwardResult> {
     const root = resolveVideoRoot(baseUrl, "/api/v3");
     const endpoint = `${root}/contents/generations/tasks`;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -965,12 +1025,17 @@ async function forwardSeedanceVideo(baseUrl: string, apiKey: string, input: Gene
         },
     );
 
-    const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey);
+    const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey, options);
     return { ...downloaded, upstreamStatus: 200 };
 }
 
 /** 8. vidu-video: POST /ent/v2/{text2video|img2video|start-end2video|reference2video} */
-async function forwardViduVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+async function forwardViduVideo(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
+): Promise<VideoForwardResult> {
     const root = resolveVideoRoot(baseUrl, "/ent/v2");
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (apiKey) headers.Authorization = `Token ${apiKey}`;
@@ -1019,12 +1084,17 @@ async function forwardViduVideo(baseUrl: string, apiKey: string, input: Generate
         },
     );
 
-    const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey);
+    const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey, options);
     return { ...downloaded, upstreamStatus: 200 };
 }
 
 /** 9. wan-video (DashScope): POST /api/v1/services/aigc/{video-generation|image2video}/video-synthesis */
-async function forwardWanVideo(baseUrl: string, apiKey: string, input: GenerateVideoInput): Promise<VideoForwardResult> {
+async function forwardWanVideo(
+    baseUrl: string,
+    apiKey: string,
+    input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
+): Promise<VideoForwardResult> {
     const root = resolveVideoRoot(baseUrl, "/api/v1");
     const headers: Record<string, string> = {
         "Content-Type": "application/json",
@@ -1083,7 +1153,7 @@ async function forwardWanVideo(baseUrl: string, apiKey: string, input: GenerateV
         },
     );
 
-    const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey);
+    const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey, options);
     return { ...downloaded, upstreamStatus: 200 };
 }
 
@@ -1092,26 +1162,27 @@ export async function forwardVideoByProtocol(
     baseUrl: string,
     apiKey: string,
     input: GenerateVideoInput,
+    options?: ForwardMediaOptions,
 ): Promise<VideoForwardResult> {
     switch (protocol) {
         case "flow2api-video":
-            return forwardFlow2ApiVideo(baseUrl, apiKey, input);
+            return forwardFlow2ApiVideo(baseUrl, apiKey, input, options);
         case "openai-video":
-            return forwardOpenAiVideo(baseUrl, apiKey, input);
+            return forwardOpenAiVideo(baseUrl, apiKey, input, options);
         case "grok-video":
-            return forwardGrokVideo(baseUrl, apiKey, input);
+            return forwardGrokVideo(baseUrl, apiKey, input, options);
         case "gemini-video":
-            return forwardGeminiVideo(baseUrl, apiKey, input);
+            return forwardGeminiVideo(baseUrl, apiKey, input, options);
         case "kling-video":
-            return forwardKlingVideo(baseUrl, apiKey, input);
+            return forwardKlingVideo(baseUrl, apiKey, input, options);
         case "hailuo-video":
-            return forwardHailuoVideo(baseUrl, apiKey, input);
+            return forwardHailuoVideo(baseUrl, apiKey, input, options);
         case "seedance-video":
-            return forwardSeedanceVideo(baseUrl, apiKey, input);
+            return forwardSeedanceVideo(baseUrl, apiKey, input, options);
         case "vidu-video":
-            return forwardViduVideo(baseUrl, apiKey, input);
+            return forwardViduVideo(baseUrl, apiKey, input, options);
         case "wan-video":
-            return forwardWanVideo(baseUrl, apiKey, input);
+            return forwardWanVideo(baseUrl, apiKey, input, options);
         default:
             throw new ForwarderError("不支持的视频上游协议类型");
     }

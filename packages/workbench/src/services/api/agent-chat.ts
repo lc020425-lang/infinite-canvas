@@ -12,6 +12,7 @@ import { createCanvasTools } from "@workbench/lib/agent/canvas-tools";
 import { runModelCall } from "./model-plugin";
 import type { TextAgentResult } from "./text-agent";
 import { formatTextAgentError } from "./text-agent-errors";
+import { sanitizeMessagesForPersistence } from "./text-agent-tool-images";
 
 const instructions = "你是图绘助手。先用 canvas_get_state 读取精简概览，需要完整内容时用 canvas_get_nodes 按 ID 查询；选中内容用 selectedOnly，批量修改用 canvas_apply_ops。写操作只返回本次变化，无需每次再读取全图。用 canvas_list_models 查询模型，不猜模型名；生成统一用 canvas_create_generation_flow，autoRun=true 提交生成，false 只创建流程。只操作当前项目，尊重节点原始内容与图片比例。需要分组时用 canvas_apply_ops 的 group_nodes 创建真实组，不要用文本标题代替；成员用 set_group_members 调整，ungroup_nodes 解散。移动组会带动成员，删除组会保留成员。用户上传的参考图可以直接查看；将原图或「我的素材」放入画布时用 canvas_insert_media（参考图传 storageKey，素材传 assetId），不要重画、编造图片地址或编码。需要早先的参考图时用 canvas_list_references；画布上已有参考图或商品图时，编写生图提示词前必须先调用 canvas_view_image 实际查看图片内容，严格忠实于图片中真实展示的商品主体、款式、颜色与材质，严禁凭空猜测或虚构其他无关商品；插入后返回的节点 ID 可以用于生成流程的 referenceNodeIds。生成任务提交后使用 generation_get_status 查询结果，不要把已提交说成已完成。工具失败或操作中断后先确认画布实际状态，不重复提交付费生成。不要向用户暴露密钥、内部错误或工具的原始响应。使用中文回答。";
 
@@ -113,11 +114,18 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
     const toolItemIds = new Map<string, string>();
     let assistantId = "";
     let compacted = false;
+    let stepItemsReady = false;
+    let stepMessagesReady = false;
     let failureMessage = "请在渠道设置中选择可用的文本模型，再发送消息。";
     agent.setAgentState({ runningThreadId: threadId, controller, liveItems: items, activeTab: "chat" });
     const updateItem = (id: string, patch: Partial<AgentChatItem>) => {
         items = items.map((item) => item.id === id ? { ...item, ...patch } : item);
         agent.setAgentState({ liveItems: items });
+    };
+    const persistThread = () => {
+        stepItemsReady = false;
+        stepMessagesReady = false;
+        history.updateThread(threadId, { items, messages: [...messages], contextMessages: [...contextMessages], contextTokens });
     };
     try {
         await channelWrites.flush();
@@ -139,7 +147,7 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
             onAgentContextCompacted: (compactedMessages, usage) => {
                 signal.throwIfAborted();
                 compacted = true;
-                contextMessages = compactedMessages.slice(1);
+                contextMessages = sanitizeMessagesForPersistence(compactedMessages.slice(1));
                 contextTokens = undefined;
                 items = [...items, { id: nanoid(), role: "notice", text: "已总结较早内容，保留最近两轮原文。完整聊天记录仍可查看。", usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, reasoningTokens: usage.outputTokenDetails.reasoningTokens, cacheReadTokens: usage.inputTokenDetails.cacheReadTokens } }];
                 agent.setAgentState({ liveItems: items });
@@ -155,6 +163,7 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
             },
             onAgentEvent: (event) => {
                 if (event.type === "start-step") {
+                    if (stepItemsReady || stepMessagesReady) persistThread();
                     assistantId = nanoid();
                     items = [...items, { id: assistantId, role: "assistant", text: "", status: "running" }];
                     agent.setAgentState({ liveItems: items });
@@ -171,7 +180,8 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
                             cacheReadTokens: event.usage.inputTokenDetails.cacheReadTokens,
                         },
                     });
-                    history.updateThread(threadId, { items, messages: [...messages], contextMessages: [...contextMessages], contextTokens });
+                    stepItemsReady = true;
+                    if (stepMessagesReady) persistThread();
                 } else if (event.type === "text-delta") {
                     const item = items.find((item) => item.id === assistantId);
                     if (item) updateItem(assistantId, { text: item.text + event.text });
@@ -188,11 +198,14 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
                 }
             },
             onAgentStepEnd: (step) => {
-                messages.push(...step.response.messages);
-                contextMessages.push(...step.response.messages);
-                history.updateThread(threadId, { items, messages: [...messages], contextMessages: [...contextMessages], contextTokens });
+                const persisted = sanitizeMessagesForPersistence(step.response.messages);
+                messages.push(...persisted);
+                contextMessages.push(...persisted);
+                stepMessagesReady = true;
+                if (stepItemsReady) persistThread();
             },
         });
+        if (stepItemsReady || stepMessagesReady) persistThread();
         if (options.compact) {
             if (!compacted) throw new Error("CHAT_COMPACTION_FAILED");
             return;

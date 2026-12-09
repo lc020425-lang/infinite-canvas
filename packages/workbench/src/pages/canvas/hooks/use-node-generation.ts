@@ -24,6 +24,7 @@ import { requestEdit, requestGeneration, requestImageQuestion } from "@workbench
 import { requestAudioGeneration } from "@workbench/services/api/audio";
 import { createVideoGenerationTask, isVideoTaskFailed, resolveGeneratedVideo, videoChannelFingerprint, waitForVideoGenerationTask } from "@workbench/services/api/video";
 import type { UploadedFile } from "@workbench/services/file-storage";
+import { withImageDataUrlCache } from "@workbench/services/image-storage";
 import { resolveModelForCapability, useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/stores/use-config-store";
 import { useAssetStore } from "@workbench/stores/use-asset-store";
 import { getDataUrlByteSize } from "@workbench/lib/image-utils";
@@ -452,7 +453,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
 
                     let hasFailure = false;
                     let firstError = "";
-                    const completed = await Promise.allSettled(
+                    const runBatch = () => Promise.allSettled(
                         imageIds.map(async (imageId) => {
                             const slot = new AbortController();
                             const options = task.options(rootId, nodeId, controller.signal, imageId, slot);
@@ -508,6 +509,9 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                             return false;
                         }),
                     );
+                    const completed = referenceImages.length > 0 && imageIds.length > 1
+                        ? await withImageDataUrlCache(runBatch)
+                        : await runBatch();
                     controller.signal.throwIfAborted();
                     const failedReceipt = completed.find((result) => result.status === "rejected");
                     if (!resultAccepted && !hasFailure) throw failedReceipt?.reason ?? new PluginError("PLUGIN_INACTIVE");

@@ -139,6 +139,7 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
     const [formTesting, setFormTesting] = useState(false);
     const [formTestResult, setFormTestResult] = useState<AdminChannelTestResult | null>(null);
     const modalSessionRef = useRef(0);
+    const loadAbortRef = useRef<AbortController | null>(null);
 
     const handleAuthError = useCallback(
         (cause: unknown): boolean => {
@@ -152,23 +153,33 @@ export function ChannelsView({ refreshKey, onUnauthorized }: ChannelsViewProps) 
     );
 
     const load = useCallback(async () => {
+        loadAbortRef.current?.abort();
+        const controller = new AbortController();
+        loadAbortRef.current = controller;
         setLoading(true);
         setError("");
         try {
-            const res = await fetchChannels();
+            const res = await fetchChannels(controller.signal);
+            if (controller.signal.aborted) return;
             setChannels(res.channels);
             setConcurrencyLimit(String(res.concurrencyLimit));
             setDefaults(sanitizeDefaults(res.defaults, res.channels));
         } catch (cause) {
+            if (controller.signal.aborted) return;
             if (!handleAuthError(cause)) setError(cause instanceof Error ? cause.message : "加载渠道配置失败");
         } finally {
-            setLoading(false);
+            if (loadAbortRef.current === controller) {
+                loadAbortRef.current = null;
+                setLoading(false);
+            }
         }
     }, [handleAuthError]);
 
     useEffect(() => {
         void load();
     }, [load, refreshKey]);
+
+    useEffect(() => () => loadAbortRef.current?.abort(), []);
 
     const categoryCounts = useMemo(() => {
         let text = 0;

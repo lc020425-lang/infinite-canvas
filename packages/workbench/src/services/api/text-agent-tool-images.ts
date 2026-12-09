@@ -4,10 +4,35 @@ type ExtractedToolImage = { data: string | Uint8Array; mediaType: string };
 
 const HOISTED_TOOL_IMAGE_PREFIX = "以下是刚才工具读取到的画布图片，请仔细识别图片中真实展示的商品主体、款式、颜色与材质，严禁臆造或替换成其他无关商品：";
 
+export const STALE_SNAPSHOT_TOOLS = new Set([
+    "canvas_get_state",
+    "canvas_get_nodes",
+    "canvas_list_models",
+    "prompts_search",
+    "assets_list",
+    "list_models",
+    "search_prompts",
+]);
+
+export const STALE_SNAPSHOT_CHAR_THRESHOLD = 500;
+
+export const STALE_SNAPSHOT_PLACEHOLDER = {
+    stale: true,
+    note: "较早轮次快照已省略，如需最新数据请重新调用工具",
+} as const;
+
 export function isHoistedToolImageMessage(message: ModelMessage): boolean {
     if (message.role !== "user" || !Array.isArray(message.content) || message.content.length === 0) return false;
     const first = message.content[0];
     return Boolean(first && typeof first === "object" && first.type === "text" && typeof first.text === "string" && first.text.startsWith(HOISTED_TOOL_IMAGE_PREFIX));
+}
+
+export function findLastRealUserIndex(messages: readonly ModelMessage[]): number {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const message = messages[i];
+        if (message.role === "user" && !isHoistedToolImageMessage(message)) return i;
+    }
+    return -1;
 }
 
 export function stripHoistedToolImageMessages(messages: readonly ModelMessage[]): ModelMessage[] {
@@ -23,16 +48,147 @@ export function stripHoistedToolImageMessages(messages: readonly ModelMessage[])
     return changed ? out : (messages as ModelMessage[]);
 }
 
+function isBinaryToolContentPart(item: unknown): boolean {
+    if (!item || typeof item !== "object") return false;
+    const rec = item as Record<string, unknown>;
+    return rec.type === "file" || rec.type === "image-data" || rec.type === "file-data";
+}
+
+function extractStorageKeyFromToolParts(items: readonly unknown[]): string | undefined {
+    for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        if (rec.type !== "text" || typeof rec.text !== "string") continue;
+        const labeled = rec.text.match(/storageKey[=:]\s*([^\s）)\],;]+)/);
+        if (labeled?.[1]) return labeled[1];
+        const bare = rec.text.match(/\b(?:image|draft-media):[A-Za-z0-9_-]+/);
+        if (bare?.[0]) return bare[0];
+    }
+    return undefined;
+}
+
+function formatViewedImagePlaceholder(storageKey: string | undefined): string {
+    return storageKey ? `[已查看图片 storageKey=${storageKey}]` : "[已查看图片]";
+}
+
+function replaceToolResultBinaryParts(
+    message: ModelMessage,
+    formatPlaceholder: (storageKey: string | undefined) => string,
+): ModelMessage {
+    if (message.role !== "tool" || !Array.isArray(message.content)) return message;
+    let messageChanged = false;
+    const nextContent = message.content.map((part) => {
+        if (!part || typeof part !== "object" || part.type !== "tool-result") return part;
+        const output = (part as { output?: unknown }).output;
+        if (!output || typeof output !== "object" || (output as { type?: unknown }).type !== "content") return part;
+        const values = (output as { value?: unknown }).value;
+        if (!Array.isArray(values) || !values.some(isBinaryToolContentPart)) return part;
+        messageChanged = true;
+        const storageKey = extractStorageKeyFromToolParts(values);
+        const placeholder = formatPlaceholder(storageKey);
+        const nextValues = values.map((item) => (isBinaryToolContentPart(item) ? { type: "text" as const, text: placeholder } : item));
+        return { ...part, output: { type: "content" as const, value: nextValues } };
+    });
+    return messageChanged ? { ...message, content: nextContent as typeof message.content } : message;
+}
+
+/** 持久化步骤消息前剥离工具结果中的 Base64/二进制图片与临时提升消息，保留 storageKey 文本占位符。 */
+export function sanitizeMessagesForPersistence(messages: readonly ModelMessage[]): ModelMessage[] {
+    let changed = false;
+    const out: ModelMessage[] = [];
+    for (const message of messages) {
+        if (isHoistedToolImageMessage(message)) {
+            changed = true;
+            continue;
+        }
+        const next = replaceToolResultBinaryParts(message, formatViewedImagePlaceholder);
+        if (next !== message) changed = true;
+        out.push(next);
+    }
+    return changed ? out : (messages as ModelMessage[]);
+}
+
+/** 仅清理早于当前真实用户轮次的工具图片与提升消息，严格保留当前轮次的图片供同轮后续步骤查看。 */
+export function stripPriorTurnToolImages(messages: readonly ModelMessage[]): ModelMessage[] {
+    const lastUserIndex = findLastRealUserIndex(messages);
+    if (lastUserIndex <= 0) return messages as ModelMessage[];
+    let changed = false;
+    const out: ModelMessage[] = [];
+    for (let i = 0; i < messages.length; i += 1) {
+        const message = messages[i];
+        if (i >= lastUserIndex) {
+            out.push(message);
+            continue;
+        }
+        if (isHoistedToolImageMessage(message)) {
+            changed = true;
+            continue;
+        }
+        const next = replaceToolResultBinaryParts(message, formatViewedImagePlaceholder);
+        if (next !== message) changed = true;
+        out.push(next);
+    }
+    return changed ? out : (messages as ModelMessage[]);
+}
+
+function serializedSize(value: unknown): number {
+    if (typeof value === "string") return value.length;
+    try {
+        return JSON.stringify(value)?.length ?? 0;
+    } catch {
+        return String(value).length;
+    }
+}
+
+/** 将早于当前真实用户轮次的超大只读快照工具结果替换为紧凑占位符，不触碰当前轮次。 */
+export function pruneStaleSnapshotToolOutputs(messages: readonly ModelMessage[]): ModelMessage[] {
+    const lastUserIndex = findLastRealUserIndex(messages);
+    if (lastUserIndex <= 0) return messages as ModelMessage[];
+    let changed = false;
+    const out: ModelMessage[] = [];
+    for (let i = 0; i < messages.length; i += 1) {
+        const message = messages[i];
+        if (i >= lastUserIndex || message.role !== "tool" || !Array.isArray(message.content)) {
+            out.push(message);
+            continue;
+        }
+        let messageChanged = false;
+        const nextContent = message.content.map((part) => {
+            if (!part || typeof part !== "object" || part.type !== "tool-result") return part;
+            const toolName = (part as { toolName?: unknown }).toolName;
+            if (typeof toolName !== "string" || !STALE_SNAPSHOT_TOOLS.has(toolName)) return part;
+            const output = (part as { output?: unknown }).output;
+            if (!output || typeof output !== "object") return part;
+            const outputRec = output as { type?: unknown; value?: unknown };
+            if (outputRec.type === "json") {
+                if (serializedSize(outputRec.value) <= STALE_SNAPSHOT_CHAR_THRESHOLD) return part;
+                messageChanged = true;
+                return { ...part, output: { type: "json" as const, value: STALE_SNAPSHOT_PLACEHOLDER } };
+            }
+            if (outputRec.type === "text") {
+                if (typeof outputRec.value !== "string" || outputRec.value.length <= STALE_SNAPSHOT_CHAR_THRESHOLD) return part;
+                messageChanged = true;
+                return { ...part, output: { type: "text" as const, value: JSON.stringify(STALE_SNAPSHOT_PLACEHOLDER) } };
+            }
+            if (outputRec.type === "content") {
+                if (serializedSize(outputRec.value) <= STALE_SNAPSHOT_CHAR_THRESHOLD) return part;
+                messageChanged = true;
+                return { ...part, output: { type: "json" as const, value: STALE_SNAPSHOT_PLACEHOLDER } };
+            }
+            return part;
+        });
+        if (messageChanged) {
+            changed = true;
+            out.push({ ...message, content: nextContent as typeof message.content });
+        } else {
+            out.push(message);
+        }
+    }
+    return changed ? out : (messages as ModelMessage[]);
+}
+
 /** 清理历史消息中的二进制/Base64 图片载荷，防止上下文压缩时 JSON.stringify 撑爆上下文窗口。 */
 export function sanitizeMessagesForCompaction(messages: readonly ModelMessage[]): ModelMessage[] {
-    const sanitizeOutputItems = (items: unknown[]): unknown[] => items.map((item) => {
-        if (!item || typeof item !== "object") return item;
-        const rec = item as Record<string, unknown>;
-        if (rec.type === "file" || rec.type === "image-data" || rec.type === "file-data") {
-            return { type: "text", text: "[图片数据已省略]" };
-        }
-        return item;
-    });
     return messages.map((message) => {
         if (!Array.isArray(message.content)) return message;
         if (message.role === "user") {
@@ -50,15 +206,7 @@ export function sanitizeMessagesForCompaction(messages: readonly ModelMessage[])
             return { ...message, content: next as typeof message.content };
         }
         if (message.role === "tool") {
-            const next = message.content.map((part) => {
-                if (!part || typeof part !== "object" || part.type !== "tool-result") return part;
-                const output = (part as { output?: unknown }).output;
-                if (!output || typeof output !== "object" || (output as { type?: unknown }).type !== "content") return part;
-                const values = (output as { value?: unknown }).value;
-                if (!Array.isArray(values)) return part;
-                return { ...part, output: { type: "content" as const, value: sanitizeOutputItems(values) } };
-            });
-            return { ...message, content: next as typeof message.content };
+            return replaceToolResultBinaryParts(message, (key) => (key ? `[已查看图片 storageKey=${key}]` : "[图片数据已省略]"));
         }
         return message;
     });

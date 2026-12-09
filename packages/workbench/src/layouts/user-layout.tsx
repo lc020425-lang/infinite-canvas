@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useId, useLayoutEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useMatch } from "react-router-dom";
 import { Puzzle } from "lucide-react";
@@ -7,8 +7,6 @@ import { layouts, pages } from "@infinite-canvas/plugin-sdk/builtin";
 import type { RegisteredContribution, ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import type { PluginScope } from "@infinite-canvas/plugin-sdk/scope";
 import { CanvasMcpBridge } from "@workbench/components/agent/canvas-mcp-bridge";
-import { AgentPanel } from "@workbench/components/agent/agent-panel";
-import { AppConfigModal } from "@workbench/components/layout/app-config-modal";
 import { AppSidebar, TuhuiLogo } from "@workbench/components/layout/app-sidebar";
 import { AppTopBar } from "@workbench/components/layout/app-top-bar";
 import { AppTopNav } from "@workbench/components/layout/app-top-nav";
@@ -21,8 +19,60 @@ import { createLayoutViewScope, getSelectedLayout } from "@workbench/lib/plugins
 import { resolveNavigation } from "@workbench/lib/plugins/navigation";
 import { workspaceBinding } from "@workbench/lib/plugins/registry";
 import { scopedStorageKey } from "@workbench/services/tuhui";
+import { useAgentStore } from "@workbench/stores/use-agent-store";
+import { useConfigStore } from "@workbench/stores/use-config-store";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { usePluginViewScope } from "@workbench/hooks/use-plugin-view-scope";
+
+const LazyAgentPanel = lazy(() => import("@workbench/components/agent/agent-panel").then((mod) => ({ default: mod.AgentPanel })));
+const LazyAppConfigModal = lazy(() => import("@workbench/components/layout/app-config-modal").then((mod) => ({ default: mod.AppConfigModal })));
+
+function AppConfigModalHost({ noticeOpen }: { noticeOpen: boolean }) {
+    const isConfigOpen = useConfigStore((state) => state.isConfigOpen);
+    const [shouldMount, setShouldMount] = useState(isConfigOpen);
+    if (isConfigOpen && !shouldMount) setShouldMount(true);
+    if (!shouldMount) return null;
+    return <Suspense fallback={null}><LazyAppConfigModal noticeOpen={noticeOpen} /></Suspense>;
+}
+
+function AgentPanelMountBefore({ reopenRef }: { reopenRef: { current: boolean } }) {
+    useEffect(() => {
+        if (useAgentStore.getState().panelOpen) {
+            reopenRef.current = true;
+            useAgentStore.setState({ panelOpen: false });
+        }
+    }, [reopenRef]);
+    return null;
+}
+
+function AgentPanelMountAfter({ mountedRef, reopenRef }: { mountedRef: { current: boolean }; reopenRef: { current: boolean } }) {
+    useEffect(() => {
+        mountedRef.current = true;
+        if (reopenRef.current) {
+            reopenRef.current = false;
+            useAgentStore.setState({ panelOpen: true });
+        }
+    }, [mountedRef, reopenRef]);
+    return null;
+}
+
+function AgentPanelHost({ projectId }: { projectId: string | undefined }) {
+    const panelOpen = useAgentStore((state) => state.panelOpen);
+    const [shouldMount, setShouldMount] = useState(() => Boolean(projectId && panelOpen));
+    const mountedRef = useRef(false);
+    const reopenRef = useRef(false);
+    if (projectId && panelOpen && !shouldMount) setShouldMount(true);
+    // 懒加载完成前若切换画布，仍保持进入/切换画布时收起面板的行为。
+    useEffect(() => {
+        if (!mountedRef.current && useAgentStore.getState().panelOpen) useAgentStore.getState().closePanel();
+    }, [projectId]);
+    if (!shouldMount) return null;
+    return <Suspense fallback={null}>
+        <AgentPanelMountBefore reopenRef={reopenRef} />
+        <LazyAgentPanel />
+        <AgentPanelMountAfter mountedRef={mountedRef} reopenRef={reopenRef} />
+    </Suspense>;
+}
 
 const brand = <Link to="/" className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-semibold tracking-tight">
     <TuhuiLogo className="size-6" />图绘
@@ -119,9 +169,9 @@ export default function UserLayout({ children }: { children: ReactNode }) {
                 </PluginBoundary> : standard}
             </div>
             {createPortal(children, pageRoot)}
-            <StorageNotice>{(noticeOpen) => <AppConfigModal noticeOpen={noticeOpen} />}</StorageNotice>
+            <StorageNotice>{(noticeOpen) => <AppConfigModalHost noticeOpen={noticeOpen} />}</StorageNotice>
             <CanvasMcpBridge />
-            <AgentPanel />
+            <AgentPanelHost projectId={canvas?.params.id} />
         </div>
     </NavigationCatalogContext.Provider>;
 }

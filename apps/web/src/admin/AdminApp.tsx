@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useState, type ComponentType, type SVGProps } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type SVGProps } from "react";
 import { createRoot } from "react-dom/client";
 import { clearGatewaySession, consumeGatewayNotice, gatewayMember, logoutGateway, restoreGateway, type GatewayMember } from "@infinite-canvas/workbench/services/tuhui";
 import "@infinite-canvas/workbench/styles/app.css";
@@ -10,6 +10,7 @@ import { OverviewView } from "./OverviewView";
 import { UsersView } from "./UsersView";
 import { fetchHealth, type AdminHealth } from "./api";
 import { ActivityIcon, ChevronRightIcon, CodeIcon, DashboardIcon, ExternalLinkIcon, LogoMark, LogoutIcon, MenuIcon, MoonIcon, PlugIcon, SunIcon, TagIcon, UsersIcon, XIcon } from "./icons";
+import { useVisibleInterval } from "./use-visible-interval";
 
 const APP_FONT_FAMILY = '"SF Pro Display","SF Pro Text","PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif';
 const THEME_STORE_KEY = "infinite-canvas-v1:theme_store";
@@ -140,23 +141,31 @@ function AdminApp() {
         };
     }, []);
 
-    const loadHealth = useCallback(async () => {
+    const healthAbortRef = useRef<AbortController | null>(null);
+
+    const loadHealth = useCallback(async (background = false) => {
+        // A background poll never stacks on top of a health request that is still in flight.
+        if (background && healthAbortRef.current) return;
+        healthAbortRef.current?.abort();
+        const controller = new AbortController();
+        healthAbortRef.current = controller;
         try {
-            const data = await fetchHealth();
-            setHealth(data);
+            const data = await fetchHealth(controller.signal);
+            if (!controller.signal.aborted) setHealth(data);
         } catch {
-            setHealth(null);
+            if (!controller.signal.aborted) setHealth(null);
+        } finally {
+            if (healthAbortRef.current === controller) healthAbortRef.current = null;
         }
     }, []);
 
     useEffect(() => {
         if (authState !== "ready") return;
         void loadHealth();
-        const timer = window.setInterval(() => {
-            void loadHealth();
-        }, 15000);
-        return () => window.clearInterval(timer);
+        return () => healthAbortRef.current?.abort();
     }, [authState, loadHealth, refreshKey]);
+
+    useVisibleInterval(() => void loadHealth(true), 15000, authState === "ready");
 
     const handleUnauthorized = useCallback(() => {
         clearGatewaySession("登录状态已过期或权限不足，请重新登录");

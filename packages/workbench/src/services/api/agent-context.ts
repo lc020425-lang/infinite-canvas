@@ -2,6 +2,13 @@ import { generateText, pruneMessages, type LanguageModel, type ModelMessage } fr
 import type { RunPluginArgs } from "./model-plugin";
 import { isHoistedToolImageMessage, sanitizeMessagesForCompaction, stripHoistedToolImageMessages } from "./text-agent-tool-images";
 
+export function canCompactAgentContext(messages: readonly ModelMessage[]): boolean {
+    const cleanMessages = stripHoistedToolImageMessages(messages);
+    const userIndexes = cleanMessages.flatMap((message, index) => message.role === "user" && !isHoistedToolImageMessage(message) ? [index] : []);
+    const boundary = userIndexes.at(-2);
+    return boundary !== undefined && boundary > 1;
+}
+
 /**
  * 总结较早的会话，最近两轮和工具调用配对保持原文；成功后才替换发送上下文。
  */

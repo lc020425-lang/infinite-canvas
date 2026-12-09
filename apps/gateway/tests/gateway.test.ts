@@ -9,6 +9,16 @@ import { after, before, test } from "node:test";
 import bcrypt from "bcryptjs";
 import { createGatewayApp } from "../src/server.ts";
 import { maskApiKey, verifyPassword } from "../src/auth.ts";
+import {
+    ForwarderError,
+    downloadImageAsset,
+    parseDataUrl,
+    readResponsePayload,
+    resolveImageBase64,
+    resolveImageBytes,
+} from "../src/forwarder.ts";
+import { downloadVideoAsset } from "../src/video-forwarder.ts";
+import { GatewayStore } from "../src/store.ts";
 
 const TINY_PNG = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -78,6 +88,7 @@ before(async () => {
     await fs.mkdir(path.join(webDistDir, "assets"), { recursive: true });
     await fs.writeFile(path.join(webDistDir, "index.html"), "<!doctype html><html><body>SPA</body></html>", "utf8");
     await fs.writeFile(path.join(webDistDir, "logo.svg"), "<svg></svg>", "utf8");
+    await fs.writeFile(path.join(webDistDir, "plugin-files-sw.js"), "// sw", "utf8");
     await fs.writeFile(path.join(webDistDir, "assets", "app.js"), "console.log('ok');", "utf8");
 
     // Mock upstream server supporting OpenAI, Gemini, and Tuhui upstream protocols
@@ -407,8 +418,15 @@ test("Static SPA routing, /config.js, /assets collision fix, security headers, a
         assert.equal(res.status, 200, `${spaPath} should return 200`);
         assert.match(res.headers.get("content-type") ?? "", /text\/html/);
         assert.equal(res.headers.get("cache-control"), "no-cache");
+        assert.equal(res.headers.get("cdn-cache-control"), "no-store");
         assert.match(await res.text(), /SPA/);
     }
+
+    // Service worker bypasses both browser and CDN cache (prevents Cloudflare 4h TTL override)
+    const swRes = await fetch(`${gwBase}/plugin-files-sw.js`);
+    assert.equal(swRes.status, 200);
+    assert.equal(swRes.headers.get("cache-control"), "no-cache, no-store, must-revalidate");
+    assert.equal(swRes.headers.get("cdn-cache-control"), "no-store");
 
     // Existing /assets/app.js is immutable; missing /assets/missing.js is 404 (never index.html)
     const assetOk = await fetch(`${gwBase}/assets/app.js`);
@@ -1635,5 +1653,426 @@ test("Text proxy: HTTP 200 inline SSE errors log as failed (not succeeded) and u
         await app.close();
         await new Promise<void>((resolve) => mockUpstream.close(() => resolve()));
         await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("Queue caps (#23): per-user and global 429 enforcement, idempotent retry bypass, and zero quota reservation leak", async () => {
+    const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "ic-gw-queue-cap-"));
+    let releaseGate!: () => void;
+    let gatePromise = new Promise<void>((resolve) => { releaseGate = resolve; });
+    let firstJobStarted!: () => void;
+    const firstJobStartedPromise = new Promise<void>((resolve) => { firstJobStarted = resolve; });
+    let upstreamHits = 0;
+
+    const slowUpstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            if (req.url === "/v1/images/generations") {
+                upstreamHits += 1;
+                if (upstreamHits === 1) firstJobStarted();
+                void gatePromise.then(() => {
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ data: [{ b64_json: TINY_PNG_B64 }] }));
+                });
+                return;
+            }
+            res.writeHead(404).end();
+        });
+    });
+    await new Promise<void>((resolve) => slowUpstream.listen(0, "127.0.0.1", resolve));
+    const slowBase = `http://127.0.0.1:${(slowUpstream.address() as AddressInfo).port}`;
+
+    const app = await createGatewayApp({
+        dataDir: path.join(testDir, "data"),
+        webDistDir,
+        maxQueuePerUser: 2,
+        maxQueueGlobal: 3,
+    });
+    await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
+
+    const reqJson = async (urlPath: string, opts: { method?: string; token?: string; body?: unknown } = {}) => {
+        const headers: Record<string, string> = {};
+        if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+        if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+        const r = await fetch(`${base}${urlPath}`, {
+            method: opts.method ?? "GET",
+            headers,
+            body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        });
+        return { status: r.status, data: (await r.json()) as Record<string, unknown> };
+    };
+
+    try {
+        const adminLogin = await reqJson("/tuhui/api/user-auth/login", {
+            method: "POST",
+            body: { username: "admin", password: "admin123" },
+        });
+        const adminToken = String(adminLogin.data.token);
+
+        // Set concurrencyLimit=1 so 1 job runs while subsequent jobs fill the queue deterministically
+        const setRes = await reqJson("/tuhui/api/admin/settings", {
+            method: "PUT",
+            token: adminToken,
+            body: { concurrencyLimit: 1 },
+        });
+        assert.equal(setRes.status, 200);
+
+        const chRes = await reqJson("/tuhui/api/admin/channels", {
+            method: "POST",
+            token: adminToken,
+            body: {
+                name: "Slow Img",
+                category: "image",
+                protocol: "openai-image",
+                baseUrl: slowBase,
+                apiKey: "sk-slow",
+                models: ["gpt-image-1"],
+            },
+        });
+        const chId = String((chRes.data.channel as { id: string }).id);
+
+        // Create two member users: u1 (quota 10) and u2 (quota 1)
+        assert.equal((await reqJson("/tuhui/api/admin/users", {
+            method: "POST",
+            token: adminToken,
+            body: { username: "cap_u1", password: "pass1234", role: "member", quotaLimit: 10 },
+        })).status, 201);
+        assert.equal((await reqJson("/tuhui/api/admin/users", {
+            method: "POST",
+            token: adminToken,
+            body: { username: "cap_u2", password: "pass1234", role: "member", quotaLimit: 1 },
+        })).status, 201);
+        assert.equal((await reqJson("/tuhui/api/admin/users", {
+            method: "POST",
+            token: adminToken,
+            body: { username: "cap_u3", password: "pass1234", role: "member", quotaLimit: 1 },
+        })).status, 201);
+
+        const u1Token = String((await reqJson("/tuhui/api/user-auth/login", {
+            method: "POST",
+            body: { username: "cap_u1", password: "pass1234" },
+        })).data.token);
+        const u2Token = String((await reqJson("/tuhui/api/user-auth/login", {
+            method: "POST",
+            body: { username: "cap_u2", password: "pass1234" },
+        })).data.token);
+        const u3Token = String((await reqJson("/tuhui/api/user-auth/login", {
+            method: "POST",
+            body: { username: "cap_u3", password: "pass1234" },
+        })).data.token);
+
+        // Job 1 (u1): enters running slot immediately
+        const j1 = await reqJson("/tuhui/api/generate", {
+            method: "POST",
+            token: u1Token,
+            body: { provider: chId, model: "gpt-image-1", prompt: "j1" },
+        });
+        assert.equal(j1.status, 200);
+        await firstJobStartedPromise;
+
+        // Jobs 2 & 3 (u1): fill u1's per-user queue cap (2)
+        const j2 = await reqJson("/tuhui/api/generate", {
+            method: "POST",
+            token: u1Token,
+            body: { provider: chId, model: "gpt-image-1", prompt: "j2", idempotencyKey: "u1-idem-2" },
+        });
+        assert.equal(j2.status, 200);
+        const j3 = await reqJson("/tuhui/api/generate", {
+            method: "POST",
+            token: u1Token,
+            body: { provider: chId, model: "gpt-image-1", prompt: "j3" },
+        });
+        assert.equal(j3.status, 200);
+
+        // Job 4 (u1): exceeds maxQueuePerUser (2) -> HTTP 429
+        const j4 = await reqJson("/tuhui/api/generate", {
+            method: "POST",
+            token: u1Token,
+            body: { provider: chId, model: "gpt-image-1", prompt: "j4" },
+        });
+        assert.equal(j4.status, 429);
+        assert.equal(j4.data.publicError, "当前排队任务较多，请稍后再试");
+
+        // Idempotent retry for j2 still succeeds even when u1 is at per-user cap
+        const j2Retry = await reqJson("/tuhui/api/generate", {
+            method: "POST",
+            token: u1Token,
+            body: { provider: chId, model: "gpt-image-1", prompt: "j2", idempotencyKey: "u1-idem-2" },
+        });
+        assert.equal(j2Retry.status, 200);
+        assert.equal(j2Retry.data.id, j2.data.id);
+
+        // Job 5 (u2): fills global queue cap (2 + 1 = 3)
+        const j5 = await reqJson("/tuhui/api/generate", {
+            method: "POST",
+            token: u2Token,
+            body: { provider: chId, model: "gpt-image-1", prompt: "j5" },
+        });
+        assert.equal(j5.status, 200);
+
+        // Job 6 (u3, quota=1): exceeds maxQueueGlobal (3) -> HTTP 429, MUST NOT leak u3's quota reservation!
+        const j6 = await reqJson("/tuhui/api/generate", {
+            method: "POST",
+            token: u3Token,
+            body: { provider: chId, model: "gpt-image-1", prompt: "j6" },
+        });
+        assert.equal(j6.status, 429);
+        assert.equal(j6.data.publicError, "当前排队任务较多，请稍后再试");
+
+        // Release upstream gate and drain all 4 accepted jobs
+        releaseGate();
+        await app.queue.waitIdle();
+
+        // u3 (whose earlier submission got 429) must still have full quota=1 available and succeed now
+        const j7 = await reqJson("/tuhui/api/generate", {
+            method: "POST",
+            token: u3Token,
+            body: { provider: chId, model: "gpt-image-1", prompt: "j7-after-429" },
+        });
+        assert.equal(j7.status, 200);
+        await app.queue.waitIdle();
+
+        const u1Final = app.store.findUserByUsername("cap_u1");
+        const u2Final = app.store.findUserByUsername("cap_u2");
+        const u3Final = app.store.findUserByUsername("cap_u3");
+        assert.equal(u1Final?.quotaRemaining, 7); // 10 - 3 succeeded
+        assert.equal(u2Final?.quotaRemaining, 0); // 1 - 1 succeeded
+        assert.equal(u3Final?.quotaRemaining, 0); // 1 - 1 succeeded (earlier 429 leaked 0 quota)
+    } finally {
+        releaseGate();
+        await app.close();
+        await new Promise<void>((resolve) => slowUpstream.close(() => resolve()));
+        await fs.rm(testDir, { recursive: true, force: true });
+    }
+});
+
+test("Streaming media download (#23): lossless streaming, oversize abort + temp cleanup, single-decode Buffer, and response payload cap", async () => {
+    const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "ic-gw-stream-dl-"));
+    const uploadsDir = path.join(testDir, "uploads");
+    await fs.mkdir(uploadsDir, { recursive: true });
+
+    const mockServer = http.createServer((req, res) => {
+        if (req.url === "/valid-chunked.png") {
+            // Chunked transfer encoding (no Content-Length) split across multiple chunks
+            res.writeHead(200, { "Content-Type": "image/png" });
+            res.write(TINY_PNG.subarray(0, 16));
+            res.write(TINY_PNG.subarray(16, 40));
+            res.end(TINY_PNG.subarray(40));
+            return;
+        }
+        if (req.url === "/oversize-chunked.png") {
+            // No Content-Length: starts with valid PNG header then streams >2KB
+            res.writeHead(200, { "Content-Type": "image/png" });
+            res.write(TINY_PNG);
+            const pad = Buffer.alloc(1024, 0x41);
+            res.write(pad);
+            res.write(pad);
+            res.end(pad);
+            return;
+        }
+        if (req.url === "/oversize-chunked.mp4") {
+            // No Content-Length: streams >2KB video
+            res.writeHead(200, { "Content-Type": "video/mp4" });
+            res.write(FAKE_MP4);
+            const pad = Buffer.alloc(1024, 0x56);
+            res.write(pad);
+            res.write(pad);
+            res.end(pad);
+            return;
+        }
+        if (req.url === "/valid-chunked.mp4") {
+            res.writeHead(200, { "Content-Type": "video/mp4" });
+            res.write(FAKE_MP4.subarray(0, 8));
+            res.end(FAKE_MP4.subarray(8));
+            return;
+        }
+        if (req.url === "/oversize-json") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ data: "x".repeat(4096) }));
+            return;
+        }
+        res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+    const mockBase = `http://127.0.0.1:${(mockServer.address() as AddressInfo).port}`;
+
+    try {
+        // 1. Single-decode lossless Buffer (Buffer IS a Uint8Array)
+        const parsed = parseDataUrl(TINY_PNG_DATA_URL);
+        assert.ok(parsed);
+        assert.equal(Buffer.isBuffer(parsed.bytes), true);
+        assert.deepEqual(Buffer.compare(Buffer.from(parsed.bytes), TINY_PNG), 0);
+        const resolvedB64 = await resolveImageBase64(TINY_PNG_DATA_URL);
+        assert.equal(resolvedB64.base64, TINY_PNG_B64);
+        assert.equal(resolvedB64.mimeType, "image/png");
+
+        // 2. Valid chunked PNG streams directly to uploadsDir with 100% lossless bytes & zero .tmp leftovers
+        const imgOk = await downloadImageAsset(`${mockBase}/valid-chunked.png`, undefined, undefined, {
+            uploadsDir,
+            maxBytes: 4096,
+        });
+        assert.ok(imgOk.savedFile, "expected direct streamed savedFile");
+        assert.equal(imgOk.mimeType, "image/png");
+        const savedImgBytes = await fs.readFile(path.join(uploadsDir, imgOk.savedFile.filename));
+        assert.deepEqual(savedImgBytes, TINY_PNG);
+
+        // 3. Oversize chunked PNG (no Content-Length) aborts immediately and cleans up temp file
+        await assert.rejects(
+            () => downloadImageAsset(`${mockBase}/oversize-chunked.png`, undefined, undefined, { uploadsDir, maxBytes: 2048 }),
+            (err: unknown) => err instanceof ForwarderError && /超出限制/.test(err.publicMessage),
+        );
+        // Bounded in-memory resolveImageBytes also aborts on oversize chunked PNG
+        await assert.rejects(
+            () => resolveImageBytes(`${mockBase}/oversize-chunked.png`, undefined, undefined, { maxBytes: 2048 }),
+            (err: unknown) => err instanceof ForwarderError && /超出限制/.test(err.publicMessage),
+        );
+
+        // 4. Valid chunked MP4 streams directly to uploadsDir losslessly
+        const vidOk = await downloadVideoAsset(`${mockBase}/valid-chunked.mp4`, undefined, undefined, {
+            uploadsDir,
+            maxBytes: 4096,
+        });
+        assert.ok(vidOk.savedFile, "expected direct streamed video savedFile");
+        const savedVidBytes = await fs.readFile(path.join(uploadsDir, vidOk.savedFile.filename));
+        assert.deepEqual(savedVidBytes, FAKE_MP4);
+
+        // 5. Oversize chunked MP4 (no Content-Length) aborts streaming, unlinks temp file, and falls back to externalUrl
+        const vidOver = await downloadVideoAsset(`${mockBase}/oversize-chunked.mp4`, undefined, undefined, {
+            uploadsDir,
+            maxBytes: 2048,
+        });
+        assert.equal(vidOver.savedFile, undefined);
+        assert.equal(vidOver.bytes, undefined);
+        assert.equal(vidOver.externalUrl, `${mockBase}/oversize-chunked.mp4`);
+
+        // Verify ZERO .tmp files left behind in uploadsDir (only the 2 valid saved files)
+        const filesInUploads = await fs.readdir(uploadsDir);
+        assert.equal(filesInUploads.filter((f) => f.includes(".tmp")).length, 0);
+        assert.equal(filesInUploads.length, 2);
+
+        // 6. readResponsePayload enforces maxBytes cap
+        const jsonResp = await fetch(`${mockBase}/oversize-json`);
+        await assert.rejects(
+            () => readResponsePayload(jsonResp, 1024),
+            (err: unknown) => err instanceof ForwarderError && /过大/.test(err.publicMessage),
+        );
+    } finally {
+        await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+        await fs.rm(testDir, { recursive: true, force: true });
+    }
+});
+
+test("Per-kind log retention (#25): preserves active jobs, isolates kinds, and keeps Overview daily KPIs accurate across eviction, restart, and legacy state migration", async () => {
+    const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "ic-gw-logs-kpi-"));
+    const caps = { text: 2, image: 2, video: 1 } as const;
+    const nowIso = new Date().toISOString();
+    const twoDaysAgoIso = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+    const makeLog = (
+        id: string,
+        kind: "text" | "image" | "video",
+        status: "queued" | "running" | "succeeded" | "failed",
+        createdAt = nowIso,
+    ) => ({
+        id,
+        kind,
+        createdAt,
+        updatedAt: createdAt,
+        durationMs: status === "succeeded" || status === "failed" ? 250 : 0,
+        userId: "usr_test",
+        username: "admin",
+        provider: `ch_${kind}`,
+        providerLabel: `Channel ${kind}`,
+        model: `model-${kind}`,
+        prompt: `prompt ${id}`,
+        aspectRatio: "1:1",
+        resolution: "1k",
+        referenceCount: 0,
+        status,
+    });
+
+    try {
+        const store = new GatewayStore({ dataDir: testDir, maxLogsByKind: caps });
+        await store.init();
+
+        // Add 2 active jobs FIRST (oldest entries — would be evicted first by naive slice!)
+        await store.addLog(makeLog("img_active", "image", "running"));
+        await store.addLog(makeLog("vid_active", "video", "queued"));
+
+        // Flood 5 completed text logs (3 succeeded, 2 failed), 4 completed image logs (3 succeeded, 1 failed), 3 completed video logs (2 succeeded, 1 failed)
+        await store.addLog(makeLog("txt_1", "text", "succeeded", twoDaysAgoIso));
+        await store.addLog(makeLog("txt_2", "text", "succeeded"));
+        await store.addLog(makeLog("txt_3", "text", "failed"));
+        await store.addLog(makeLog("txt_4", "text", "succeeded"));
+        await store.addLog(makeLog("txt_5", "text", "failed"));
+
+        await store.addLog(makeLog("img_1", "image", "succeeded", twoDaysAgoIso));
+        await store.addLog(makeLog("img_2", "image", "succeeded"));
+        await store.addLog(makeLog("img_3", "image", "failed"));
+        await store.addLog(makeLog("img_4", "image", "succeeded"));
+
+        await store.addLog(makeLog("vid_1", "video", "succeeded"));
+        await store.addLog(makeLog("vid_2", "video", "failed"));
+        await store.addLog(makeLog("vid_3", "video", "succeeded"));
+
+        // Active jobs MUST NEVER be evicted regardless of kind cap
+        assert.equal(store.getLogById("img_active")?.status, "running");
+        assert.equal(store.getLogById("vid_active")?.status, "queued");
+
+        // Per-kind retention caps enforced independently (text flood didn't wipe image/video)
+        assert.equal(store.queryLogs({ kind: "text", pageSize: 50 }).total, 2);
+        assert.equal(store.queryLogs({ kind: "image", pageSize: 50 }).total, 2); // img_active + img_4
+        assert.equal(store.queryLogs({ kind: "video", pageSize: 50 }).total, 1); // vid_active
+
+        // Overview KPIs must reflect ALL 14 historical requests even after 9 rotated out of logs.json!
+        const ov1 = store.getOverview(7, { running: 1, queued: 1, limit: 4 }, "v1.0.0-test");
+        assert.equal(ov1.kpis.totalRequests, 14);
+        assert.equal(ov1.kpis.textCount, 5);
+        assert.equal(ov1.kpis.imageCount, 5);
+        assert.equal(ov1.kpis.videoCount, 4);
+        assert.equal(ov1.kpis.succeededCount, 8);
+        assert.equal(ov1.kpis.failedCount, 4);
+        assert.equal(ov1.runtime.todaySucceeded, 6); // 8 total - 2 from twoDaysAgoIso
+        assert.equal(ov1.dailyTrend.length, 7);
+        assert.equal(ov1.dailyTrend.reduce((sum, d) => sum + d.total, 0), 14);
+        await store.flush();
+
+        // Restart store: interrupted active jobs become failed, dailyStats increments failedCount by 2 without double-counting totalRequests
+        const restarted = new GatewayStore({ dataDir: testDir, maxLogsByKind: caps });
+        await restarted.init();
+        assert.equal(restarted.getLogById("img_active")?.status, "failed");
+        assert.equal(restarted.getLogById("vid_active")?.status, "failed");
+        const ov2 = restarted.getOverview(7, { running: 0, queued: 0, limit: 4 }, "v1.0.0-test");
+        assert.equal(ov2.kpis.totalRequests, 14);
+        assert.equal(ov2.kpis.succeededCount, 8);
+        assert.equal(ov2.kpis.failedCount, 6); // 4 + 2 interrupted active jobs
+        assert.equal(ov2.kpis.textCount, 5);
+        assert.equal(ov2.kpis.imageCount, 5);
+        assert.equal(ov2.kpis.videoCount, 4);
+        await restarted.flush();
+
+        // Legacy upgrade migration: remove dailyStats from state.json -> init() backfills cleanly from existing logs.json
+        const statePath = path.join(testDir, "state.json");
+        const rawState = JSON.parse(await fs.readFile(statePath, "utf8")) as Record<string, unknown>;
+        delete rawState.dailyStats;
+        await fs.writeFile(statePath, JSON.stringify(rawState, null, 2), "utf8");
+
+        const migrated = new GatewayStore({ dataDir: testDir, maxLogsByKind: caps });
+        await migrated.init();
+        const ov3 = migrated.getOverview(7, { running: 0, queued: 0, limit: 4 }, "v1.0.0-test");
+        // 5 retained logs in logs.json (txt_5 failed, txt_4 succeeded, img_4 succeeded, img_active failed, vid_active failed)
+        assert.equal(ov3.kpis.totalRequests, 5);
+        assert.equal(ov3.kpis.succeededCount, 2);
+        assert.equal(ov3.kpis.failedCount, 3);
+        assert.equal(ov3.kpis.textCount, 2);
+        assert.equal(ov3.kpis.imageCount, 2);
+        assert.equal(ov3.kpis.videoCount, 1);
+        assert.equal(ov3.dailyTrend.length, 7);
+        assert.ok(Array.isArray(ov3.modelStats));
+        assert.ok(ov3.range.from && ov3.range.to);
+    } finally {
+        await fs.rm(testDir, { recursive: true, force: true });
     }
 });

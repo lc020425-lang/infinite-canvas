@@ -3,6 +3,15 @@ import { ForwarderError, forwardImageGeneration, forwardVideoGeneration, sanitiz
 import { StoreError, type GatewayStore } from "./store.ts";
 import type { ConcurrencySnapshot, GenerateInput, GenerateVideoInput, GenerationLog, StoredChannel, StoredUser } from "./types.ts";
 
+export const DEFAULT_MAX_QUEUE_GLOBAL = 200;
+export const DEFAULT_MAX_QUEUE_PER_USER = 40;
+const QUEUE_OVERLOAD_MESSAGE = "当前排队任务较多，请稍后再试";
+
+export type JobQueueOptions = {
+    maxQueueGlobal?: number;
+    maxQueuePerUser?: number;
+};
+
 type QueuedJob =
     | {
         kind: "image";
@@ -23,13 +32,55 @@ type QueuedJob =
 
 export class JobQueue {
     private readonly store: GatewayStore;
+    private readonly maxQueueGlobal: number;
+    private readonly maxQueuePerUser: number;
     private readonly running = new Set<string>();
     private readonly queue: QueuedJob[] = [];
     private readonly activePromises = new Set<Promise<void>>();
     private readonly pendingQuotaByUser = new Map<string, number>();
+    private readonly queuedByUser = new Map<string, number>();
+    private enqueuingGlobal = 0;
+    private readonly enqueuingByUser = new Map<string, number>();
 
-    constructor(store: GatewayStore) {
+    constructor(store: GatewayStore, options: JobQueueOptions = {}) {
         this.store = store;
+        this.maxQueueGlobal = typeof options.maxQueueGlobal === "number" && Number.isFinite(options.maxQueueGlobal) && options.maxQueueGlobal >= 1
+            ? Math.floor(options.maxQueueGlobal)
+            : DEFAULT_MAX_QUEUE_GLOBAL;
+        this.maxQueuePerUser = typeof options.maxQueuePerUser === "number" && Number.isFinite(options.maxQueuePerUser) && options.maxQueuePerUser >= 1
+            ? Math.floor(options.maxQueuePerUser)
+            : DEFAULT_MAX_QUEUE_PER_USER;
+    }
+
+    private incrementMap(map: Map<string, number>, key: string): void {
+        map.set(key, (map.get(key) ?? 0) + 1);
+    }
+
+    private decrementMap(map: Map<string, number>, key: string): void {
+        const cur = map.get(key) ?? 0;
+        if (cur <= 1) map.delete(key);
+        else map.set(key, cur - 1);
+    }
+
+    private reserveQueueSlot(userId: string): void {
+        const totalQueued = this.queue.length + this.enqueuingGlobal;
+        const userQueued = (this.queuedByUser.get(userId) ?? 0) + (this.enqueuingByUser.get(userId) ?? 0);
+        if (totalQueued >= this.maxQueueGlobal || userQueued >= this.maxQueuePerUser) {
+            throw new StoreError(429, QUEUE_OVERLOAD_MESSAGE);
+        }
+        this.enqueuingGlobal += 1;
+        this.incrementMap(this.enqueuingByUser, userId);
+    }
+
+    private releaseEnqueuingSlot(userId: string): void {
+        this.enqueuingGlobal = Math.max(0, this.enqueuingGlobal - 1);
+        this.decrementMap(this.enqueuingByUser, userId);
+    }
+
+    private commitEnqueuedJob(job: QueuedJob): void {
+        this.releaseEnqueuingSlot(job.userId);
+        this.incrementMap(this.queuedByUser, job.userId);
+        this.queue.push(job);
     }
 
     private reserveUserQuota(userId: string, errorMessage: string): boolean {
@@ -44,12 +95,7 @@ export class JobQueue {
     }
 
     private releaseUserQuota(userId: string): void {
-        const pending = this.pendingQuotaByUser.get(userId) ?? 0;
-        if (pending <= 1) {
-            this.pendingQuotaByUser.delete(userId);
-        } else {
-            this.pendingQuotaByUser.set(userId, pending - 1);
-        }
+        this.decrementMap(this.pendingQuotaByUser, userId);
     }
 
     getStats(): ConcurrencySnapshot {
@@ -67,7 +113,8 @@ export class JobQueue {
             if (existing) return existing;
         }
 
-        const reservedQuota = this.reserveUserQuota(user.id, "当前账号生图额度已用完");
+        this.reserveQueueSlot(user.id);
+        let reservedQuota = false;
         const now = new Date().toISOString();
         const refs = input.sourceImages ?? input.referenceImages ?? [];
         const log: GenerationLog = {
@@ -95,14 +142,16 @@ export class JobQueue {
         };
 
         try {
+            reservedQuota = this.reserveUserQuota(user.id, "当前账号生图额度已用完");
             await this.store.addLog(log);
             await this.store.recordUserRequest(user.id);
         } catch (error) {
+            this.releaseEnqueuingSlot(user.id);
             if (reservedQuota) this.releaseUserQuota(user.id);
             throw error;
         }
 
-        this.queue.push({
+        this.commitEnqueuedJob({
             kind: "image",
             logId: log.id,
             userId: user.id,
@@ -122,7 +171,8 @@ export class JobQueue {
             if (existing) return existing;
         }
 
-        const reservedQuota = this.reserveUserQuota(user.id, "当前账号生成额度已用完");
+        this.reserveQueueSlot(user.id);
+        let reservedQuota = false;
         const now = new Date().toISOString();
         const refCount = (input.images?.length ?? 0) + (input.videos?.length ?? 0) + (input.audios?.length ?? 0);
         const log: GenerationLog = {
@@ -146,14 +196,16 @@ export class JobQueue {
         };
 
         try {
+            reservedQuota = this.reserveUserQuota(user.id, "当前账号生成额度已用完");
             await this.store.addLog(log);
             await this.store.recordUserRequest(user.id);
         } catch (error) {
+            this.releaseEnqueuingSlot(user.id);
             if (reservedQuota) this.releaseUserQuota(user.id);
             throw error;
         }
 
-        this.queue.push({
+        this.commitEnqueuedJob({
             kind: "video",
             logId: log.id,
             userId: user.id,
@@ -181,6 +233,7 @@ export class JobQueue {
         const limit = this.store.getSettings().concurrencyLimit;
         while (this.running.size < limit && this.queue.length > 0) {
             const next = this.queue.shift()!;
+            this.decrementMap(this.queuedByUser, next.userId);
             this.running.add(next.logId);
             const runPromise = this.executeJob(next).finally(() => {
                 this.running.delete(next.logId);
@@ -211,8 +264,14 @@ export class JobQueue {
             }
             decryptedKey = this.store.getDecryptedApiKey(channel);
             if (job.kind === "image") {
-                const result = await forwardImageGeneration(channel.protocol, channel.baseUrl, decryptedKey, job.input);
-                const saved = await this.store.saveUploadMedia(result.bytes, result.mimeType);
+                const result = await forwardImageGeneration(channel.protocol, channel.baseUrl, decryptedKey, job.input, {
+                    uploadsDir: this.store.uploadsDir,
+                });
+                const saved = result.savedFile
+                    ? result.savedFile
+                    : result.bytes && result.bytes.byteLength > 0
+                        ? await this.store.saveUploadMedia(result.bytes, result.mimeType)
+                        : (() => { throw new ForwarderError("上游服务未返回有效图片数据"); })();
                 await this.store.consumeUserQuota(job.userId);
                 releaseReservationOnce();
                 const finishedAt = new Date().toISOString();
@@ -226,10 +285,15 @@ export class JobQueue {
                     durationMs: Math.max(1, Math.round(performance.now() - startedMs)),
                 });
             } else {
-                const result = await forwardVideoGeneration(channel.protocol, channel.baseUrl, decryptedKey, job.input);
+                const result = await forwardVideoGeneration(channel.protocol, channel.baseUrl, decryptedKey, job.input, {
+                    uploadsDir: this.store.uploadsDir,
+                });
                 let videoUrl: string;
                 let mimeType = result.mimeType || "video/mp4";
-                if (result.bytes && result.bytes.byteLength > 0) {
+                if (result.savedFile) {
+                    videoUrl = result.savedFile.url;
+                    mimeType = result.savedFile.mimeType;
+                } else if (result.bytes && result.bytes.byteLength > 0) {
                     const saved = await this.store.saveUploadMedia(result.bytes, mimeType);
                     videoUrl = saved.url;
                     mimeType = saved.mimeType;

@@ -9,6 +9,7 @@ import { requestEdit, requestGeneration } from "@workbench/services/api/image";
 import { createVideoGenerationTask, isLocalVideoPending, isVideoTaskFailed, videoChannelFingerprint, waitForLocalVideo, waitForVideoGenerationTask } from "@workbench/services/api/video";
 import type { VideoGenerationResult, VideoGenerationTask } from "@workbench/services/api/models/types";
 import { storage } from "@workbench/services/storage/runtime";
+import { withImageDataUrlCache } from "@workbench/services/image-storage";
 import { hasUnverifiedVideoTask, submittingRecords, updateGenerationRecord } from "@workbench/services/generation-records";
 import { registerMediaAsset } from "@workbench/stores/use-asset-store";
 import { boolConfig, channelWrites, getModelConfigIssue, useConfigStore, type AiConfig } from "@workbench/stores/use-config-store";
@@ -115,7 +116,7 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
                 }
                 return;
             }
-            await Promise.allSettled(log.slots.map(async (slot) => {
+            const runSlots = () => Promise.allSettled(log.slots.map(async (slot) => {
                 if (slot.error || log.images.some((image) => image.id === slot.id)) return;
                 const started = performance.now();
                 let outcome: ImageOutcome;
@@ -152,6 +153,8 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
                     records.update(log.id, (current) => current.kind === "image" ? applyImageOutcome(current, slot.id, { error: "生成结果尚未保存，请重新生成。" }, durationMs) : current);
                 }
             }));
+            if (log.references.length > 0 && log.slots.length > 1) await withImageDataUrlCache(runSlots);
+            else await runSlots();
             if (signal.aborted) return;
             if (!log.tasks) {
                 const stored = await readImageLog(log.id).catch(() => null);

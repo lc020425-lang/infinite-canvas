@@ -7,6 +7,7 @@ import type {
     ChannelCategory,
     ChannelProtocol,
     ConcurrencySnapshot,
+    DailyStatEntry,
     GatewayDefaults,
     GatewaySettings,
     GenerationLog,
@@ -20,8 +21,48 @@ import type {
     UserRole,
 } from "./types.ts";
 
-const MAX_LOGS = 5000;
+export const DEFAULT_MAX_LOGS_BY_KIND: Record<LogKind, number> = {
+    text: 2500,
+    image: 2000,
+    video: 1000,
+};
+const DAILY_STATS_RETENTION_DAYS = 90;
 const MAX_LOG_PROMPT_CHARS = 2000;
+const UTC_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function formatUtcDay(d: Date): string {
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(d.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+}
+
+function toUtcDayKey(iso: string): string | null {
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return null;
+    return formatUtcDay(new Date(ts));
+}
+
+function emptyDailyStat(): DailyStatEntry {
+    return { total: 0, succeeded: 0, failed: 0, text: 0, image: 0, video: 0 };
+}
+
+function sanitizeDailyStatEntry(raw: unknown): DailyStatEntry | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const rec = raw as Record<string, unknown>;
+    const count = (v: unknown) => {
+        const n = Number(v);
+        return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    };
+    return {
+        total: count(rec.total),
+        succeeded: count(rec.succeeded),
+        failed: count(rec.failed),
+        text: count(rec.text),
+        image: count(rec.image),
+        video: count(rec.video),
+    };
+}
 
 export const PROTOCOL_CATEGORY_MAP: Record<ChannelProtocol, ChannelCategory> = {
     "openai-chat-text": "text",
@@ -55,6 +96,15 @@ const MIME_TO_EXT: Record<string, string> = {
     "video/webm": "webm",
     "video/quicktime": "mov",
 };
+
+export function buildUploadMeta(mimeType: string): { filename: string; url: string; mimeType: string } {
+    const cleanMime = mimeType.split(";")[0].trim().toLowerCase();
+    const isVideo = cleanMime.startsWith("video/");
+    const ext = MIME_TO_EXT[cleanMime] ?? (isVideo ? "mp4" : "png");
+    const prefix = isVideo ? "vid" : "img";
+    const filename = `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString("hex")}.${ext}`;
+    return { filename, url: `/tuhui/uploads/${filename}`, mimeType: cleanMime || (isVideo ? "video/mp4" : "image/png") };
+}
 
 export function isChannelCategory(value: unknown): value is ChannelCategory {
     return typeof value === "string" && (VALID_CATEGORIES as readonly string[]).includes(value);
@@ -125,6 +175,7 @@ export type StoreInitOptions = {
     adminPassword?: string;
     jwtSecretEnv?: string;
     encryptionKeyEnv?: string;
+    maxLogsByKind?: Partial<Record<LogKind, number>>;
 };
 
 export class GatewayStore {
@@ -136,6 +187,7 @@ export class GatewayStore {
     private readonly encryptionKeyEnv: string;
     private readonly seedAdminUsername: string;
     private readonly seedAdminPassword: string;
+    private readonly maxLogsByKind: Record<LogKind, number>;
 
     private state!: PersistedState;
     private logs: GenerationLog[] = [];
@@ -151,6 +203,105 @@ export class GatewayStore {
         this.encryptionKeyEnv = (options.encryptionKeyEnv ?? "").trim();
         this.seedAdminUsername = (options.adminUsername ?? "admin").trim() || "admin";
         this.seedAdminPassword = options.adminPassword ?? "admin123";
+        const sanitizeCap = (v: number | undefined, fallback: number) =>
+            typeof v === "number" && Number.isFinite(v) && v >= 1 ? Math.floor(v) : fallback;
+        this.maxLogsByKind = {
+            text: sanitizeCap(options.maxLogsByKind?.text, DEFAULT_MAX_LOGS_BY_KIND.text),
+            image: sanitizeCap(options.maxLogsByKind?.image, DEFAULT_MAX_LOGS_BY_KIND.image),
+            video: sanitizeCap(options.maxLogsByKind?.video, DEFAULT_MAX_LOGS_BY_KIND.video),
+        };
+    }
+
+    private ensureDailyStats(): Record<string, DailyStatEntry> {
+        if (!this.state.dailyStats) {
+            this.state.dailyStats = {};
+        }
+        return this.state.dailyStats;
+    }
+
+    private pruneOldDailyStats(): boolean {
+        const stats = this.state.dailyStats;
+        if (!stats) return false;
+        const cutoff = new Date();
+        cutoff.setUTCHours(0, 0, 0, 0);
+        cutoff.setUTCDate(cutoff.getUTCDate() - DAILY_STATS_RETENTION_DAYS);
+        const cutoffKey = formatUtcDay(cutoff);
+        let pruned = false;
+        for (const key of Object.keys(stats)) {
+            if (!UTC_DAY_RE.test(key) || key < cutoffKey) {
+                delete stats[key];
+                pruned = true;
+            }
+        }
+        return pruned;
+    }
+
+    private recordDailyStatAdd(entry: GenerationLog): boolean {
+        const dayKey = toUtcDayKey(entry.createdAt);
+        if (!dayKey) return false;
+        const stats = this.ensureDailyStats();
+        let bucket = stats[dayKey];
+        if (!bucket) {
+            bucket = emptyDailyStat();
+            stats[dayKey] = bucket;
+            this.pruneOldDailyStats();
+        }
+        bucket.total += 1;
+        bucket[entry.kind] += 1;
+        if (entry.status === "succeeded") bucket.succeeded += 1;
+        else if (entry.status === "failed") bucket.failed += 1;
+        return true;
+    }
+
+    private recordDailyStatTransition(entry: GenerationLog, prevStatus: JobStatus, nextStatus: JobStatus): boolean {
+        if (prevStatus === nextStatus) return false;
+        const wasTerminal = prevStatus === "succeeded" || prevStatus === "failed";
+        const isTerminal = nextStatus === "succeeded" || nextStatus === "failed";
+        if (!wasTerminal && !isTerminal) return false;
+        const dayKey = toUtcDayKey(entry.createdAt);
+        if (!dayKey) return false;
+        const stats = this.ensureDailyStats();
+        let bucket = stats[dayKey];
+        if (!bucket) {
+            bucket = emptyDailyStat();
+            stats[dayKey] = bucket;
+        }
+        if (prevStatus === "succeeded") bucket.succeeded = Math.max(0, bucket.succeeded - 1);
+        else if (prevStatus === "failed") bucket.failed = Math.max(0, bucket.failed - 1);
+        if (nextStatus === "succeeded") bucket.succeeded += 1;
+        else if (nextStatus === "failed") bucket.failed += 1;
+        return true;
+    }
+
+    private trimLogs(): boolean {
+        const activeByKind: Record<LogKind, number> = { text: 0, image: 0, video: 0 };
+        for (const item of this.logs) {
+            if (item.status === "queued" || item.status === "running") {
+                activeByKind[item.kind] += 1;
+            }
+        }
+        const completedRemaining: Record<LogKind, number> = {
+            text: Math.max(0, this.maxLogsByKind.text - activeByKind.text),
+            image: Math.max(0, this.maxLogsByKind.image - activeByKind.image),
+            video: Math.max(0, this.maxLogsByKind.video - activeByKind.video),
+        };
+        const before = this.logs.length;
+        const kept: GenerationLog[] = [];
+        for (const item of this.logs) {
+            if (item.status === "queued" || item.status === "running") {
+                kept.push(item);
+                continue;
+            }
+            if (completedRemaining[item.kind] > 0) {
+                completedRemaining[item.kind] -= 1;
+                kept.push(item);
+            }
+        }
+        if (kept.length !== before) {
+            this.logs = kept;
+            return true;
+        }
+        return false;
     }
 
     async init(): Promise<void> {
@@ -238,22 +389,20 @@ export class GatewayStore {
         if (this.reconcileDefaults()) {
             stateDirty = true;
         }
-        if (stateDirty) {
-            await this.persistState();
-        }
 
         const logsRead = await this.readJson<GenerationLog[]>(this.logsPath);
+        let logsDirty = false;
+        const interruptedLogs: GenerationLog[] = [];
         if (logsRead.status === "error") {
             const backupPath = `${this.logsPath}.corrupt.${Date.now()}.bak`;
             await fs.rename(this.logsPath, backupPath).catch(() => undefined);
             console.error(`[gateway] corrupt logs.json backed up to ${backupPath}`);
             this.logs = [];
-            await this.persistLogs();
+            logsDirty = true;
         } else if (logsRead.status === "ok" && Array.isArray(logsRead.data)) {
             const loadedLogs = logsRead.data;
-            let logsDirty = false;
             const now = new Date().toISOString();
-            this.logs = loadedLogs.slice(0, MAX_LOGS).map((item) => {
+            this.logs = loadedLogs.map((item) => {
                 const normalizedKind: LogKind = isChannelCategory(item.kind) ? item.kind : "image";
                 const mediaUrl = item.mediaUrl ?? item.videoUrl ?? item.imageUrl;
                 if (item.kind !== normalizedKind || item.mediaUrl !== mediaUrl) {
@@ -261,7 +410,7 @@ export class GatewayStore {
                 }
                 if (item.status === "queued" || item.status === "running") {
                     logsDirty = true;
-                    return {
+                    const interrupted: GenerationLog = {
                         ...item,
                         kind: normalizedKind,
                         ...(mediaUrl ? { mediaUrl } : {}),
@@ -271,6 +420,8 @@ export class GatewayStore {
                         publicError: "服务重启，任务已中断，请重新提交",
                         error: "Interrupted by gateway restart",
                     };
+                    interruptedLogs.push(interrupted);
+                    return interrupted;
                 }
                 return {
                     ...item,
@@ -278,9 +429,51 @@ export class GatewayStore {
                     ...(mediaUrl ? { mediaUrl } : {}),
                 };
             });
-            if (logsDirty) await this.persistLogs();
         } else {
             this.logs = [];
+            logsDirty = true;
+        }
+
+        // Backfill persisted dailyStats from existing logs on first load if missing; otherwise sanitize and apply interrupted restarts.
+        const rawDaily = loadedState.dailyStats;
+        if (!rawDaily || typeof rawDaily !== "object" || Array.isArray(rawDaily)) {
+            loadedState.dailyStats = {};
+            for (const item of this.logs) {
+                this.recordDailyStatAdd(item);
+            }
+            stateDirty = true;
+        } else {
+            const sanitized: Record<string, DailyStatEntry> = {};
+            for (const [key, val] of Object.entries(rawDaily)) {
+                if (!UTC_DAY_RE.test(key)) {
+                    stateDirty = true;
+                    continue;
+                }
+                const clean = sanitizeDailyStatEntry(val);
+                if (clean) {
+                    sanitized[key] = clean;
+                } else {
+                    stateDirty = true;
+                }
+            }
+            loadedState.dailyStats = sanitized;
+            for (const item of interruptedLogs) {
+                if (this.recordDailyStatTransition(item, "running", "failed")) {
+                    stateDirty = true;
+                }
+            }
+        }
+        if (this.pruneOldDailyStats()) {
+            stateDirty = true;
+        }
+        if (this.trimLogs()) {
+            logsDirty = true;
+        }
+
+        if (stateDirty) {
+            await this.persistState();
+        }
+        if (logsDirty) {
             await this.persistLogs();
         }
     }
@@ -804,14 +997,17 @@ export class GatewayStore {
     // ---- Uploads (images + videos) ----
 
     async saveUploadMedia(bytes: Uint8Array, mimeType: string): Promise<{ filename: string; url: string; mimeType: string }> {
-        const cleanMime = mimeType.split(";")[0].trim().toLowerCase();
-        const isVideo = cleanMime.startsWith("video/");
-        const ext = MIME_TO_EXT[cleanMime] ?? (isVideo ? "mp4" : "png");
-        const prefix = isVideo ? "vid" : "img";
-        const filename = `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString("hex")}.${ext}`;
-        const filePath = path.join(this.uploadsDir, filename);
-        await fs.writeFile(filePath, bytes);
-        return { filename, url: `/tuhui/uploads/${filename}`, mimeType: cleanMime || (isVideo ? "video/mp4" : "image/png") };
+        const meta = buildUploadMeta(mimeType);
+        const filePath = path.join(this.uploadsDir, meta.filename);
+        const tmpPath = path.join(this.uploadsDir, `.${meta.filename}.${process.pid}.tmp`);
+        try {
+            await fs.writeFile(tmpPath, bytes);
+            await fs.rename(tmpPath, filePath);
+        } catch (error) {
+            await fs.unlink(tmpPath).catch(() => undefined);
+            throw error;
+        }
+        return meta;
     }
 
     async saveUploadImage(bytes: Uint8Array, mimeType: string): Promise<{ filename: string; imageUrl: string }> {
@@ -823,16 +1019,6 @@ export class GatewayStore {
     async cleanupExpiredUploads(retentionDays: number): Promise<number> {
         if (!Number.isFinite(retentionDays) || retentionDays <= 0) return 0;
         const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
-        const activeFiles = new Set<string>();
-        for (const log of this.logs) {
-            if (log.status === "queued" || log.status === "running") {
-                for (const url of [log.imageUrl, log.videoUrl, log.mediaUrl]) {
-                    if (typeof url === "string" && url.startsWith("/tuhui/uploads/")) {
-                        activeFiles.add(url.slice("/tuhui/uploads/".length));
-                    }
-                }
-            }
-        }
         let removed = 0;
         let entries: string[];
         try {
@@ -841,7 +1027,6 @@ export class GatewayStore {
             return 0;
         }
         for (const filename of entries) {
-            if (activeFiles.has(filename)) continue;
             const filePath = path.join(this.uploadsDir, filename);
             try {
                 const stat = await fs.stat(filePath);
@@ -864,21 +1049,30 @@ export class GatewayStore {
             ? { ...entry, prompt: entry.prompt.slice(0, MAX_LOG_PROMPT_CHARS) }
             : entry;
         this.logs.unshift(normalized);
-        if (this.logs.length > MAX_LOGS) {
-            this.logs.length = MAX_LOGS;
+        this.trimLogs();
+        const statsChanged = this.recordDailyStatAdd(normalized);
+        if (statsChanged) {
+            await Promise.all([this.persistLogs(), this.persistState()]);
+        } else {
+            await this.persistLogs();
         }
-        await this.persistLogs();
     }
 
     async updateLog(id: string, patch: Partial<GenerationLog>): Promise<GenerationLog | undefined> {
         const item = this.logs.find((log) => log.id === id);
         if (!item) return undefined;
+        const prevStatus = item.status;
         Object.assign(item, patch, { updatedAt: new Date().toISOString() });
         if (!item.mediaUrl) {
             const mediaUrl = item.videoUrl ?? item.imageUrl;
             if (mediaUrl) item.mediaUrl = mediaUrl;
         }
-        await this.persistLogs();
+        const statsChanged = this.recordDailyStatTransition(item, prevStatus, item.status);
+        if (statsChanged) {
+            await Promise.all([this.persistLogs(), this.persistState()]);
+        } else {
+            await this.persistLogs();
+        }
         return item;
     }
 
@@ -945,38 +1139,47 @@ export class GatewayStore {
     getOverview(daysParam: number, concurrency: ConcurrencySnapshot, appVersion: string) {
         const days = [1, 7, 14, 30].includes(daysParam) ? daysParam : 7;
         const now = new Date();
-        const endDate = new Date(now);
-        endDate.setHours(23, 59, 59, 999);
-        const startDate = new Date(now);
-        startDate.setHours(0, 0, 0, 0);
-        startDate.setDate(startDate.getDate() - (days - 1));
+        const endDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 23, 59, 59, 999));
+        const startDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0));
+        startDate.setUTCDate(startDate.getUTCDate() - (days - 1));
 
-        const formatDay = (d: Date) => {
-            const y = d.getFullYear();
-            const m = String(d.getMonth() + 1).padStart(2, "0");
-            const day = String(d.getDate()).padStart(2, "0");
-            return `${y}-${m}-${day}`;
-        };
-
-        const todayKey = formatDay(now);
+        const todayKey = formatUtcDay(now);
         const fromMs = startDate.getTime();
         const toMs = endDate.getTime();
+        const dailyStats = this.state.dailyStats ?? {};
 
         const dailyMap = new Map<string, { date: string; total: number; succeeded: number; failed: number }>();
-        for (let i = 0; i < days; i++) {
-            const cursor = new Date(startDate);
-            cursor.setDate(startDate.getDate() + i);
-            const key = formatDay(cursor);
-            dailyMap.set(key, { date: key, total: 0, succeeded: 0, failed: 0 });
-        }
-
         let totalRequests = 0;
         let succeededCount = 0;
         let failedCount = 0;
-        let todaySucceeded = 0;
         let textCount = 0;
         let imageCount = 0;
         let videoCount = 0;
+
+        for (let i = 0; i < days; i++) {
+            const cursor = new Date(startDate);
+            cursor.setUTCDate(startDate.getUTCDate() + i);
+            const key = formatUtcDay(cursor);
+            const stat = dailyStats[key];
+            if (stat) {
+                totalRequests += stat.total;
+                succeededCount += stat.succeeded;
+                failedCount += stat.failed;
+                textCount += stat.text;
+                imageCount += stat.image;
+                videoCount += stat.video;
+                dailyMap.set(key, {
+                    date: key,
+                    total: stat.total,
+                    succeeded: stat.succeeded,
+                    failed: stat.failed,
+                });
+            } else {
+                dailyMap.set(key, { date: key, total: 0, succeeded: 0, failed: 0 });
+            }
+        }
+
+        const todaySucceeded = dailyStats[todayKey]?.succeeded ?? 0;
 
         const modelMap = new Map<
             string,
@@ -995,27 +1198,7 @@ export class GatewayStore {
 
         for (const log of this.logs) {
             const ts = Date.parse(log.createdAt);
-            if (!Number.isFinite(ts)) continue;
-            const dayKey = formatDay(new Date(ts));
-            if (dayKey === todayKey && log.status === "succeeded") {
-                todaySucceeded += 1;
-            }
-            if (ts < fromMs || ts > toMs) continue;
-
-            totalRequests += 1;
-            if (log.kind === "text") textCount += 1;
-            else if (log.kind === "video") videoCount += 1;
-            else imageCount += 1;
-
-            if (log.status === "succeeded") succeededCount += 1;
-            if (log.status === "failed") failedCount += 1;
-
-            const bucket = dailyMap.get(dayKey);
-            if (bucket) {
-                bucket.total += 1;
-                if (log.status === "succeeded") bucket.succeeded += 1;
-                if (log.status === "failed") bucket.failed += 1;
-            }
+            if (!Number.isFinite(ts) || ts < fromMs || ts > toMs) continue;
 
             const modelKey = `${log.kind}::${log.provider}::${log.model}`;
             let stat = modelMap.get(modelKey);
@@ -1062,8 +1245,8 @@ export class GatewayStore {
         return {
             range: {
                 days,
-                from: formatDay(startDate),
-                to: formatDay(endDate),
+                from: formatUtcDay(startDate),
+                to: formatUtcDay(endDate),
             },
             kpis: {
                 totalRequests,

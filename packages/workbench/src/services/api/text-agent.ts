@@ -11,18 +11,103 @@ import type { TextAgentProtocol } from "@infinite-canvas/shared/model-execution"
 import { isChatImageKey } from "@infinite-canvas/shared/chat";
 import { gatewayBase, gatewayGroup } from "@workbench/services/tuhui";
 import type { RunPluginArgs } from "./model-plugin";
-import { compactAgentContext } from "./agent-context";
-import { hoistChatCompletionToolImages } from "./text-agent-tool-images";
+import { canCompactAgentContext, compactAgentContext } from "./agent-context";
+import {
+    hoistChatCompletionToolImages,
+    pruneStaleSnapshotToolOutputs,
+    stripPriorTurnToolImages,
+} from "./text-agent-tool-images";
 import { isRetryableTextAgentError } from "./text-agent-errors";
 import { getImageBlob } from "@workbench/services/image-storage";
+import { createImageThumbnail } from "@workbench/lib/image-thumbnail";
 
 export { hoistChatCompletionToolImages };
 export type TextAgentSettings = Pick<ConstructorParameters<typeof ToolLoopAgent>[0], "providerOptions" | "maxOutputTokens">;
 
 export type TextAgentResult = { text: string; messages: ModelMessage[] };
 
+export const DEFAULT_CONTEXT_WINDOW = 128_000;
+const REFERENCE_VIEW_MAX_EDGE = 1024;
 const MAX_TEXT_AGENT_RETRIES = 2;
 const PRE_OUTPUT_RETRY_BASE_MS = 1000;
+
+export function resolveContextWindow(configured?: number): number {
+    return typeof configured === "number" && Number.isFinite(configured) && configured > 0
+        ? configured
+        : DEFAULT_CONTEXT_WINDOW;
+}
+
+export type DownloadedReferenceMedia = { data: Uint8Array; mediaType: string | undefined };
+export type ReferenceImageDownloaderOptions = {
+    signal?: AbortSignal;
+    getBlob?: (storageKey: string) => Promise<Blob | undefined | null>;
+    downscale?: (blob: Blob, maxEdge: number) => Promise<Blob | undefined>;
+    fetchUrl?: (url: string, signal?: AbortSignal) => Promise<Response>;
+    maxEdge?: number;
+};
+
+/**
+ * 为文本模型查看参考图提供视图级降采样（长边 1024，不改动持久化原图）与单次运行缓存。
+ * 在无 DOM/Canvas 的测试环境或降采样失败时安全回退到原始 Blob。
+ */
+export function createReferenceImageDownloader(options: ReferenceImageDownloaderOptions = {}) {
+    const {
+        signal,
+        getBlob = getImageBlob,
+        downscale = createImageThumbnail,
+        fetchUrl = (url, abortSignal) => fetch(network.url(url), { signal: abortSignal }),
+        maxEdge = REFERENCE_VIEW_MAX_EDGE,
+    } = options;
+    const cache = new Map<string, Promise<DownloadedReferenceMedia>>();
+
+    const blobToModelMedia = async (blob: Blob, fallbackMediaType?: string): Promise<DownloadedReferenceMedia> => {
+        const mime = blob.type || fallbackMediaType;
+        let chosen = blob;
+        if (!mime || mime.startsWith("image/")) {
+            try {
+                const resized = await downscale(blob, maxEdge);
+                if (resized && resized.size > 0) chosen = resized;
+            } catch {
+                // 非浏览器环境或无法解码时回退原图 Blob
+            }
+        }
+        return {
+            data: new Uint8Array(await chosen.arrayBuffer()),
+            mediaType: chosen.type || mime || undefined,
+        };
+    };
+
+    const cachedLoad = (cacheKey: string, loader: () => Promise<DownloadedReferenceMedia>) => {
+        const cached = cache.get(cacheKey);
+        if (cached) return cached;
+        const pending = loader().catch((error) => {
+            cache.delete(cacheKey);
+            throw error;
+        });
+        cache.set(cacheKey, pending);
+        return pending;
+    };
+
+    return async (requests: Array<{ url: URL; isUrlSupportedByModel: boolean }>) => Promise.all(requests.map(async ({ url, isUrlSupportedByModel }) => {
+        signal?.throwIfAborted();
+        const href = url.href;
+        if (isChatImageKey(href)) {
+            return cachedLoad(href, async () => {
+                const blob = await getBlob(href);
+                if (!blob) throw new Error("CHAT_REFERENCE_MISSING");
+                return blobToModelMedia(blob, "image/png");
+            });
+        }
+        if (isUrlSupportedByModel) return null;
+        return cachedLoad(href, async () => {
+            const response = await fetchUrl(href, signal);
+            if (!response.ok) throw new Error("CHAT_REFERENCE_MISSING");
+            const contentType = response.headers.get("content-type") ?? undefined;
+            const blob = await response.blob();
+            return blobToModelMedia(blob, contentType);
+        });
+    }));
+}
 
 function sleepWithAbort(ms: number, signal?: AbortSignal) {
     return new Promise<void>((resolve, reject) => {
@@ -134,6 +219,9 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
         await compactAgentContext(summaryModel, args.messages as ModelMessage[], args);
         return { text: "", messages: [] };
     }
+    let activeMessages = args.messages as ModelMessage[];
+    let activeContextTokens = args.contextTokens;
+    const effectiveContextWindow = resolveContextWindow(config.agentSettings?.contextWindow);
     const agent = new ToolLoopAgent({
         model,
         allowSystemInMessages: true,
@@ -153,11 +241,34 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
         prepareStep: async ({ messages, steps }) => {
             signal?.throwIfAborted();
             const usage = steps.at(-1)?.usage;
-            const contextTokens = steps.length ? usage?.inputTokens !== undefined && usage.outputTokens !== undefined ? usage.inputTokens + usage.outputTokens : undefined : args.contextTokens;
+            const contextTokens = steps.length
+                ? usage?.inputTokens !== undefined && usage.outputTokens !== undefined
+                    ? usage.inputTokens + usage.outputTokens
+                    : undefined
+                : activeContextTokens;
             let nextMessages = messages;
             let modified = false;
-            if (config.agentSettings?.contextWindow && config.agentSettings.autoCompact !== false && contextTokens !== undefined && contextTokens >= config.agentSettings.contextWindow * 0.8) {
+            if (
+                config.agentSettings?.autoCompact !== false
+                && contextTokens !== undefined
+                && contextTokens >= effectiveContextWindow * 0.8
+                && canCompactAgentContext(nextMessages)
+            ) {
                 nextMessages = await compactAgentContext(summaryModel, nextMessages, args);
+                if (steps.length === 0) {
+                    activeMessages = nextMessages;
+                    activeContextTokens = undefined;
+                }
+                modified = true;
+            }
+            const withoutPriorToolImages = stripPriorTurnToolImages(nextMessages);
+            if (withoutPriorToolImages !== nextMessages) {
+                nextMessages = withoutPriorToolImages;
+                modified = true;
+            }
+            const withoutStaleSnapshots = pruneStaleSnapshotToolOutputs(nextMessages);
+            if (withoutStaleSnapshots !== nextMessages) {
+                nextMessages = withoutStaleSnapshots;
                 modified = true;
             }
             if (protocol === "chat-completions") {
@@ -169,18 +280,7 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
             }
             if (modified) return { messages: nextMessages };
         },
-        experimental_download: async (requests) => Promise.all(requests.map(async ({ url, isUrlSupportedByModel }) => {
-            signal?.throwIfAborted();
-            if (isChatImageKey(url.href)) {
-                const blob = await getImageBlob(url.href);
-                if (!blob) throw new Error("CHAT_REFERENCE_MISSING");
-                return { data: new Uint8Array(await blob.arrayBuffer()), mediaType: blob.type || "image/png" };
-            }
-            if (isUrlSupportedByModel) return null;
-            const response = await fetch(network.url(url.href), { signal });
-            if (!response.ok) throw new Error("CHAT_REFERENCE_MISSING");
-            return { data: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? undefined };
-        })),
+        experimental_download: createReferenceImageDownloader({ signal }),
         providerOptions: settings.providerOptions,
     });
     for (let attempt = 0; ; attempt += 1) {
@@ -200,7 +300,7 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
             hasOutput = true;
             flushStartStep();
         };
-        const result = await agent.stream({ messages: args.messages as ModelMessage[], abortSignal: signal });
+        const result = await agent.stream({ messages: activeMessages, abortSignal: signal });
         for await (const event of result.fullStream) {
             if (event.type === "error") {
                 if (

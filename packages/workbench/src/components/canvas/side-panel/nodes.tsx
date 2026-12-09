@@ -11,7 +11,7 @@ import { CanvasNodeType } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { cn } from "@infinite-canvas/plugin-sdk/ui/utils";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { getNodeDefinition, readNodeResource, useNodeRegistryVersion } from "@workbench/lib/canvas/node-registry";
-import { loadImagePreview, previewUrlFor, subscribeImagePreviews, getImagePreviewRevision } from "@workbench/services/image-storage";
+import { useImagePreview, useNearViewport } from "@workbench/components/image-thumbnail";
 import { useCanvasSidePanelStore } from "@workbench/stores/use-canvas-side-panel-store";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { hostActions } from "@workbench/lib/canvas/host-actions";
@@ -38,10 +38,7 @@ export function CanvasNodesTab({ ctx, view }: ComponentProps<PluginCanvasSideTab
     const nodes = snapshot.nodes;
     const registryVersion = useNodeRegistryVersion((state) => state.version);
     const resources = useMemo(() => new Map(nodes.map((node) => [node.id, readNodeResource(node, "render", ctx.scope)])), [nodes, ctx.scope, registryVersion]);
-    const [failedPreviews, setFailedPreviews] = useState<Record<string, string>>({});
-    useEffect(() => { for (const resource of resources.values()) if (resource?.kind === "image") void loadImagePreview(resource.storageKey); }, [resources]);
     const selectedNodeIds = new Set(snapshot.selection.nodeIds);
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const [keyword, setKeyword] = useState("");
     const [typeFilter, setTypeFilter] = useState<string>("all");
     const [selectMode, setSelectMode] = useState(false);
@@ -147,7 +144,7 @@ export function CanvasNodesTab({ ctx, view }: ComponentProps<PluginCanvasSideTab
                 {filtered.map((node) => {
                     const Icon = NODE_TYPE_ICON[node.type] || FileText;
                     const resource = resources.get(node.id);
-                    const preview = resource?.kind === "image" ? previewUrlFor(resource.storageKey) : undefined;
+                    const storageKey = resource?.kind === "image" ? resource.storageKey : undefined;
                     const isChecked = checked.has(node.id);
                     const active = selectMode ? isChecked : selectedNodeIds.has(node.id);
                     return <button key={node.id} type="button" data-node-item onClick={() => (selectMode ? toggleChecked(node.id) : activateNode(node))} onMouseEnter={() => hoverNode(node.id)} onMouseLeave={(event) => {
@@ -155,7 +152,7 @@ export function CanvasNodesTab({ ctx, view }: ComponentProps<PluginCanvasSideTab
                         if (!to || !to.closest("[data-node-item]")) hoverNode(null);
                     }} className="group relative flex min-w-0 flex-col rounded-lg p-1 text-left transition hover:bg-black/5 dark:hover:bg-white/5" style={active ? { background: theme.toolbar.activeBg } : undefined} title={selectMode ? undefined : "定位到节点"}>
                         <span className="relative grid aspect-square w-full place-items-center overflow-hidden rounded-md">
-                            {preview && failedPreviews[node.id] !== preview ? <img src={preview} alt={node.title} onError={() => setFailedPreviews((value) => ({ ...value, [node.id]: preview }))} className="size-full object-cover" /> : <Icon className="size-6 opacity-60" />}
+                            <NodePreviewThumb storageKey={storageKey} alt={node.title} Icon={Icon} iconClassName="size-6 opacity-60" />
                             {selectMode ? <span className="absolute left-1 top-1"><CheckMark checked={isChecked} /></span> : null}
                             {node.metadata?.status && node.metadata.status !== "idle" ? <span className="absolute right-1 top-1 size-1.5 rounded-full" style={{ background: STATUS_COLOR[node.metadata.status] || "transparent" }} /> : null}
                         </span>
@@ -167,7 +164,7 @@ export function CanvasNodesTab({ ctx, view }: ComponentProps<PluginCanvasSideTab
                     const Icon = NODE_TYPE_ICON[node.type] || FileText;
                     const resource = resources.get(node.id);
                     const isImage = resource?.kind === "image";
-                    const preview = isImage ? previewUrlFor(resource.storageKey) : undefined;
+                    const storageKey = isImage ? resource.storageKey : undefined;
                     const isChecked = checked.has(node.id);
                     const active = selectMode ? isChecked : selectedNodeIds.has(node.id);
                     return <div key={node.id} data-node-item className={cn("group relative flex items-center rounded-lg transition", depth && "ml-5", active ? "" : "hover:bg-black/5 dark:hover:bg-white/5")} style={active ? { background: theme.toolbar.activeBg } : undefined} onMouseEnter={() => hoverNode(node.id)} onMouseLeave={(event) => {
@@ -180,7 +177,7 @@ export function CanvasNodesTab({ ctx, view }: ComponentProps<PluginCanvasSideTab
                         </button> : null}
                         <button type="button" onClick={() => (selectMode ? toggleChecked(node.id) : activateNode(node))} className={cn("flex min-w-0 flex-1 items-center gap-3 py-2 pr-2 text-left", node.type === CanvasNodeType.Group && hasChildren ? "pl-0" : "pl-2")} title={selectMode ? undefined : "定位到节点"}>
                             {selectMode ? <CheckMark checked={isChecked} /> : null}
-                            <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">{preview && failedPreviews[node.id] !== preview ? <img src={preview} alt={node.title} onError={() => setFailedPreviews((value) => ({ ...value, [node.id]: preview }))} className="size-full object-cover" /> : <Icon className="size-5 opacity-60" />}</span>
+                            <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md"><NodePreviewThumb storageKey={storageKey} alt={node.title} Icon={Icon} iconClassName="size-5 opacity-60" /></span>
                             <span className="min-w-0 flex-1 space-y-0.5"><span className="block truncate text-sm font-medium leading-snug">{node.title || getNodeDefinition(node.type)?.title || "未命名节点"}</span><span className="block truncate text-xs leading-snug opacity-50">{nodePreviewText(node)}</span></span>
                             {node.metadata?.status && node.metadata.status !== "idle" ? <span className="size-1.5 shrink-0 rounded-full" style={{ background: STATUS_COLOR[node.metadata.status] || "transparent" }} /> : null}
                         </button>
@@ -195,6 +192,13 @@ export function CanvasNodesTab({ ctx, view }: ComponentProps<PluginCanvasSideTab
             <button type="button" onClick={() => void handleExport()} disabled={!checked.size || exporting} className="ml-auto flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/10" style={{ color: theme.node.text }}><Download className="size-3.5" />导出选中</button>
         </div> : null}
     </div>;
+}
+
+function NodePreviewThumb({ storageKey, alt, Icon, iconClassName }: { storageKey?: string; alt: string; Icon: typeof Square; iconClassName: string }) {
+    const [failed, setFailed] = useState<string>();
+    const { ref, visible } = useNearViewport<HTMLSpanElement>(Boolean(storageKey));
+    const preview = useImagePreview(storageKey, visible);
+    return <span ref={ref} className="grid size-full place-items-center">{preview && failed !== preview ? <img src={preview} alt={alt} decoding="async" loading="lazy" onError={() => setFailed(preview)} className="size-full object-cover" /> : <Icon className={iconClassName} />}</span>;
 }
 
 function CheckMark({ checked }: { checked: boolean }) {

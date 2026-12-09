@@ -66,8 +66,13 @@ export function createBrowserStorage(): StorageAdapter {
         async editAssetLibrary(edits) {
             const patch = assetLibraryEditsSchema.safeParse(structuredClone(edits));
             if (!patch.success) throw new StorageError("STORAGE_INVALID");
-            const raw = await state.getItem<string>(assetLibraryKey);
-            await state.setItem(assetLibraryKey, JSON.stringify(applyAssetEdits(raw === null ? null : JSON.parse(raw), patch.data)));
+            await browserStorageTransaction([browserStores.state], "readwrite", async (tx) => {
+                const store = tx.objectStore(browserStores.state);
+                const raw = await readIDBRequest<string | undefined>(store.get(assetLibraryKey));
+                const parsed = raw === undefined || raw === null ? null : JSON.parse(raw);
+                const next = JSON.stringify(applyAssetEdits(parsed, patch.data));
+                await readIDBRequest(store.put(next, assetLibraryKey));
+            });
         },
         projects: {
             getItem: projects.getItem.bind(projects), iterate: projects.iterate.bind(projects),

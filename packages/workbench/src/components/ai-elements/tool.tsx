@@ -17,9 +17,23 @@ import {
   XCircleIcon,
 } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
-import { isValidElement } from "react";
+import { isValidElement, lazy, Suspense } from "react";
 
-import { CodeBlock } from "./code-block";
+const LazyCodeBlock = lazy(() =>
+  import("./code-block").then((mod) => ({ default: mod.CodeBlock }))
+);
+
+const LazyToolCodeBlock = ({ code }: { code: string }) => (
+  <Suspense
+    fallback={
+      <pre className="m-0 overflow-auto p-4 font-mono text-sm">
+        <code>{code}</code>
+      </pre>
+    }
+  >
+    <LazyCodeBlock code={code} language="json" />
+  </Suspense>
+);
 
 export type ToolProps = ComponentProps<typeof Collapsible>;
 
@@ -122,7 +136,7 @@ export const ToolInput = ({ className, input, ...props }: ToolInputProps) => (
       参数
     </h4>
     <div className="rounded-md bg-muted/50">
-      <CodeBlock code={JSON.stringify(input, null, 2)} language="json" />
+      <LazyToolCodeBlock code={JSON.stringify(input, null, 2)} />
     </div>
   </div>
 );
@@ -145,11 +159,9 @@ export const ToolOutput = ({
   let Output = <div>{output as ReactNode}</div>;
 
   if (typeof output === "object" && !isValidElement(output)) {
-    Output = (
-      <CodeBlock code={JSON.stringify(output, null, 2)} language="json" />
-    );
+    Output = <LazyToolCodeBlock code={JSON.stringify(output, null, 2)} />;
   } else if (typeof output === "string") {
-    Output = <CodeBlock code={output} language="json" />;
+    Output = <LazyToolCodeBlock code={output} />;
   }
 
   return (

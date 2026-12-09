@@ -8,7 +8,7 @@ import { storage } from "@workbench/services/storage/runtime";
 import { reportStorageError } from "@workbench/services/storage/status";
 import { StorageError } from "@infinite-canvas/shared/storage-data";
 import { PluginError } from "@infinite-canvas/shared/plugins";
-import { assetLibraryKey, assetLibrarySchema, defaultAssetFolderId, type StoredAsset, type StoredAssetFolder } from "@infinite-canvas/shared/sync-records";
+import { assetLibraryKey, assetLibrarySchema, defaultAssetFolderId, type AssetLibraryEdits, type StoredAsset, type StoredAssetFolder } from "@infinite-canvas/shared/sync-records";
 import { previewUrlFor } from "@workbench/services/image-storage";
 
 export type Asset = StoredAsset;
@@ -39,13 +39,80 @@ export function assetCoverUrl(asset: Asset) {
     return asset.kind === "image" ? asset.coverUrl || previewUrlFor(asset.data.storageKey) : asset.coverUrl;
 }
 
+type PendingAssetWrite =
+    | { kind: "full"; key: string; value: string }
+    | { kind: "edits"; edits: AssetLibraryEdits };
+
+const ASSET_WRITE_DEBOUNCE_MS = 250;
+
 let lastLocalAssets: Asset[] = [];
 let lastLocalFolders: AssetFolder[] = [];
 let fullReplacement: { assets: Asset[]; folders: AssetFolder[] } | undefined;
 let reloadSyncAssets = false;
-const pendingWrites: Array<() => Promise<unknown>> = [];
+const pendingWrites: PendingAssetWrite[] = [];
+let inflightWrite: PendingAssetWrite | undefined;
 let assetWrite: Promise<void> | undefined;
+let assetWriteTimer: ReturnType<typeof setTimeout> | undefined;
+const scheduledWriteWaiters = new Set<{ resolve: () => void; reject: (error: unknown) => void }>();
 const registeringMedia = new Map<string, Promise<string | null>>();
+
+function mergeEntityEdits<T extends { id: string }>(
+    base: { put: T[]; remove: string[] },
+    next: { put: T[]; remove: string[] },
+): { put: T[]; remove: string[] } {
+    const nextPutIds = new Set(next.put.map((item) => item.id));
+    const nextRemoveIds = new Set(next.remove);
+    const put: T[] = [
+        ...next.put,
+        ...base.put.filter((item) => !nextPutIds.has(item.id) && !nextRemoveIds.has(item.id)),
+    ];
+    const remove = [
+        ...new Set([
+            ...base.remove.filter((id) => !nextPutIds.has(id)),
+            ...next.remove,
+        ]),
+    ];
+    return { put, remove };
+}
+
+/** 合并短时间内连续产生的资产库增量编辑，保持与逐条 applyAssetEdits 一致的结果。 */
+export function mergeAssetEdits(base: AssetLibraryEdits, next: AssetLibraryEdits): AssetLibraryEdits {
+    const assets = mergeEntityEdits(base, next);
+    const folders = base.folders || next.folders
+        ? mergeEntityEdits(base.folders ?? { put: [], remove: [] }, next.folders ?? { put: [], remove: [] })
+        : undefined;
+    return folders && (folders.put.length || folders.remove.length)
+        ? { ...assets, folders }
+        : assets;
+}
+
+function enqueuePendingWrite(entry: PendingAssetWrite) {
+    if (entry.kind === "edits") {
+        const tail = pendingWrites.at(-1);
+        if (tail?.kind === "edits" && tail !== inflightWrite) {
+            tail.edits = mergeAssetEdits(tail.edits, entry.edits);
+            return;
+        }
+    }
+    pendingWrites.push(entry);
+}
+
+function clearAssetWriteTimer() {
+    if (assetWriteTimer !== undefined) {
+        clearTimeout(assetWriteTimer);
+        assetWriteTimer = undefined;
+    }
+}
+
+function settleScheduledWaiters(error?: unknown) {
+    if (!scheduledWriteWaiters.size) return;
+    const waiters = [...scheduledWriteWaiters];
+    scheduledWriteWaiters.clear();
+    for (const waiter of waiters) {
+        if (error !== undefined) waiter.reject(error);
+        else waiter.resolve();
+    }
+}
 
 type GeneratedAsset = Omit<ImageAsset, "id" | "createdAt" | "updatedAt"> | Omit<VideoAsset, "id" | "createdAt" | "updatedAt"> | Omit<AudioAsset, "id" | "createdAt" | "updatedAt">;
 
@@ -53,13 +120,14 @@ function resultSource(asset: GeneratedAsset) {
     return asset.data.storageKey ?? (asset.kind === "image" ? asset.data.dataUrl : asset.data.url);
 }
 
-export async function saveGeneratedAsset(asset: GeneratedAsset): Promise<boolean> {
+export async function saveGeneratedAsset(asset: GeneratedAsset, options?: { immediate?: boolean }): Promise<boolean> {
     const existing = asset.data.storageKey
         ? useAssetStore.getState().assets.find((item) => item.kind !== "text" && item.data.storageKey === asset.data.storageKey)
         : undefined;
     if (existing) return existing.kind === asset.kind;
     const id = useAssetStore.getState().addAsset(asset);
-    await flushAssetWrites();
+    if (options?.immediate === false) await waitForScheduledAssetWrites();
+    else await flushAssetWrites();
     const stored = useAssetStore.getState().assets.find((item) => item.id === id);
     return stored?.kind === asset.kind && stored.data.storageKey === asset.data.storageKey && resultSource(stored) === resultSource(asset);
 }
@@ -120,7 +188,7 @@ async function registerMediaAssetOnce(input: MediaAssetInput): Promise<string | 
     const asset: GeneratedAsset = input.kind === "image"
         ? { ...common, kind: "image", data: { storageKey: input.storageKey, dataUrl: input.url, width: input.width, height: input.height, bytes: input.bytes, mimeType: input.mimeType } }
         : { ...common, kind: input.kind, data: { storageKey: input.storageKey, url: input.url, width: input.width, height: input.height, bytes: input.bytes, mimeType: input.mimeType } };
-    if (!await saveGeneratedAsset(asset)) return null;
+    if (!await saveGeneratedAsset(asset, { immediate: false })) return null;
     return useAssetStore.getState().assets.find((item) => sameMediaAsset(item, input))?.id ?? null;
 }
 
@@ -128,26 +196,80 @@ function assertAssetsLoaded() {
     if (!useAssetStore.getState().hydrated) throw new StorageError("STORAGE_UNAVAILABLE");
 }
 
+async function runPendingWrite(entry: PendingAssetWrite) {
+    if (entry.kind === "full") {
+        await storage.state.setItem(entry.key, entry.value);
+        return;
+    }
+    if (!entry.edits.put.length && !entry.edits.remove.length && !entry.edits.folders?.put.length && !entry.edits.folders?.remove.length) return;
+    await storage.editAssetLibrary(entry.edits);
+}
+
 function savePendingAssetWrites() {
-    const last = pendingWrites.at(-1)!;
+    clearAssetWriteTimer();
+    const last = pendingWrites.at(-1);
+    if (!last) return assetWrite ?? Promise.resolve();
     async function save() {
-        if (!pendingWrites.includes(last)) return;
+        if (!pendingWrites.includes(last!)) return;
         while (pendingWrites.length) {
             const current = pendingWrites[0];
-            await current();
+            inflightWrite = current;
+            try {
+                await runPendingWrite(current);
+            } finally {
+                if (inflightWrite === current) inflightWrite = undefined;
+            }
             pendingWrites.shift();
             if (current === last) return;
         }
     }
     const saved = assetWrite ? assetWrite.then(save, save) : save();
     assetWrite = saved;
-    void saved.then(() => { if (assetWrite === saved) assetWrite = undefined; }, reportStorageError);
+    void saved.then(
+        () => {
+            if (assetWrite === saved) assetWrite = undefined;
+            if (!pendingWrites.length && assetWriteTimer === undefined) settleScheduledWaiters();
+        },
+        (error) => {
+            if (assetWrite === saved) assetWrite = undefined;
+            reportStorageError(error);
+            settleScheduledWaiters(error);
+        },
+    );
     return saved;
 }
 
+function scheduleAssetWrites() {
+    clearAssetWriteTimer();
+    assetWriteTimer = setTimeout(() => {
+        assetWriteTimer = undefined;
+        if (pendingWrites.length) void savePendingAssetWrites();
+        else settleScheduledWaiters();
+    }, ASSET_WRITE_DEBOUNCE_MS);
+}
+
+function waitForScheduledAssetWrites(): Promise<void> {
+    if (!pendingWrites.length && assetWriteTimer === undefined && !assetWrite) return Promise.resolve();
+    if (assetWriteTimer === undefined && !pendingWrites.length && assetWrite) return assetWrite;
+    return new Promise<void>((resolve, reject) => {
+        scheduledWriteWaiters.add({ resolve, reject });
+    });
+}
+
 export async function flushAssetWrites() {
+    clearAssetWriteTimer();
     try { await assetWrite; } catch { /* 显式保存可重试尚未收到回执的编辑。 */ }
     if (pendingWrites.length) await savePendingAssetWrites();
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    const flushOnExit = () => {
+        if (assetWriteTimer !== undefined || pendingWrites.length) {
+            void flushAssetWrites().catch(() => {});
+        }
+    };
+    window.addEventListener("pagehide", flushOnExit);
+    window.addEventListener("beforeunload", flushOnExit);
 }
 
 async function readStoredAssets() {
@@ -176,6 +298,7 @@ export async function readAssetsForSync() {
 
 async function saveSyncedAssets(assets: Asset[]) {
     const previous = useAssetStore.getState().assets;
+    clearAssetWriteTimer();
     const previousWrite = pendingWrites.length ? savePendingAssetWrites() : assetWrite?.catch(() => {});
     const value = JSON.stringify({ state: { assets: assets.map(serializeAsset), folders: useAssetStore.getState().folders }, version: 0 });
     const saved = Promise.resolve(previousWrite).then(async () => {
@@ -268,10 +391,12 @@ export const useAssetStore = create<AssetStore>()(
                 ...createJSONStorage<Pick<AssetStore, "assets" | "folders">>(() => appStateStorage)!,
                 setItem(key, { state: { assets, folders }, version }) {
                     if (!useAssetStore.getState().hydrated) return;
+                    let immediate = false;
                     if (fullReplacement?.assets === assets) {
                         fullReplacement = undefined;
                         const value = JSON.stringify({ state: { assets: assets.map(serializeAsset), folders }, version });
-                        pendingWrites.push(() => storage.state.setItem(key, value));
+                        enqueuePendingWrite({ kind: "full", key, value });
+                        immediate = true;
                     } else {
                         const before = new Map(lastLocalAssets.map((item) => [item.id, item]));
                         const put = assets.filter((item) => {
@@ -292,12 +417,14 @@ export const useAssetStore = create<AssetStore>()(
                                 put, remove,
                                 ...(folderPut.length || folderRemove.length ? { folders: { put: folderPut, remove: folderRemove } } : {}),
                             });
-                            pendingWrites.push(() => storage.editAssetLibrary(edits));
+                            enqueuePendingWrite({ kind: "edits", edits });
                         }
                     }
                     lastLocalAssets = assets;
                     lastLocalFolders = folders;
-                    if (pendingWrites.length) return savePendingAssetWrites();
+                    if (!pendingWrites.length) return;
+                    if (immediate) return savePendingAssetWrites();
+                    scheduleAssetWrites();
                 },
             },
             partialize: (state) => ({ assets: state.assets, folders: state.folders }),

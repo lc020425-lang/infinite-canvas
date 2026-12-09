@@ -124,12 +124,22 @@ export type GatewaySecrets = {
     encryptionKey: string;
 };
 
+export type DailyStatEntry = {
+    total: number;
+    succeeded: number;
+    failed: number;
+    text: number;
+    image: number;
+    video: number;
+};
+
 export type PersistedState = {
     schemaVersion: 1;
     secrets: GatewaySecrets;
     settings: GatewaySettings;
     users: StoredUser[];
     channels: StoredChannel[];
+    dailyStats?: Record<string, DailyStatEntry>;
 };
 
 export type GenerationLog = {

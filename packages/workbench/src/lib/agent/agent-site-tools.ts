@@ -120,7 +120,7 @@ function assetNode(asset: Asset) {
 /** 读取长边不超过 1024 的图片，供模型查看，不写入对话记录。 */
 export async function readViewImage(storageKey: string, signal?: AbortSignal) {
     const blob = await readImageBlob(storageKey, undefined, { signal });
-    const image = await createImageThumbnail(blob, 1024) ?? blob;
+    const image = await createImageThumbnail(blob, 1024).catch(() => undefined) ?? blob;
     const dataUrl = await blobToDataUrl(image);
     return { mimeType: image.type || blob.type || "image/png", data: dataUrl.slice(dataUrl.indexOf(",") + 1) };
 }

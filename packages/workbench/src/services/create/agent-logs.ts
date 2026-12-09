@@ -24,6 +24,11 @@ export type CreateAgentThread = {
 };
 
 const sessionSummaries = new Map<string, string>();
+const inFlightSaves = new Map<string, Promise<void>>();
+const queuedSaves = new Map<string, {
+    thread: CreateAgentThread;
+    waiters: Array<{ resolve: (value: CreateAgentThread) => void; reject: (error: unknown) => void }>;
+}>();
 
 function sessionSummary(thread: CreateAgentThread) {
     return `${thread.title}\n${thread.items.filter((item) => item.role === "user").length}`;
@@ -43,7 +48,7 @@ export async function readAgentThreads(signal?: AbortSignal) {
     return threads.sort((left, right) => right.updatedAt - left.updatedAt);
 }
 
-export function saveAgentThread(thread: CreateAgentThread) {
+function persistAgentThreadOnce(thread: CreateAgentThread) {
     return storage.agentRecords.setItem(thread.id, thread).then((value) => {
         const summary = sessionSummary(thread);
         if (sessionSummaries.get(thread.id) !== summary) {
@@ -54,9 +59,58 @@ export function saveAgentThread(thread: CreateAgentThread) {
     });
 }
 
-export function deleteAgentThread(id: string) {
+/** 按会话 ID 串行并合并高频写入（latest-write-wins），避免并发乱序覆盖。 */
+export function saveAgentThread(thread: CreateAgentThread): Promise<CreateAgentThread> {
+    const existing = queuedSaves.get(thread.id);
+    if (existing) {
+        existing.thread = thread;
+        return new Promise<CreateAgentThread>((resolve, reject) => {
+            existing.waiters.push({ resolve, reject });
+        });
+    }
+    if (inFlightSaves.has(thread.id)) {
+        return new Promise<CreateAgentThread>((resolve, reject) => {
+            queuedSaves.set(thread.id, { thread, waiters: [{ resolve, reject }] });
+        });
+    }
+    return new Promise<CreateAgentThread>((resolve, reject) => {
+        const run = (
+            current: CreateAgentThread,
+            waiters: Array<{ resolve: (value: CreateAgentThread) => void; reject: (error: unknown) => void }>,
+        ) => {
+            const op = persistAgentThreadOnce(current).then(
+                (saved) => {
+                    for (const waiter of waiters) waiter.resolve(saved);
+                },
+                (error) => {
+                    for (const waiter of waiters) waiter.reject(error);
+                },
+            ).finally(() => {
+                const next = queuedSaves.get(current.id);
+                if (next) {
+                    queuedSaves.delete(current.id);
+                    run(next.thread, next.waiters);
+                } else {
+                    inFlightSaves.delete(current.id);
+                }
+            });
+            inFlightSaves.set(current.id, op);
+        };
+        run(thread, [{ resolve, reject }]);
+    });
+}
+
+export async function deleteAgentThread(id: string) {
+    const queued = queuedSaves.get(id);
+    if (queued) {
+        queuedSaves.delete(id);
+        for (const waiter of queued.waiters) waiter.resolve(queued.thread);
+    }
+    const active = inFlightSaves.get(id);
+    if (active) await active.catch(() => undefined);
     sessionSummaries.delete(id);
-    return storage.agentRecords.removeItem(id).then(() => { notifyCreateSessionsChanged(); });
+    await storage.agentRecords.removeItem(id);
+    notifyCreateSessionsChanged();
 }
 
 export function agentSession(thread: CreateAgentThread): CreateSession {

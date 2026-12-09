@@ -2,7 +2,7 @@ import { PluginBoundary } from "@workbench/components/plugins/plugin-contributio
 import { nodes } from "@infinite-canvas/plugin-sdk/builtin";
 import { canvasBinding } from "@workbench/lib/plugins/runtime";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { getPluginErrorMessage } from "@infinite-canvas/shared/plugins";
@@ -99,6 +99,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     const background = isGroup || appearance.background === "transparent" ? "transparent" : theme.node.fill;
     const isActive = isConnectionTarget || isSelected || isFocusRelated;
     const titleInputRef = useRef<HTMLInputElement>(null);
+    const scaleRef = useRef(scale);
     const resizeRef = useRef({
         isResizing: false,
         corner: "bottom-right" as ResizeCorner,
@@ -111,6 +112,10 @@ export const CanvasNode = React.memo(function CanvasNode({
         keepRatio: false,
         ratio: 1,
     });
+
+    useLayoutEffect(() => {
+        scaleRef.current = scale;
+    }, [scale]);
 
     useEffect(() => {
         setTitleDraft(data.title || "");
@@ -144,8 +149,9 @@ export const CanvasNode = React.memo(function CanvasNode({
         (event: MouseEvent) => {
             if (!resizeRef.current.isResizing) return;
 
-            const dx = (event.clientX - resizeRef.current.startX) / scale;
-            const dy = (event.clientY - resizeRef.current.startY) / scale;
+            const currentScale = pluginHost?.canvas.getSnapshot().viewport.k ?? scaleRef.current;
+            const dx = (event.clientX - resizeRef.current.startX) / currentScale;
+            const dy = (event.clientY - resizeRef.current.startY) / currentScale;
             const minWidth = 220;
             const minHeight = 160;
             const startRight = resizeRef.current.startLeft + resizeRef.current.startWidth;
@@ -178,7 +184,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 y: fromTop ? startBottom - height : resizeRef.current.startTop,
             });
         },
-        [data.id, onResize, scale],
+        [data.id, onResize, pluginHost],
     );
 
     const handleResizeUp = useCallback(() => {
