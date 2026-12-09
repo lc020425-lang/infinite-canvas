@@ -1003,3 +1003,45 @@ for (const fixture of fixtures) {
         }
     });
 }
+
+test("openai-text 与 openai-chat-text 在工具模式下仅在显式思考强度时传递 reasoning 选项", async () => {
+    for (const id of ["openai-text", "openai-chat-text"] as const) {
+        const script = builtinCallScripts.find((item) => item.id === id)!;
+        const main = new Function(script.source + "\nreturn main;")();
+        const calls: Array<{ protocol: string; settings: Record<string, unknown> }> = [];
+        for (const reasoningEffort of [undefined, "", "auto", "medium"] as const) {
+            await main({
+                capability: "text",
+                model: "gpt-6.2-astra",
+                baseUrl: root + "/v1",
+                apiKey: "test-key",
+                messages,
+                tools: { list_models: {} },
+                reasoningEffort,
+                utils: {
+                    runTextAgent: async (protocol: string, settings: Record<string, unknown>) => {
+                        calls.push({ protocol, settings });
+                        return { text: "ok", messages: [] };
+                    },
+                },
+            });
+        }
+        const expectedProtocol = id === "openai-text" ? "responses" : "chat-completions";
+        assert.equal(calls.length, 4);
+        for (const [idx, call] of calls.entries()) {
+            assert.equal(call.protocol, expectedProtocol);
+            const openai = (call.settings.providerOptions as { openai?: Record<string, unknown> }).openai!;
+            assert.equal(openai.store, false);
+            if (idx < 3) {
+                assert.equal("reasoningEffort" in openai, false, `${id} should omit reasoningEffort for empty/auto`);
+                assert.equal("forceReasoning" in openai, false, `${id} should omit forceReasoning for empty/auto`);
+            } else {
+                assert.equal(openai.reasoningEffort, "medium");
+                if (id === "openai-text") {
+                    assert.equal(openai.forceReasoning, true);
+                    assert.equal(openai.reasoningSummary, "detailed");
+                }
+            }
+        }
+    }
+});

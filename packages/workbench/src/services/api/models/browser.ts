@@ -2,7 +2,7 @@ import { network } from "@workbench/services/network/runtime";
 import { executeModel } from "@infinite-canvas/model-runtime/execute";
 import type { ModelCall } from "@infinite-canvas/shared/model-execution";
 import { callScriptsSaved, useCallScriptStore } from "@workbench/stores/use-call-script-store";
-import { channelWrites, findModelGroup, useConfigStore } from "@workbench/stores/use-config-store";
+import { channelWrites, findModelGroup, loadChannelConfig, useConfigStore } from "@workbench/stores/use-config-store";
 import { workspaceConfigWrites } from "@workbench/stores/use-workspace-config-store";
 import { createBrowserScriptHost } from "../model-plugin";
 import type { ModelAdapter, ModelRequestOptions } from "./types";
@@ -12,7 +12,7 @@ import { imageToDataUrl } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
 import { builtinCallScripts } from "@infinite-canvas/model-runtime/call-scripts/builtin";
 import { tuhuiImage, tuhuiVideo } from "@infinite-canvas/model-runtime/call-scripts/tuhui";
-import { gatewayBase, gatewayGroup, gatewayId, logoutGateway, memberCredential, refreshGatewayMember } from "../../tuhui";
+import { gatewayBase, gatewayGroup, gatewayId, getGatewayMemberSnapshot, logoutGateway, memberCredential, refreshGatewayMember } from "../../tuhui";
 
 const ALLOWED_GATEWAY_TEXT_SCRIPTS = new Set(["openai-chat-text", "openai-text", "anthropic-text", "gemini-text"]);
 
@@ -109,6 +109,10 @@ export function createBrowserModels(): ModelAdapter {
                     const response = await fetch(target, { ...init, headers, credentials: "omit" });
                     if (response.status === 401 || response.status === 403) {
                         await probeGatewaySessionAndLogout(init?.signal ?? undefined);
+                    }
+                    if ((response.status === 403 || response.status === 404) && !init?.signal?.aborted && getGatewayMemberSnapshot()) {
+                        // 管理员可能切换了渠道协议或停用了渠道，后台同步最新目录以便下次重试生效。
+                        void loadChannelConfig().catch(() => undefined);
                     }
                     return response;
                 } catch (error) {

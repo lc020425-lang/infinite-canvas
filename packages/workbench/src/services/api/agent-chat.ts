@@ -11,6 +11,7 @@ import { callScriptsReady } from "@workbench/stores/use-call-script-store";
 import { createCanvasTools } from "@workbench/lib/agent/canvas-tools";
 import { runModelCall } from "./model-plugin";
 import type { TextAgentResult } from "./text-agent";
+import { formatTextAgentError } from "./text-agent-errors";
 
 const instructions = "你是图绘助手。先用 canvas_get_state 读取精简概览，需要完整内容时用 canvas_get_nodes 按 ID 查询；选中内容用 selectedOnly，批量修改用 canvas_apply_ops。写操作只返回本次变化，无需每次再读取全图。用 canvas_list_models 查询模型，不猜模型名；生成统一用 canvas_create_generation_flow，autoRun=true 提交生成，false 只创建流程。只操作当前项目，尊重节点原始内容与图片比例。需要分组时用 canvas_apply_ops 的 group_nodes 创建真实组，不要用文本标题代替；成员用 set_group_members 调整，ungroup_nodes 解散。移动组会带动成员，删除组会保留成员。用户上传的参考图可以直接查看；将原图或「我的素材」放入画布时用 canvas_insert_media（参考图传 storageKey，素材传 assetId），不要重画、编造图片地址或编码。需要早先的参考图时用 canvas_list_references；画布上已有参考图或商品图时，编写生图提示词前必须先调用 canvas_view_image 实际查看图片内容，严格忠实于图片中真实展示的商品主体、款式、颜色与材质，严禁凭空猜测或虚构其他无关商品；插入后返回的节点 ID 可以用于生成流程的 referenceNodeIds。生成任务提交后使用 generation_get_status 查询结果，不要把已提交说成已完成。工具失败或操作中断后先确认画布实际状态，不重复提交付费生成。不要向用户暴露密钥、内部错误或工具的原始响应。使用中文回答。";
 
@@ -172,8 +173,8 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
                     });
                     history.updateThread(threadId, { items, messages: [...messages], contextMessages: [...contextMessages], contextTokens });
                 } else if (event.type === "text-delta") {
-                    const item = items.find((item) => item.id === assistantId)!;
-                    updateItem(assistantId, { text: item.text + event.text });
+                    const item = items.find((item) => item.id === assistantId);
+                    if (item) updateItem(assistantId, { text: item.text + event.text });
                 } else if (event.type === "tool-call") {
                     const id = nanoid();
                     toolItemIds.set(event.toolCallId, id);
@@ -203,13 +204,15 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
         signal.throwIfAborted();
         if (!result.text) throw new Error("TEXT_EMPTY");
     } catch (error) {
-        if (error instanceof Error && error.message === "TEXT_PROXY_FAILED") failureMessage = "使用本地代理的请求未能完成，请确认代理已启动，并在设置的「本地代理」中测试连接。";
-        if (error instanceof Error && error.message === "TEXT_NETWORK_FAILED") failureMessage = "无法连接所选渠道，请检查网络与渠道地址；如果服务不允许网页直接访问，可在设置中配置本地代理后重试。";
-        if (error instanceof Error && error.message === "CHAT_COMPACTION_FAILED") failureMessage = "上下文压缩未完成，本次发送已停止。原有内容仍保留，请重试压缩后继续。";
-        if (error instanceof Error && error.message === "CHAT_CONTEXT_TOO_RECENT") failureMessage = "最近两轮内容需要保留，目前没有更早的内容可以压缩。请新建对话，或选择上下文容量更大的模型。";
-        if (error instanceof Error && error.message === "CHAT_REFERENCE_MISSING") failureMessage = "参考图暂时无法读取，请重新添加图片后发送。";
-        if (error instanceof Error && error.message === "TEXT_REASONING_UNSUPPORTED") failureMessage = "当前模型的调用方式不支持所选思考强度，请选择自动或其他档位。";
-        const text = signal.aborted ? "已停止本次回复，已完成的画布操作会保留。" : failureMessage;
+        if (!signal.aborted) console.error("[agent] run failed", error);
+        const text = signal.aborted
+            ? "已停止本次回复，已完成的画布操作会保留。"
+            : error instanceof Error && error.message === "CHAT_STORAGE_UNAVAILABLE"
+                ? failureMessage
+                : formatTextAgentError(error, {
+                    mode: "canvas",
+                    fallback: failureMessage,
+                });
         items = items.map((item) => item.status === "running" ? { ...item, status: "failed" } : item);
         items.push({ id: nanoid(), role: "error", text });
         history.updateThread(threadId, { items, messages: [...messages], contextMessages: [...contextMessages], contextTokens });

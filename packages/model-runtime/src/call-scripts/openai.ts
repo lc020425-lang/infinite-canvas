@@ -90,7 +90,7 @@ return data.data || data.images || data.results;`),
         invertInDark: true,
         capability: "text",
         source: createCallScriptSource("text", String.raw`if (params.tools) {
-    const reasoningModel = params.reasoningEffort !== "auto";
+    const reasoningModel = Boolean(params.reasoningEffort && params.reasoningEffort !== "auto");
     return params.utils.runTextAgent("responses", {
         providerOptions: {
             openai: {
@@ -129,7 +129,7 @@ await utils.stream(
             model,
             input,
             stream: true,
-            ...(reasoningEffort === "auto" ? {} : { reasoning: { effort: reasoningEffort } }),
+            ...(!reasoningEffort || reasoningEffort === "auto" ? {} : { reasoning: { effort: reasoningEffort } }),
         },
     },
     (event) => {
@@ -500,7 +500,7 @@ return results.flat();`),
         providerOptions: {
             openai: {
                 store: false,
-                ...(params.reasoningEffort !== "auto" ? { reasoningEffort: params.reasoningEffort } : {}),
+                ...(params.reasoningEffort && params.reasoningEffort !== "auto" ? { reasoningEffort: params.reasoningEffort } : {}),
             },
         },
     });
@@ -537,7 +537,7 @@ await utils.stream(
             model,
             messages: input,
             stream: true,
-            ...(reasoningEffort === "auto" ? {} : { reasoning_effort: reasoningEffort }),
+            ...(!reasoningEffort || reasoningEffort === "auto" ? {} : { reasoning_effort: reasoningEffort }),
         },
     },
     (event) => {

@@ -1,6 +1,6 @@
 import { createParser } from "eventsource-parser";
 import { network } from "@workbench/services/network/runtime";
-import { ToolLoopAgent, wrapLanguageModel, type ModelMessage } from "ai";
+import { RetryError, ToolLoopAgent, wrapLanguageModel, type ModelMessage, type TextStreamPart, type ToolSet } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
@@ -13,12 +13,34 @@ import { gatewayBase, gatewayGroup } from "@workbench/services/tuhui";
 import type { RunPluginArgs } from "./model-plugin";
 import { compactAgentContext } from "./agent-context";
 import { hoistChatCompletionToolImages } from "./text-agent-tool-images";
+import { isRetryableTextAgentError } from "./text-agent-errors";
 import { getImageBlob } from "@workbench/services/image-storage";
 
 export { hoistChatCompletionToolImages };
 export type TextAgentSettings = Pick<ConstructorParameters<typeof ToolLoopAgent>[0], "providerOptions" | "maxOutputTokens">;
 
 export type TextAgentResult = { text: string; messages: ModelMessage[] };
+
+const MAX_TEXT_AGENT_RETRIES = 2;
+const PRE_OUTPUT_RETRY_BASE_MS = 1000;
+
+function sleepWithAbort(ms: number, signal?: AbortSignal) {
+    return new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+            return;
+        }
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+        }, ms);
+        signal?.addEventListener("abort", onAbort, { once: true });
+    });
+}
 
 /**
  * Chat Completions 兼容服务（如 DeepSeek）把思考放在 delta.reasoning_content，
@@ -39,7 +61,8 @@ function reasoningText(value: unknown, depth = 0): string {
 }
 
 function forwardReasoning(response: Response, onDelta: (text: string) => void) {
-    if (!response.body) return response;
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (!response.ok || !response.body || !contentType.includes("text/event-stream")) return response;
     const [body, monitor] = response.body.tee();
     void (async () => {
         const reader = monitor.getReader();
@@ -87,12 +110,18 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
     const address = new URL(baseInput);
     const version = protocol === "gemini" ? "v1beta" : "v1";
     if (!/\/v1(?:beta)?\/?$/.test(address.pathname)) address.pathname += `${address.pathname.endsWith("/") ? "" : "/"}${version}`;
+    let markAttemptOutput: (() => void) | null = null;
     const options = {
         apiKey: managed ? "gateway" : config.apiKey,
         baseURL: address.href.replace(/\/$/, ""),
         fetch: async (url: RequestInfo | URL, init?: RequestInit) => {
             const response = await models.fetchText(config, protocol, String(url), init);
-            return (protocol === "chat-completions" || protocol === "responses") && args.onReasoningDelta ? forwardReasoning(response, args.onReasoningDelta) : response;
+            return (protocol === "chat-completions" || protocol === "responses") && args.onReasoningDelta
+                ? forwardReasoning(response, (delta) => {
+                    markAttemptOutput?.();
+                    args.onReasoningDelta?.(delta);
+                })
+                : response;
         },
     };
     const baseModel = protocol === "gemini" ? createGoogleGenerativeAI(options)(config.model)
@@ -113,8 +142,13 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
         stopWhen: args.stopWhen ?? [],
         toolCallConcurrency: 1,
         onStepStart: args.onAgentStepStart,
-        onStepEnd: args.onAgentStepEnd,
-        maxRetries: 0,
+        onStepEnd: args.onAgentStepEnd
+            ? (step) => {
+                markAttemptOutput?.();
+                return args.onAgentStepEnd!(step);
+            }
+            : undefined,
+        maxRetries: MAX_TEXT_AGENT_RETRIES,
         maxOutputTokens: settings.maxOutputTokens,
         prepareStep: async ({ messages, steps }) => {
             signal?.throwIfAborted();
@@ -149,18 +183,76 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
         })),
         providerOptions: settings.providerOptions,
     });
-    const result = await agent.stream({ messages: args.messages as ModelMessage[], abortSignal: signal });
-    let text = "";
-    for await (const event of result.fullStream) {
-        if (event.type === "error") throw event.error;
-        args.onAgentEvent?.(event);
-        if (event.type === "text-delta") {
-            text += event.text;
-            args.onDelta?.(text);
+    for (let attempt = 0; ; attempt += 1) {
+        signal?.throwIfAborted();
+        let hasOutput = false;
+        let text = "";
+        let pendingStartStep: TextStreamPart<ToolSet> | null = null;
+        let shouldRetry = false;
+        const flushStartStep = () => {
+            if (pendingStartStep) {
+                const buffered = pendingStartStep;
+                pendingStartStep = null;
+                args.onAgentEvent?.(buffered);
+            }
+        };
+        markAttemptOutput = () => {
+            hasOutput = true;
+            flushStartStep();
+        };
+        const result = await agent.stream({ messages: args.messages as ModelMessage[], abortSignal: signal });
+        for await (const event of result.fullStream) {
+            if (event.type === "error") {
+                if (
+                    !hasOutput
+                    && !signal?.aborted
+                    && attempt < MAX_TEXT_AGENT_RETRIES
+                    && !RetryError.isInstance(event.error)
+                    && isRetryableTextAgentError(event.error)
+                ) {
+                    shouldRetry = true;
+                    void Promise.resolve(result.finishReason).catch(() => undefined);
+                    void Promise.resolve(result.text).catch(() => undefined);
+                    void Promise.resolve(result.responseMessages).catch(() => undefined);
+                    break;
+                }
+                flushStartStep();
+                throw event.error;
+            }
+            if (event.type === "start-step") {
+                if (!hasOutput) {
+                    pendingStartStep = event;
+                } else {
+                    args.onAgentEvent?.(event);
+                }
+                continue;
+            }
+            if (
+                event.type === "text-delta"
+                || event.type === "reasoning-delta"
+                || event.type === "tool-call"
+                || event.type === "tool-result"
+                || event.type === "tool-error"
+                || event.type === "finish-step"
+            ) {
+                hasOutput = true;
+                flushStartStep();
+                args.onAgentEvent?.(event);
+                if (event.type === "text-delta") {
+                    text += event.text;
+                    args.onDelta?.(text);
+                }
+                continue;
+            }
+            args.onAgentEvent?.(event);
         }
+        if (shouldRetry) {
+            await sleepWithAbort(PRE_OUTPUT_RETRY_BASE_MS * (attempt + 1), signal);
+            continue;
+        }
+        signal?.throwIfAborted();
+        const finishReason = await result.finishReason;
+        if (finishReason === "length" || finishReason === "content-filter" || finishReason === "error") throw new Error("TEXT_INCOMPLETE");
+        return { text: await result.text, messages: await result.responseMessages };
     }
-    signal?.throwIfAborted();
-    const finishReason = await result.finishReason;
-    if (finishReason === "length" || finishReason === "content-filter" || finishReason === "error") throw new Error("TEXT_INCOMPLETE");
-    return { text: await result.text, messages: await result.responseMessages };
 }

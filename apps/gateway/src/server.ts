@@ -13,6 +13,7 @@ import type { ChannelCategory, GatewayDefaults, GenerateInput, GenerateVideoInpu
 const MAX_GENERATE_BODY_BYTES = 24 * 1024 * 1024;
 const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
 const TEXT_PROXY_TIMEOUT_MS = 5 * 60 * 1000;
+const DEFAULT_TEXT_PROXY_HEADERS_TIMEOUT_MS = 55_000;
 const SAFE_UPLOAD_FILENAME = /^[a-zA-Z0-9._-]+$/;
 
 const STATIC_MIME: Record<string, string> = {
@@ -213,6 +214,173 @@ function validateTextProxySubpath(protocol: StoredChannel["protocol"], rawSubpat
     throw new StoreError(400, "不支持的对话渠道协议");
 }
 
+function extractInlineTextError(payload: unknown): string | null {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+    const rec = payload as {
+        type?: unknown;
+        error?: unknown;
+        message?: unknown;
+        response?: { error?: unknown; status?: unknown };
+    };
+    const formatErr = (val: unknown): string | null => {
+        if (typeof val === "string" && val.trim()) return val.trim();
+        if (val && typeof val === "object") {
+            const obj = val as { message?: unknown; code?: unknown; type?: unknown };
+            if (typeof obj.message === "string" && obj.message.trim()) return obj.message.trim();
+            if (typeof obj.code === "string" && obj.code.trim()) return obj.code.trim();
+            if (typeof obj.type === "string" && obj.type.trim()) return obj.type.trim();
+        }
+        return null;
+    };
+    const direct = formatErr(rec.error);
+    if (direct) return direct;
+    const nested = formatErr(rec.response?.error);
+    if (nested) return nested;
+    if (rec.type === "error") {
+        return formatErr(rec.message) ?? "Upstream SSE error";
+    }
+    if (rec.type === "response.failed") {
+        return formatErr(rec.message) ?? "Upstream response failed";
+    }
+    return null;
+}
+
+/**
+ * Zero-buffering inline error sniffer for HTTP-200 SSE/JSON text proxy responses.
+ * Never alters or delays forwarded chunks; only records upstream error payloads for accurate gateway logging.
+ */
+function createTextStreamErrorSniffer(contentType: string): {
+    feed: (chunk: Uint8Array) => void;
+    finish: () => string | null;
+} {
+    const lowerCt = contentType.toLowerCase();
+    const MAX_SNIFF_BYTES = 64 * 1024;
+
+    if (lowerCt.includes("text/event-stream")) {
+        const decoder = new TextDecoder();
+        let lineBuf = "";
+        let currentEvent = "";
+        let dataLines: string[] = [];
+        let dataChars = 0;
+        let overflowedEvent = false;
+        let detectedError: string | null = null;
+
+        const dispatchEvent = () => {
+            if (!detectedError && !overflowedEvent && dataLines.length > 0) {
+                const data = dataLines.join("\n").trim();
+                if (data && data !== "[DONE]") {
+                    try {
+                        const parsed = JSON.parse(data) as unknown;
+                        const extracted = extractInlineTextError(parsed);
+                        if (extracted) {
+                            detectedError = extracted;
+                        } else if (currentEvent === "error") {
+                            detectedError = data.slice(0, 300);
+                        }
+                    } catch {
+                        if (currentEvent === "error") {
+                            detectedError = data.slice(0, 300);
+                        }
+                    }
+                }
+            }
+            currentEvent = "";
+            dataLines = [];
+            dataChars = 0;
+            overflowedEvent = false;
+        };
+
+        const processLine = (rawLine: string) => {
+            const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+            if (line === "") {
+                dispatchEvent();
+                return;
+            }
+            if (line.startsWith(":")) return;
+            if (line.startsWith("event:")) {
+                currentEvent = line.slice(6).trim().toLowerCase();
+            } else if (line.startsWith("data:")) {
+                if (overflowedEvent) return;
+                const value = line.slice(5).trimStart();
+                dataChars += value.length;
+                if (dataChars > MAX_SNIFF_BYTES) {
+                    overflowedEvent = true;
+                    dataLines = [];
+                    return;
+                }
+                dataLines.push(value);
+            }
+        };
+
+        return {
+            feed(chunk: Uint8Array) {
+                if (detectedError) return;
+                lineBuf += decoder.decode(chunk, { stream: true });
+                let nl = lineBuf.indexOf("\n");
+                while (nl !== -1) {
+                    processLine(lineBuf.slice(0, nl));
+                    lineBuf = lineBuf.slice(nl + 1);
+                    if (detectedError) {
+                        lineBuf = "";
+                        return;
+                    }
+                    nl = lineBuf.indexOf("\n");
+                }
+                if (lineBuf.length > MAX_SNIFF_BYTES) {
+                    overflowedEvent = true;
+                    lineBuf = "";
+                }
+            },
+            finish() {
+                if (!detectedError) {
+                    lineBuf += decoder.decode();
+                    if (lineBuf) {
+                        processLine(lineBuf);
+                        lineBuf = "";
+                    }
+                    dispatchEvent();
+                }
+                return detectedError;
+            },
+        };
+    }
+
+    if (lowerCt.includes("json")) {
+        const decoder = new TextDecoder();
+        let bodyText = "";
+        let bytesRead = 0;
+        let overflowed = false;
+        return {
+            feed(chunk: Uint8Array) {
+                if (overflowed) return;
+                bytesRead += chunk.byteLength;
+                if (bytesRead > MAX_SNIFF_BYTES) {
+                    overflowed = true;
+                    bodyText = "";
+                    return;
+                }
+                bodyText += decoder.decode(chunk, { stream: true });
+            },
+            finish() {
+                if (overflowed) return null;
+                bodyText += decoder.decode();
+                const trimmed = bodyText.trim();
+                if (!trimmed) return null;
+                try {
+                    return extractInlineTextError(JSON.parse(trimmed));
+                } catch {
+                    return null;
+                }
+            },
+        };
+    }
+
+    return {
+        feed() {},
+        finish() { return null; },
+    };
+}
+
 function buildTextProxyTargetUrl(channel: StoredChannel, subpath: string, originalUrl: URL): string {
     let base = normalizeBaseUrl(channel.baseUrl);
     let cleanSub = subpath.startsWith("/") ? subpath : `/${subpath}`;
@@ -399,6 +567,8 @@ export type GatewayAppOptions = {
     ga4Id?: string;
     baiduId?: string;
     uploadsRetentionDays?: number;
+    textProxyHeadersTimeoutMs?: number;
+    textProxyTimeoutMs?: number;
 };
 
 export async function createGatewayApp(options: GatewayAppOptions = {}) {
@@ -410,6 +580,10 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
     const baiduId = sanitizeAnalyticsId(options.baiduId ?? process.env.ANALYTICS_BAIDU_ID);
     const rawRetention = options.uploadsRetentionDays ?? Number(process.env.UPLOADS_RETENTION_DAYS ?? "14");
     const uploadsRetentionDays = Number.isFinite(rawRetention) && rawRetention >= 0 ? rawRetention : 14;
+    const rawHeadersTimeout = options.textProxyHeadersTimeoutMs ?? Number(process.env.GATEWAY_TEXT_HEADERS_TIMEOUT_MS ?? String(DEFAULT_TEXT_PROXY_HEADERS_TIMEOUT_MS));
+    const textProxyHeadersTimeoutMs = Number.isFinite(rawHeadersTimeout) && rawHeadersTimeout > 0 ? rawHeadersTimeout : DEFAULT_TEXT_PROXY_HEADERS_TIMEOUT_MS;
+    const rawTotalTimeout = options.textProxyTimeoutMs ?? Number(process.env.GATEWAY_TEXT_PROXY_TIMEOUT_MS ?? String(TEXT_PROXY_TIMEOUT_MS));
+    const textProxyTimeoutMs = Number.isFinite(rawTotalTimeout) && rawTotalTimeout > 0 ? rawTotalTimeout : TEXT_PROXY_TIMEOUT_MS;
 
     const store = new GatewayStore({
         dataDir,
@@ -525,9 +699,22 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         await store.recordUserRequest(user.id);
 
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), TEXT_PROXY_TIMEOUT_MS);
+        let headersTimedOut = false;
+        let totalTimedOut = false;
+        let clientAborted = false;
+        const headersTimeoutId = setTimeout(() => {
+            headersTimedOut = true;
+            controller.abort();
+        }, textProxyHeadersTimeoutMs);
+        const timeoutId = setTimeout(() => {
+            totalTimedOut = true;
+            controller.abort();
+        }, textProxyTimeoutMs);
         const onClientClose = () => {
-            if (!res.writableEnded) controller.abort();
+            if (!res.writableEnded) {
+                clientAborted = true;
+                controller.abort();
+            }
         };
         res.on("close", onClientClose);
 
@@ -567,6 +754,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
                     signal: controller.signal,
                 });
             }
+            clearTimeout(headersTimeoutId);
 
             const contentType = upstreamRes.headers.get("content-type") || "application/json; charset=utf-8";
             setSecurityHeaders(res);
@@ -625,13 +813,16 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             });
+            res.flushHeaders();
 
+            const sniffer = createTextStreamErrorSniffer(contentType);
             if (upstreamRes.body) {
                 const reader = upstreamRes.body.getReader();
                 try {
                     for (;;) {
                         const { done, value } = await reader.read();
                         if (done) break;
+                        sniffer.feed(value);
                         if (!res.writableEnded) res.write(value);
                     }
                 } finally {
@@ -643,6 +834,19 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
 
             const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
             const finishedAt = new Date().toISOString();
+            const inlineError = sniffer.finish();
+            if (inlineError) {
+                const safeInline = sanitizeSecret(inlineError, decryptedKey).slice(0, 300);
+                await store.updateLog(logId, {
+                    status: "failed",
+                    upstreamStatus: upstreamRes.status,
+                    publicError: `上游对话服务返回错误：${safeInline.slice(0, 120)}`,
+                    error: safeInline,
+                    durationMs,
+                    finishedAt,
+                });
+                return;
+            }
             await store.recordUserTextSuccess(user.id);
             await store.updateLog(logId, {
                 status: "succeeded",
@@ -653,20 +857,50 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         } catch (error) {
             const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
             const finishedAt = new Date().toISOString();
-            const safeErr = sanitizeSecret(error instanceof Error ? error.message : String(error), decryptedKey).slice(0, 300);
-            await store.updateLog(logId, {
-                status: "failed",
-                publicError: "上游对话服务连接中断或超时",
-                error: safeErr,
-                durationMs,
-                finishedAt,
-            });
-            if (!res.headersSent) {
-                sendJson(res, 502, { error: "无法连接上游对话服务", publicError: "无法连接上游对话服务" });
-            } else if (!res.writableEnded) {
-                res.end();
+            if ((headersTimedOut || totalTimedOut) && !clientAborted) {
+                const isHeadersTimeout = headersTimedOut;
+                const timeoutPublic = isHeadersTimeout
+                    ? "上游对话服务响应超时，请稍后重试"
+                    : "上游对话服务流式传输超时，请稍后重试";
+                const timeoutDiag = isHeadersTimeout
+                    ? `Upstream response headers timed out after ${textProxyHeadersTimeoutMs}ms`
+                    : `Upstream text proxy timed out after ${textProxyTimeoutMs}ms`;
+                await store.updateLog(logId, {
+                    status: "failed",
+                    upstreamStatus: 504,
+                    publicError: timeoutPublic,
+                    error: timeoutDiag,
+                    durationMs,
+                    finishedAt,
+                });
+                if (!res.headersSent) {
+                    sendJson(res, 504, {
+                        error: { message: timeoutPublic, type: "upstream_timeout" },
+                        publicError: timeoutPublic,
+                    });
+                } else if (!res.writableEnded) {
+                    res.end();
+                }
+            } else {
+                const safeErr = sanitizeSecret(error instanceof Error ? error.message : String(error), decryptedKey).slice(0, 300);
+                await store.updateLog(logId, {
+                    status: "failed",
+                    publicError: clientAborted ? "客户端已取消对话请求" : "上游对话服务连接中断或超时",
+                    error: safeErr,
+                    durationMs,
+                    finishedAt,
+                });
+                if (!res.headersSent) {
+                    sendJson(res, 502, {
+                        error: { message: "无法连接上游对话服务", type: "upstream_error" },
+                        publicError: "无法连接上游对话服务",
+                    });
+                } else if (!res.writableEnded) {
+                    res.end();
+                }
             }
         } finally {
+            clearTimeout(headersTimeoutId);
             clearTimeout(timeoutId);
             res.off("close", onClientClose);
         }

@@ -1512,3 +1512,128 @@ test("Security & reliability hardening: text proxy allowlist, secret redaction, 
     const badUri = await jsonRequest("/tuhui/api/generate/status/%E0%A4%A", { token: adminToken });
     assert.equal(badUri.status, 400);
 });
+
+test("Text proxy: HTTP 200 inline SSE errors log as failed (not succeeded) and upstream TTFB hang returns retryable HTTP 504", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ic-gw-text-proxy-"));
+    let mockMode: "chat-overload" | "responses-failed" | "hang-headers" = "chat-overload";
+    const mockSockets: Array<import("node:net").Socket> = [];
+    const mockUpstream = http.createServer((req, res) => {
+        if (mockMode === "hang-headers") {
+            if (req.socket) mockSockets.push(req.socket);
+            // Hold connection open without sending response headers to simulate upstream 0-byte hang
+            return;
+        }
+        if (mockMode === "chat-overload" && req.url === "/v1/chat/completions") {
+            res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+            res.write(`data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", created: 1700000000, model: "gpt-6.2-astra", choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] })}\n\n`);
+            res.end(`data: ${JSON.stringify({ error: { message: "Our servers are currently overloaded. Please try again later.", type: "upstream_error" } })}\n\n`);
+            return;
+        }
+        if (mockMode === "responses-failed" && req.url === "/v1/responses") {
+            res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+            res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "resp_1", status: "in_progress" } })}\n\n`);
+            res.end(`event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { id: "resp_1", status: "failed", error: { code: "server_error", message: "Upstream secret sk-inline-leak-9999 overloaded" } } })}\n\n`);
+            return;
+        }
+        res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => mockUpstream.listen(0, "127.0.0.1", resolve));
+    const mockPort = (mockUpstream.address() as AddressInfo).port;
+    const mockBase = `http://127.0.0.1:${mockPort}/v1`;
+
+    const app = await createGatewayApp({
+        dataDir: tmpDir,
+        webDistDir,
+        adminUsername: "admin",
+        adminPassword: "password123",
+        textProxyHeadersTimeoutMs: 150,
+    });
+    await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const gwPort = (app.server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${gwPort}`;
+
+    try {
+        const loginRes = await fetch(`${base}/tuhui/api/user-auth/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username: "admin", password: "password123" }),
+        });
+        const { token } = (await loginRes.json()) as { token: string };
+
+        const createCh = async (protocol: "openai-chat-text" | "openai-responses-text") => {
+            const res = await fetch(`${base}/tuhui/api/admin/channels`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                body: JSON.stringify({
+                    name: `gpt-${protocol}`,
+                    category: "text",
+                    protocol,
+                    baseUrl: mockBase,
+                    apiKey: "sk-inline-leak-9999",
+                    models: ["gpt-6.2-astra"],
+                    enabled: true,
+                }),
+            });
+            assert.equal(res.status, 201);
+            return ((await res.json()) as { channel: { id: string } }).channel.id;
+        };
+
+        const chatChId = await createCh("openai-chat-text");
+        const respChId = await createCh("openai-responses-text");
+
+        // 1. HTTP 200 inline SSE overload on /v1/chat/completions -> forwarded intact, logged as failed
+        mockMode = "chat-overload";
+        const chatRes = await fetch(`${base}/tuhui/api/text/proxy/${chatChId}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ model: "gpt-6.2-astra", stream: true, messages: [{ role: "user", content: "hi" }] }),
+        });
+        assert.equal(chatRes.status, 200);
+        const chatBody = await chatRes.text();
+        assert.match(chatBody, /Our servers are currently overloaded/);
+
+        const logs1 = app.store.queryLogs({ kind: "text", page: 1, pageSize: 10 }).items;
+        assert.equal(logs1[0].status, "failed");
+        assert.match(logs1[0].error ?? "", /overloaded/i);
+
+        // 2. HTTP 200 inline SSE response.failed on /v1/responses -> logged as failed with secret sanitized
+        mockMode = "responses-failed";
+        const respRes = await fetch(`${base}/tuhui/api/text/proxy/${respChId}/v1/responses`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ model: "gpt-6.2-astra", stream: true, input: [{ role: "user", content: "hi" }] }),
+        });
+        assert.equal(respRes.status, 200);
+        await respRes.text();
+
+        const logs2 = app.store.queryLogs({ kind: "text", page: 1, pageSize: 10 }).items;
+        assert.equal(logs2[0].status, "failed");
+        assert.ok(!(logs2[0].error ?? "").includes("sk-inline-leak-9999"), "API key must be sanitized in gateway logs");
+        assert.match(logs2[0].error ?? "", /overloaded/i);
+
+        // Neither failed text proxy request should increment user's succeededRequests
+        const adminUser = app.store.listUsers().find((u) => u.username === "admin");
+        assert.equal(adminUser?.succeededRequests, 0);
+
+        // 3. Upstream 0-byte header hang times out fast with retryable HTTP 504
+        mockMode = "hang-headers";
+        const hangRes = await fetch(`${base}/tuhui/api/text/proxy/${respChId}/v1/responses`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ model: "gpt-6.2-astra", stream: true, input: [{ role: "user", content: "hi" }] }),
+        });
+        assert.equal(hangRes.status, 504);
+        const hangPayload = (await hangRes.json()) as { error?: { type?: string }; publicError?: string };
+        assert.equal(hangPayload.error?.type, "upstream_timeout");
+        assert.match(hangPayload.publicError ?? "", /响应超时/);
+
+        const logs3 = app.store.queryLogs({ kind: "text", page: 1, pageSize: 10 }).items;
+        assert.equal(logs3[0].status, "failed");
+        assert.equal(logs3[0].upstreamStatus, 504);
+    } finally {
+        for (const s of mockSockets) s.destroy();
+        await app.close();
+        await new Promise<void>((resolve) => mockUpstream.close(() => resolve()));
+        await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+});
