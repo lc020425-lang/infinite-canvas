@@ -241,6 +241,14 @@ export function AlertCircleIcon(props: IconProps) {
     );
 }
 
+export function ChevronLeftIcon(props: IconProps) {
+    return (
+        <BaseIcon {...props}>
+            <path d="m15 18-6-6 6-6" />
+        </BaseIcon>
+    );
+}
+
 export function ChevronRightIcon(props: IconProps) {
     return (
         <BaseIcon {...props}>

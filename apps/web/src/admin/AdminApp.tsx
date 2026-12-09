@@ -85,6 +85,7 @@ function AdminApp() {
     const [apiModalOpen, setApiModalOpen] = useState(false);
     const [health, setHealth] = useState<AdminHealth | null>(null);
     const [refreshKey, setRefreshKey] = useState(0);
+    const mainScrollRef = useRef<HTMLDivElement | null>(null);
 
     useLayoutEffect(() => {
         document.documentElement.classList.toggle("dark", theme === "dark");
@@ -111,6 +112,10 @@ function AdminApp() {
         window.addEventListener("popstate", handlePopState);
         return () => window.removeEventListener("popstate", handlePopState);
     }, []);
+
+    useEffect(() => {
+        mainScrollRef.current?.scrollTo({ top: 0 });
+    }, [activeTab]);
 
     useEffect(() => {
         let active = true;
@@ -195,7 +200,7 @@ function AdminApp() {
     }
 
     if (authState === "checking") {
-        return <main className="grid min-h-dvh place-items-center bg-[#f8fafc] text-sm text-slate-500 dark:bg-[#0a0a0a] dark:text-zinc-400">正在检查管理员会话…</main>;
+        return <main className="grid h-dvh place-items-center overflow-y-auto bg-[#f8fafc] text-sm text-slate-500 dark:bg-[#0a0a0a] dark:text-zinc-400">正在检查管理员会话…</main>;
     }
 
     if (authState === "login" || !member) {
@@ -331,18 +336,18 @@ function AdminApp() {
     );
 
     return (
-        <div className="flex min-h-dvh bg-[#f8fafc] text-slate-900 dark:bg-[#0a0a0a] dark:text-zinc-100">
-            <aside className="sticky top-0 hidden h-dvh w-[228px] shrink-0 border-r border-slate-200/80 bg-white lg:block dark:border-white/10 dark:bg-[#111111]">{sidebarContent}</aside>
+        <div className="flex h-dvh overflow-hidden bg-[#f8fafc] text-slate-900 dark:bg-[#0a0a0a] dark:text-zinc-100">
+            <aside className="hidden h-full w-[228px] shrink-0 overflow-y-auto border-r border-slate-200/80 bg-white lg:block dark:border-white/10 dark:bg-[#111111]">{sidebarContent}</aside>
 
             {sidebarOpen && (
                 <div className="fixed inset-0 z-40 flex lg:hidden">
                     <div className="fixed inset-0 bg-black/40 backdrop-blur-[1px]" onClick={() => setSidebarOpen(false)} />
-                    <aside className="relative z-10 h-full w-[228px] border-r border-slate-200 bg-white shadow-xl dark:border-white/10 dark:bg-[#111111]">{sidebarContent}</aside>
+                    <aside className="relative z-10 h-full w-[228px] overflow-y-auto border-r border-slate-200 bg-white shadow-xl dark:border-white/10 dark:bg-[#111111]">{sidebarContent}</aside>
                 </div>
             )}
 
-            <div className="flex min-w-0 flex-1 flex-col">
-                <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-slate-200/80 bg-white/95 px-4 backdrop-blur-sm sm:px-6 dark:border-white/10 dark:bg-[#111111]/95">
+            <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+                <header className="z-30 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200/80 bg-white/95 px-4 backdrop-blur-sm sm:px-6 dark:border-white/10 dark:bg-[#111111]/95">
                     <div className="flex min-w-0 items-center gap-2.5">
                         <button
                             type="button"
@@ -423,12 +428,14 @@ function AdminApp() {
                     </div>
                 </header>
 
-                <main className="mx-auto w-full max-w-[1360px] flex-1 p-5 sm:p-6">
-                    {activeTab === "overview" && <OverviewView refreshKey={refreshKey} onRequestGlobalRefresh={() => setRefreshKey((prev) => prev + 1)} onUnauthorized={handleUnauthorized} onNavigate={navigate} />}
-                    {activeTab === "channels" && <ChannelsView refreshKey={refreshKey} onUnauthorized={handleUnauthorized} />}
-                    {activeTab === "users" && <UsersView refreshKey={refreshKey} currentUserId={member.id} onUnauthorized={handleUnauthorized} />}
-                    {activeTab === "logs" && <LogsView refreshKey={refreshKey} onUnauthorized={handleUnauthorized} />}
-                </main>
+                <div ref={mainScrollRef} data-admin-scroll-root className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+                    <main className="mx-auto w-full max-w-[1360px] p-5 pb-10 sm:p-6 sm:pb-12">
+                        {activeTab === "overview" && <OverviewView refreshKey={refreshKey} onRequestGlobalRefresh={() => setRefreshKey((prev) => prev + 1)} onUnauthorized={handleUnauthorized} onNavigate={navigate} />}
+                        {activeTab === "channels" && <ChannelsView refreshKey={refreshKey} onUnauthorized={handleUnauthorized} />}
+                        {activeTab === "users" && <UsersView refreshKey={refreshKey} currentUserId={member.id} onUnauthorized={handleUnauthorized} />}
+                        {activeTab === "logs" && <LogsView refreshKey={refreshKey} onUnauthorized={handleUnauthorized} />}
+                    </main>
+                </div>
             </div>
 
             {apiModalOpen && (
@@ -438,7 +445,7 @@ function AdminApp() {
                         aria-modal="true"
                         aria-label="独立网关接口说明"
                         onClick={(event) => event.stopPropagation()}
-                        className="w-full max-w-lg rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xl dark:border-white/10 dark:bg-[#141414]"
+                        className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xl dark:border-white/10 dark:bg-[#141414]"
                     >
                         <div className="mb-4 flex items-center justify-between">
                             <div>

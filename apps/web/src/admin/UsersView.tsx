@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { SelectMenu, type SelectMenuOption } from "./SelectMenu";
 import { AdminApiError, createUser, deleteUser, fetchUsers, formatDateTime, updateUser, type AdminUser } from "./api";
+import { PaginationBar } from "./PaginationBar";
 import { EditIcon, EyeIcon, EyeOffIcon, PlusIcon, RefreshIcon, TrashIcon, XIcon } from "./icons";
+
+const USER_PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
 
 const ROLE_OPTIONS: SelectMenuOption<"member" | "admin">[] = [
     { value: "member", label: "普通成员" },
@@ -20,6 +23,8 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
     const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+    const [userPage, setUserPage] = useState(1);
+    const [userPageSize, setUserPageSize] = useState(20);
 
     const [modalOpen, setModalOpen] = useState(false);
     const [editingUser, setEditingUser] = useState<AdminUser | null>(null);
@@ -72,6 +77,14 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
     }, [load, refreshKey]);
 
     useEffect(() => () => loadAbortRef.current?.abort(), []);
+
+    const userTotalPages = Math.max(1, Math.ceil(users.length / userPageSize));
+    const safeUserPage = Math.min(userPage, userTotalPages);
+    const pagedUsers = users.slice((safeUserPage - 1) * userPageSize, safeUserPage * userPageSize);
+
+    useEffect(() => {
+        if (userPage > userTotalPages) setUserPage(userTotalPages);
+    }, [userPage, userTotalPages]);
 
     function openCreateModal() {
         setEditingUser(null);
@@ -255,7 +268,7 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
                                     </td>
                                 </tr>
                             ) : (
-                                users.map((user) => {
+                                pagedUsers.map((user) => {
                                     const isSelf = user.id === currentUserId;
                                     return (
                                         <tr key={user.id} className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]">
@@ -332,6 +345,23 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
                         </tbody>
                     </table>
                 </div>
+
+                {users.length > USER_PAGE_SIZE_OPTIONS[0] && (
+                    <div className="border-t border-slate-100 px-4 py-3 dark:border-white/8">
+                        <PaginationBar
+                            itemLabel="个账号"
+                            page={safeUserPage}
+                            pageSize={userPageSize}
+                            total={users.length}
+                            pageSizeOptions={USER_PAGE_SIZE_OPTIONS}
+                            onPageChange={setUserPage}
+                            onPageSizeChange={(nextSize) => {
+                                setUserPageSize(nextSize);
+                                setUserPage(1);
+                            }}
+                        />
+                    </div>
+                )}
             </div>
 
             {modalOpen && (
@@ -341,7 +371,7 @@ export function UsersView({ refreshKey, currentUserId, onUnauthorized }: UsersVi
                         aria-modal="true"
                         aria-label={editingUser ? "编辑账号" : "新建账号"}
                         onClick={(event) => event.stopPropagation()}
-                        className="w-full max-w-md rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xl dark:border-white/10 dark:bg-[#141414]"
+                        className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xl dark:border-white/10 dark:bg-[#141414]"
                     >
                         <div className="mb-5 flex items-center justify-between">
                             <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">{editingUser ? `编辑账号 · ${editingUser.username}` : "新建账号"}</h2>

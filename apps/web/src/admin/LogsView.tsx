@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { AdminApiError, clearCompletedLogs, fetchLogs, formatDateTime, formatDurationMs, normalizeLogStatus, resolvePreviewUrl, type AdminCategory, type AdminLogItem } from "./api";
+import { PaginationBar } from "./PaginationBar";
 import { RefreshIcon, SearchIcon, TrashIcon, XIcon } from "./icons";
 import { useVisibleInterval } from "./use-visible-interval";
 
@@ -23,7 +24,18 @@ const STATUS_TABS: { value: string; label: string }[] = [
     { value: "queued", label: "排队中" },
 ];
 
-const PAGE_SIZE = 20;
+const LOG_PAGE_SIZE_OPTIONS = [10, 20, 50, 100] as const;
+const LOG_PAGE_SIZE_STORAGE_KEY = "infinite-canvas:admin:logs-page-size";
+
+function readStoredLogPageSize(): number {
+    try {
+        const raw = Number(localStorage.getItem(LOG_PAGE_SIZE_STORAGE_KEY));
+        if ((LOG_PAGE_SIZE_OPTIONS as readonly number[]).includes(raw)) return raw;
+    } catch {
+        /* ignore storage error */
+    }
+    return 20;
+}
 
 function logKindOf(item: AdminLogItem): AdminCategory {
     if (item.kind === "text" || item.kind === "image" || item.kind === "video") return item.kind;
@@ -61,6 +73,7 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
     const [searchInput, setSearchInput] = useState("");
     const [searchQuery, setSearchQuery] = useState("");
     const [page, setPage] = useState(1);
+    const [pageSize, setPageSize] = useState<number>(() => readStoredLogPageSize());
     const [autoRefresh, setAutoRefresh] = useState(false);
     const [items, setItems] = useState<AdminLogItem[]>([]);
     const [total, setTotal] = useState(0);
@@ -74,6 +87,7 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
     const [brokenMediaUrls, setBrokenMediaUrls] = useState<Set<string>>(() => new Set());
     const loadSeqRef = useRef(0);
     const loadAbortRef = useRef<AbortController | null>(null);
+    const tableTopRef = useRef<HTMLDivElement | null>(null);
 
     const markMediaBroken = useCallback((url: string) => {
         setBrokenMediaUrls((prev) => {
@@ -102,12 +116,12 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
                         status: statusFilter,
                         q: searchQuery,
                         page: targetPage,
-                        pageSize: PAGE_SIZE,
+                        pageSize,
                     },
                     controller.signal,
                 );
                 if (seq !== loadSeqRef.current) return;
-                const maxPage = Math.max(1, Math.ceil(res.total / PAGE_SIZE));
+                const maxPage = Math.max(1, Math.ceil(res.total / pageSize));
                 if (targetPage > maxPage) {
                     setPage(maxPage);
                     return;
@@ -126,7 +140,7 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
                 if (seq === loadSeqRef.current && !silent) setLoading(false);
             }
         },
-        [kindFilter, statusFilter, searchQuery, page, onUnauthorized],
+        [kindFilter, statusFilter, searchQuery, page, pageSize, onUnauthorized],
     );
 
     useEffect(() => {
@@ -164,7 +178,25 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
         }
     }
 
-    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    function handlePageChange(nextPage: number) {
+        setPage(nextPage);
+        const el = tableTopRef.current;
+        if (el && el.getBoundingClientRect().top < 64) {
+            el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+    }
+
+    function handlePageSizeChange(nextSize: number) {
+        const valid = (LOG_PAGE_SIZE_OPTIONS as readonly number[]).includes(nextSize) ? nextSize : 20;
+        try {
+            localStorage.setItem(LOG_PAGE_SIZE_STORAGE_KEY, String(valid));
+        } catch {
+            /* ignore storage error */
+        }
+        setPageSize(valid);
+        setPage(1);
+    }
+
     const selectedLog = selectedLogId ? (items.find((item) => item.id === selectedLogId) ?? (selectedLogFallback?.id === selectedLogId ? selectedLogFallback : null)) : null;
     const selectedKind = selectedLog ? logKindOf(selectedLog) : "image";
     const selectedVideoUrl = selectedLog && selectedKind === "video" ? resolvePreviewUrl(selectedLog.videoUrl ?? selectedLog.mediaUrl) : null;
@@ -303,7 +335,21 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
                 </form>
             </div>
 
-            <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-white/10 dark:bg-[#141414]">
+            <div ref={tableTopRef} className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-white/10 dark:bg-[#141414]">
+                {total > 0 && (
+                    <div className="border-b border-slate-100 px-4 py-2.5 dark:border-white/8">
+                        <PaginationBar
+                            compact
+                            page={page}
+                            pageSize={pageSize}
+                            total={total}
+                            pageSizeOptions={LOG_PAGE_SIZE_OPTIONS}
+                            onPageChange={handlePageChange}
+                            onPageSizeChange={handlePageSizeChange}
+                        />
+                    </div>
+                )}
+
                 <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs">
                         <thead className="border-b border-slate-200/80 bg-slate-50/80 text-slate-500 dark:border-white/10 dark:bg-white/[0.02] dark:text-zinc-400">
@@ -392,28 +438,15 @@ export function LogsView({ refreshKey, onUnauthorized }: LogsViewProps) {
                 </div>
 
                 {total > 0 && (
-                    <div className="flex items-center justify-between border-t border-slate-100 px-4 py-3 text-xs text-slate-500 dark:border-white/8 dark:text-zinc-400">
-                        <span>
-                            第 {page} / {totalPages} 页（共 {total} 条）
-                        </span>
-                        <div className="flex items-center gap-2">
-                            <button
-                                type="button"
-                                disabled={page <= 1}
-                                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                                className="h-7 cursor-pointer rounded-lg border border-slate-200 px-2.5 text-xs text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/10"
-                            >
-                                上一页
-                            </button>
-                            <button
-                                type="button"
-                                disabled={page >= totalPages}
-                                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                                className="h-7 cursor-pointer rounded-lg border border-slate-200 px-2.5 text-xs text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/10"
-                            >
-                                下一页
-                            </button>
-                        </div>
+                    <div className="border-t border-slate-100 px-4 py-3 dark:border-white/8">
+                        <PaginationBar
+                            page={page}
+                            pageSize={pageSize}
+                            total={total}
+                            pageSizeOptions={LOG_PAGE_SIZE_OPTIONS}
+                            onPageChange={handlePageChange}
+                            onPageSizeChange={handlePageSizeChange}
+                        />
                     </div>
                 )}
             </div>

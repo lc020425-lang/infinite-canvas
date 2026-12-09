@@ -58,8 +58,8 @@ export function AdminLogin({ theme, onToggleTheme, initialError = "", initialNot
     }
 
     return (
-        <main className="relative flex min-h-dvh flex-col items-center justify-center bg-[#f8fafc] px-5 py-10 text-slate-900 dark:bg-[#0a0a0a] dark:text-zinc-100">
-            <div className="fixed right-5 top-5 flex items-center gap-2">
+        <main className="relative h-dvh overflow-y-auto bg-[#f8fafc] text-slate-900 dark:bg-[#0a0a0a] dark:text-zinc-100">
+            <div className="fixed right-5 top-5 z-10 flex items-center gap-2">
                 <a
                     href="/"
                     className="inline-flex h-8 items-center gap-1.5 rounded-full border border-blue-200/80 bg-blue-50/80 px-3 text-xs font-semibold text-blue-600 transition-colors hover:bg-blue-100/70 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-400 dark:hover:bg-blue-500/20"
@@ -78,7 +78,8 @@ export function AdminLogin({ theme, onToggleTheme, initialError = "", initialNot
                 </button>
             </div>
 
-            <section className="w-full max-w-sm rounded-2xl border border-slate-200/80 bg-white p-7 shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:border-white/10 dark:bg-[#141414]">
+            <div className="flex min-h-full flex-col items-center justify-center px-5 py-10">
+                <section className="w-full max-w-sm rounded-2xl border border-slate-200/80 bg-white p-7 shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:border-white/10 dark:bg-[#141414]">
                 <div className="mb-6 flex items-center gap-3">
                     <LogoMark className="size-10 shrink-0" />
                     <div>
@@ -169,7 +170,8 @@ export function AdminLogin({ theme, onToggleTheme, initialError = "", initialNot
                         {busy ? "正在登录…" : "进入管理控制台"}
                     </button>
                 </form>
-            </section>
+                </section>
+            </div>
         </main>
     );
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AdminApiError, fetchOverview, formatDurationMs, formatUptime, type AdminCategory, type AdminOverview } from "./api";
+import { PaginationBar } from "./PaginationBar";
 import { ActivityIcon, AlertTriangleIcon, CalendarIcon, CheckCircleIcon, ClockIcon, CpuIcon, ImageIcon, LayersIcon, PlugIcon, RefreshIcon, ServerIcon, ShieldCheckIcon, TagIcon } from "./icons";
 
 type OverviewViewProps = {
@@ -8,6 +9,8 @@ type OverviewViewProps = {
     onUnauthorized: () => void;
     onNavigate: (tab: "overview" | "channels" | "users" | "logs") => void;
 };
+
+const MODEL_PAGE_SIZE = 8;
 
 const DAY_OPTIONS: { value: 1 | 7 | 14 | 30; label: string }[] = [
     { value: 1, label: "今天" },
@@ -56,6 +59,7 @@ export function OverviewView({ refreshKey, onRequestGlobalRefresh, onUnauthorize
     const [data, setData] = useState<AdminOverview | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
+    const [modelPage, setModelPage] = useState(1);
 
     const loadAbortRef = useRef<AbortController | null>(null);
 
@@ -103,6 +107,14 @@ export function OverviewView({ refreshKey, onRequestGlobalRefresh, onUnauthorize
     const maxTrendTotal = Math.max(1, ...(data?.dailyTrend.map((point) => point.total) ?? [1]));
     const isHealthy = !runtime || runtime.health === "healthy";
     const versionBadge = runtime?.version ? (runtime.version.startsWith("v") ? runtime.version : `v${runtime.version}`) : "v1.0.0";
+    const modelStats = data?.modelStats ?? [];
+    const modelTotalPages = Math.max(1, Math.ceil(modelStats.length / MODEL_PAGE_SIZE));
+    const safeModelPage = Math.min(modelPage, modelTotalPages);
+    const pagedModelStats = modelStats.slice((safeModelPage - 1) * MODEL_PAGE_SIZE, safeModelPage * MODEL_PAGE_SIZE);
+
+    useEffect(() => {
+        if (modelPage > modelTotalPages) setModelPage(modelTotalPages);
+    }, [modelPage, modelTotalPages]);
 
     return (
         <div className="grid gap-5">
@@ -132,7 +144,10 @@ export function OverviewView({ refreshKey, onRequestGlobalRefresh, onUnauthorize
                                 <button
                                     key={option.value}
                                     type="button"
-                                    onClick={() => setDays(option.value)}
+                                    onClick={() => {
+                                        setDays(option.value);
+                                        setModelPage(1);
+                                    }}
                                     className={
                                         active
                                             ? "cursor-pointer rounded-lg bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-600 transition-colors dark:bg-blue-500/20 dark:text-blue-300"
@@ -386,41 +401,55 @@ export function OverviewView({ refreshKey, onRequestGlobalRefresh, onUnauthorize
                     <div className="mt-4">
                         <div className="mb-2.5 flex items-center justify-between text-xs">
                             <span className="font-medium text-slate-600 dark:text-zinc-300">模型用量排行</span>
-                            <span className="text-slate-400 dark:text-zinc-500">{data?.modelStats.length ?? 0} 个模型</span>
+                            <span className="text-slate-400 dark:text-zinc-500">{modelStats.length} 个模型</span>
                         </div>
-                        {data && data.modelStats.length > 0 ? (
-                            <div className="overflow-x-auto">
-                                <table className="w-full text-left text-xs">
-                                    <thead className="border-b border-slate-100 text-slate-400 dark:border-white/8 dark:text-zinc-500">
-                                        <tr>
-                                            <th className="pb-2 pr-3 font-medium">渠道 / 模型</th>
-                                            <th className="px-2 pb-2 text-right font-medium">总计</th>
-                                            <th className="px-2 pb-2 text-right font-medium">成功 / 失败</th>
-                                            <th className="pb-2 pl-2 text-right font-medium">平均耗时</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-100 dark:divide-white/8">
-                                        {data.modelStats.map((stat) => (
-                                            <tr key={`${stat.kind ?? "image"}:${stat.provider}:${stat.model}`}>
-                                                <td className="py-2.5 pr-3">
-                                                    <div className="flex items-center gap-1.5 font-medium text-slate-900 dark:text-zinc-100">
-                                                        <span>{stat.model}</span>
-                                                        <StatKindBadge kind={stat.kind} />
-                                                    </div>
-                                                    <div className="text-[11px] text-slate-400 dark:text-zinc-500">{stat.providerLabel || stat.provider}</div>
-                                                </td>
-                                                <td className="px-2 py-2.5 text-right font-medium tabular-nums">{stat.total}</td>
-                                                <td className="px-2 py-2.5 text-right tabular-nums">
-                                                    <span className="text-emerald-600 dark:text-emerald-400">{stat.succeeded}</span>
-                                                    <span className="mx-1 text-slate-300 dark:text-zinc-600">/</span>
-                                                    <span className="text-rose-600 dark:text-rose-400">{stat.failed}</span>
-                                                </td>
-                                                <td className="py-2.5 pl-2 text-right tabular-nums text-slate-500 dark:text-zinc-400">{formatDurationMs(stat.avgLatencyMs)}</td>
+                        {modelStats.length > 0 ? (
+                            <>
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-left text-xs">
+                                        <thead className="border-b border-slate-100 text-slate-400 dark:border-white/8 dark:text-zinc-500">
+                                            <tr>
+                                                <th className="pb-2 pr-3 font-medium">渠道 / 模型</th>
+                                                <th className="px-2 pb-2 text-right font-medium">总计</th>
+                                                <th className="px-2 pb-2 text-right font-medium">成功 / 失败</th>
+                                                <th className="pb-2 pl-2 text-right font-medium">平均耗时</th>
                                             </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100 dark:divide-white/8">
+                                            {pagedModelStats.map((stat) => (
+                                                <tr key={`${stat.kind ?? "image"}:${stat.provider}:${stat.model}`}>
+                                                    <td className="py-2.5 pr-3">
+                                                        <div className="flex items-center gap-1.5 font-medium text-slate-900 dark:text-zinc-100">
+                                                            <span>{stat.model}</span>
+                                                            <StatKindBadge kind={stat.kind} />
+                                                        </div>
+                                                        <div className="text-[11px] text-slate-400 dark:text-zinc-500">{stat.providerLabel || stat.provider}</div>
+                                                    </td>
+                                                    <td className="px-2 py-2.5 text-right font-medium tabular-nums">{stat.total}</td>
+                                                    <td className="px-2 py-2.5 text-right tabular-nums">
+                                                        <span className="text-emerald-600 dark:text-emerald-400">{stat.succeeded}</span>
+                                                        <span className="mx-1 text-slate-300 dark:text-zinc-600">/</span>
+                                                        <span className="text-rose-600 dark:text-rose-400">{stat.failed}</span>
+                                                    </td>
+                                                    <td className="py-2.5 pl-2 text-right tabular-nums text-slate-500 dark:text-zinc-400">{formatDurationMs(stat.avgLatencyMs)}</td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                                {modelStats.length > MODEL_PAGE_SIZE && (
+                                    <div className="mt-3 border-t border-slate-100 pt-3 dark:border-white/8">
+                                        <PaginationBar
+                                            compact
+                                            itemLabel="个模型"
+                                            page={safeModelPage}
+                                            pageSize={MODEL_PAGE_SIZE}
+                                            total={modelStats.length}
+                                            onPageChange={setModelPage}
+                                        />
+                                    </div>
+                                )}
+                            </>
                         ) : (
                             <div className="py-6 text-center text-xs text-slate-400 dark:text-zinc-500">暂无模型调用记录</div>
                         )}
