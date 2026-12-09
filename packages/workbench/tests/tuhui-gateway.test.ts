@@ -729,3 +729,34 @@ test("Workbench stores/services: proxy bypass on toBlob/toDataUrl, callScripts �
         Object.defineProperty(globalThis, "sessionStorage", { value: originalSessionStorage, configurable: true, writable: true });
     }
 });
+
+test("defaultConfig.canvasImageCount 默认为 1 且 v3 持久化配置迁移为 1（保留其他偏好）", async () => {
+    const originalLocalStorage = globalThis.localStorage;
+    const originalSessionStorage = globalThis.sessionStorage;
+    Object.defineProperty(globalThis, "localStorage", { value: createMemoryWebStorage(), configurable: true, writable: true });
+    Object.defineProperty(globalThis, "sessionStorage", { value: createMemoryWebStorage(), configurable: true, writable: true });
+    try {
+        const { defaultConfig, migratePersistedConfigState } = await import("../src/stores/use-config-store");
+        assert.equal(defaultConfig.canvasImageCount, "1");
+
+        const v3Persisted = {
+            config: {
+                imageModel: "tuhui:ch1::gemini-nano-banana-2.1",
+                size: "16:9",
+                canvasImageCount: "3",
+                autoFocusOnSelect: true,
+            },
+        };
+        const migrated = migratePersistedConfigState(v3Persisted, 3) as typeof v3Persisted;
+        assert.equal(migrated.config.canvasImageCount, "1");
+        assert.equal(migrated.config.imageModel, "tuhui:ch1::gemini-nano-banana-2.1");
+        assert.equal(migrated.config.size, "16:9");
+        assert.equal(migrated.config.autoFocusOnSelect, true);
+
+        const v4Custom = { config: { canvasImageCount: "4" } };
+        assert.deepEqual(migratePersistedConfigState(v4Custom, 4), v4Custom);
+    } finally {
+        Object.defineProperty(globalThis, "localStorage", { value: originalLocalStorage, configurable: true, writable: true });
+        Object.defineProperty(globalThis, "sessionStorage", { value: originalSessionStorage, configurable: true, writable: true });
+    }
+});
