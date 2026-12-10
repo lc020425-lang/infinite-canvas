@@ -47,6 +47,7 @@ let openAiVideoPollCount = 0;
 let grokVideoPollCount = 0;
 let omniUploadCount = 0;
 let lastOmniInteractionBody: Record<string, unknown> | null = null;
+let prevAllowPrivateUrls: string | undefined;
 
 async function jsonRequest(
     urlPath: string,
@@ -82,6 +83,8 @@ async function pollUntilDone(jobId: string, token: string) {
 }
 
 before(async () => {
+    prevAllowPrivateUrls = process.env.GATEWAY_ALLOW_PRIVATE_URLS;
+    process.env.GATEWAY_ALLOW_PRIVATE_URLS = "1";
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ic-gateway-test-"));
     dataDir = path.join(tmpDir, "data");
     webDistDir = path.join(tmpDir, "web-dist");
@@ -396,6 +399,8 @@ after(async () => {
     await gwApp?.close();
     await new Promise<void>((resolve) => upstreamServer?.close(() => resolve()));
     if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true });
+    if (prevAllowPrivateUrls === undefined) delete process.env.GATEWAY_ALLOW_PRIVATE_URLS;
+    else process.env.GATEWAY_ALLOW_PRIVATE_URLS = prevAllowPrivateUrls;
 });
 
 test("Static SPA routing, /config.js, /assets collision fix, security headers, and upload traversal protection", async () => {
@@ -1169,11 +1174,11 @@ test("bcrypt password hashes ($2a/$2b/$2y) verify and allow login for synced Tuh
     const hash2a = `$2a$${hash2b.slice(4)}`;
     const hash2y = `$2y$${hash2b.slice(4)}`;
 
-    assert.equal(verifyPassword("TuhuiSyncPass#2026", hash2b), true);
-    assert.equal(verifyPassword("TuhuiSyncPass#2026", hash2a), true);
-    assert.equal(verifyPassword("TuhuiSyncPass#2026", hash2y), true);
-    assert.equal(verifyPassword("WrongPass", hash2a), false);
-    assert.equal(verifyPassword("TuhuiSyncPass#2026", "$2a$12$malformed"), false);
+    assert.equal(await verifyPassword("TuhuiSyncPass#2026", hash2b), true);
+    assert.equal(await verifyPassword("TuhuiSyncPass#2026", hash2a), true);
+    assert.equal(await verifyPassword("TuhuiSyncPass#2026", hash2y), true);
+    assert.equal(await verifyPassword("WrongPass", hash2a), false);
+    assert.equal(await verifyPassword("TuhuiSyncPass#2026", "$2a$12$malformed"), false);
 
     // Seed a synced bcrypt user directly in state.json and reload gateway
     await gwApp.close();
@@ -1358,8 +1363,8 @@ test("Gemini image forwarding derives imageConfig aspectRatio and imageSize from
 
 test("Security & reliability hardening: text proxy allowlist, secret redaction, concurrent quota race, token revocation, scrypt guard, corrupt state protection, lossless upload retention", async () => {
     // 1. scrypt 0-length / truncated hash must never verify
-    assert.equal(verifyPassword("anything", "scrypt:abc:zz"), false);
-    assert.equal(verifyPassword("anything", "scrypt:abc:001122"), false);
+    assert.equal(await verifyPassword("anything", "scrypt:abc:zz"), false);
+    assert.equal(await verifyPassword("anything", "scrypt:abc:001122"), false);
 
     // 2. Admin login & create a restricted member with quotaLimit=1
     const adminLogin = await jsonRequest("/tuhui/api/user-auth/login", {

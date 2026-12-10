@@ -28,7 +28,87 @@ export const DEFAULT_MAX_LOGS_BY_KIND: Record<LogKind, number> = {
 };
 const DAILY_STATS_RETENTION_DAYS = 90;
 const MAX_LOG_PROMPT_CHARS = 2000;
+const MAX_IDEMPOTENCY_INDEX_SIZE = 5000;
+const STALE_TMP_MAX_AGE_MS = 60 * 60 * 1000;
+const DEFAULT_MAX_UPLOADS_MB = 8192;
 const UTC_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Coalesces concurrent atomic JSON writes so bursts merge into a single trailing write without cloning state. */
+class CoalescedJsonWriter {
+    private readonly filePath: string;
+    private readonly serialize: () => string;
+    private activePromise: Promise<void> | null = null;
+    private pendingPromise: Promise<void> | null = null;
+    private pendingResolve: (() => void) | null = null;
+    private pendingReject: ((err: unknown) => void) | null = null;
+
+    constructor(filePath: string, serialize: () => string) {
+        this.filePath = filePath;
+        this.serialize = serialize;
+    }
+
+    schedule(): Promise<void> {
+        if (!this.activePromise) {
+            return this.startWritePass();
+        }
+        if (!this.pendingPromise) {
+            let resolveFn!: () => void;
+            let rejectFn!: (err: unknown) => void;
+            this.pendingPromise = new Promise<void>((resolve, reject) => {
+                resolveFn = resolve;
+                rejectFn = reject;
+            });
+            this.pendingResolve = resolveFn;
+            this.pendingReject = rejectFn;
+        }
+        return this.pendingPromise;
+    }
+
+    async flush(): Promise<void> {
+        while (this.activePromise || this.pendingPromise) {
+            const target = this.pendingPromise ?? this.activePromise;
+            if (target) {
+                await target;
+            }
+        }
+    }
+
+    private startWritePass(): Promise<void> {
+        let payload: string;
+        try {
+            payload = this.serialize();
+        } catch (error) {
+            return Promise.reject(error);
+        }
+        const pass = this.writePayloadAtomic(payload).finally(() => {
+            if (this.pendingPromise) {
+                const resolvePending = this.pendingResolve!;
+                const rejectPending = this.pendingReject!;
+                this.pendingPromise = null;
+                this.pendingResolve = null;
+                this.pendingReject = null;
+                this.activePromise = null;
+                const next = this.startWritePass();
+                next.then(resolvePending, rejectPending);
+            } else {
+                this.activePromise = null;
+            }
+        });
+        this.activePromise = pass;
+        return pass;
+    }
+
+    private async writePayloadAtomic(payload: string): Promise<void> {
+        const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`;
+        try {
+            await fs.writeFile(tmpPath, payload, "utf8");
+            await fs.rename(tmpPath, this.filePath);
+        } catch (error) {
+            await fs.unlink(tmpPath).catch(() => undefined);
+            throw error;
+        }
+    }
+}
 
 function formatUtcDay(d: Date): string {
     const y = d.getUTCFullYear();
@@ -191,14 +271,18 @@ export class GatewayStore {
 
     private state!: PersistedState;
     private logs: GenerationLog[] = [];
-    private stateWriteChain: Promise<void> = Promise.resolve();
-    private logsWriteChain: Promise<void> = Promise.resolve();
+    private readonly idempotencyIndex = new Map<string, GenerationLog>();
+    private readonly idempotencyCountByUserKind = new Map<string, number>();
+    private readonly stateWriter: CoalescedJsonWriter;
+    private readonly logsWriter: CoalescedJsonWriter;
 
     constructor(options: StoreInitOptions) {
         this.dataDir = path.resolve(options.dataDir);
         this.uploadsDir = path.join(this.dataDir, "uploads");
         this.statePath = path.join(this.dataDir, "state.json");
         this.logsPath = path.join(this.dataDir, "logs.json");
+        this.stateWriter = new CoalescedJsonWriter(this.statePath, () => JSON.stringify(this.state));
+        this.logsWriter = new CoalescedJsonWriter(this.logsPath, () => JSON.stringify(this.logs));
         this.jwtSecretEnv = (options.jwtSecretEnv ?? "").trim();
         this.encryptionKeyEnv = (options.encryptionKeyEnv ?? "").trim();
         this.seedAdminUsername = (options.adminUsername ?? "admin").trim() || "admin";
@@ -273,6 +357,102 @@ export class GatewayStore {
         return true;
     }
 
+    private recordDailyStatRemove(entry: GenerationLog): boolean {
+        const dayKey = toUtcDayKey(entry.createdAt);
+        if (!dayKey) return false;
+        const stats = this.state.dailyStats;
+        const bucket = stats?.[dayKey];
+        if (!bucket) return false;
+        bucket.total = Math.max(0, bucket.total - 1);
+        bucket[entry.kind] = Math.max(0, bucket[entry.kind] - 1);
+        if (entry.status === "succeeded") bucket.succeeded = Math.max(0, bucket.succeeded - 1);
+        else if (entry.status === "failed") bucket.failed = Math.max(0, bucket.failed - 1);
+        return true;
+    }
+
+    private makeUserKindKey(userId: string, kind: LogKind): string {
+        return `${userId}\0${kind}`;
+    }
+
+    private makeIdempotencyKey(userId: string, kind: LogKind, idempotencyKey: string): string {
+        return `${userId}\0${kind}\0${idempotencyKey}`;
+    }
+
+    private adjustIdempotencyUserKindCount(userId: string, kind: LogKind, delta: number): void {
+        const ukKey = this.makeUserKindKey(userId, kind);
+        const next = (this.idempotencyCountByUserKind.get(ukKey) ?? 0) + delta;
+        if (next <= 0) {
+            this.idempotencyCountByUserKind.delete(ukKey);
+        } else {
+            this.idempotencyCountByUserKind.set(ukKey, next);
+        }
+    }
+
+    private indexIdempotencyEntry(entry: GenerationLog): void {
+        if (!entry.idempotencyKey) return;
+        const key = this.makeIdempotencyKey(entry.userId, entry.kind, entry.idempotencyKey);
+        const existed = this.idempotencyIndex.has(key);
+        if (existed) {
+            this.idempotencyIndex.delete(key);
+        } else {
+            this.adjustIdempotencyUserKindCount(entry.userId, entry.kind, 1);
+        }
+        this.idempotencyIndex.set(key, entry);
+        while (this.idempotencyIndex.size > MAX_IDEMPOTENCY_INDEX_SIZE) {
+            const oldest = this.idempotencyIndex.entries().next();
+            if (oldest.done) break;
+            const [evictedKey, evictedEntry] = oldest.value;
+            this.idempotencyIndex.delete(evictedKey);
+            this.adjustIdempotencyUserKindCount(evictedEntry.userId, evictedEntry.kind, -1);
+        }
+    }
+
+    private deleteIdempotencyEntry(entry: GenerationLog): void {
+        if (!entry.idempotencyKey) return;
+        const key = this.makeIdempotencyKey(entry.userId, entry.kind, entry.idempotencyKey);
+        if (this.idempotencyIndex.get(key)?.id === entry.id) {
+            this.idempotencyIndex.delete(key);
+            this.adjustIdempotencyUserKindCount(entry.userId, entry.kind, -1);
+        }
+    }
+
+    private rebuildIdempotencyIndex(): void {
+        this.idempotencyIndex.clear();
+        this.idempotencyCountByUserKind.clear();
+        for (let i = this.logs.length - 1; i >= 0; i -= 1) {
+            this.indexIdempotencyEntry(this.logs[i]);
+        }
+    }
+
+    hasIdempotencyEntriesForUser(userId: string, kind: LogKind): boolean {
+        return (this.idempotencyCountByUserKind.get(this.makeUserKindKey(userId, kind)) ?? 0) > 0;
+    }
+
+    private async cleanupStaleTmpFiles(dir: string, maxAgeMs = STALE_TMP_MAX_AGE_MS): Promise<number> {
+        let entries: string[];
+        try {
+            entries = await fs.readdir(dir);
+        } catch {
+            return 0;
+        }
+        const cutoffMs = Date.now() - Math.max(0, maxAgeMs);
+        let removed = 0;
+        for (const filename of entries) {
+            if (!filename.endsWith(".tmp")) continue;
+            const filePath = path.join(dir, filename);
+            try {
+                const stat = await fs.stat(filePath);
+                if (stat.isFile() && stat.mtimeMs < cutoffMs) {
+                    await fs.unlink(filePath);
+                    removed += 1;
+                }
+            } catch {
+                /* ignore concurrent deletion or permission errors */
+            }
+        }
+        return removed;
+    }
+
     private trimLogs(): boolean {
         const activeByKind: Record<LogKind, number> = { text: 0, image: 0, video: 0 };
         for (const item of this.logs) {
@@ -306,6 +486,10 @@ export class GatewayStore {
 
     async init(): Promise<void> {
         await fs.mkdir(this.uploadsDir, { recursive: true });
+        await Promise.all([
+            this.cleanupStaleTmpFiles(this.dataDir),
+            this.cleanupStaleTmpFiles(this.uploadsDir),
+        ]);
         const stateRead = await this.readJson<PersistedState>(this.statePath);
         if (stateRead.status === "error") {
             throw new Error(
@@ -373,7 +557,7 @@ export class GatewayStore {
                 username: this.seedAdminUsername,
                 role: "admin",
                 enabled: true,
-                passwordHash: hashPassword(this.seedAdminPassword),
+                passwordHash: await hashPassword(this.seedAdminPassword),
                 quotaLimit: 0,
                 quotaRemaining: 0,
                 totalRequests: 0,
@@ -469,6 +653,7 @@ export class GatewayStore {
         if (this.trimLogs()) {
             logsDirty = true;
         }
+        this.rebuildIdempotencyIndex();
 
         if (stateDirty) {
             await this.persistState();
@@ -479,7 +664,7 @@ export class GatewayStore {
     }
 
     async flush(): Promise<void> {
-        await Promise.all([this.stateWriteChain, this.logsWriteChain]);
+        await Promise.all([this.stateWriter.flush(), this.logsWriter.flush()]);
     }
 
     getJwtSecret(): string {
@@ -504,34 +689,12 @@ export class GatewayStore {
         }
     }
 
-    private async writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
-        const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`;
-        const payload = JSON.stringify(data, null, 2);
-        try {
-            await fs.writeFile(tmpPath, payload, "utf8");
-            await fs.rename(tmpPath, filePath);
-        } catch (error) {
-            await fs.unlink(tmpPath).catch(() => undefined);
-            throw error;
-        }
-    }
-
     private persistState(): Promise<void> {
-        const snapshot = structuredClone(this.state);
-        const task = this.stateWriteChain
-            .catch(() => undefined)
-            .then(() => this.writeJsonAtomic(this.statePath, snapshot));
-        this.stateWriteChain = task;
-        return task;
+        return this.stateWriter.schedule();
     }
 
     private persistLogs(): Promise<void> {
-        const snapshot = structuredClone(this.logs);
-        const task = this.logsWriteChain
-            .catch(() => undefined)
-            .then(() => this.writeJsonAtomic(this.logsPath, snapshot));
-        this.logsWriteChain = task;
-        return task;
+        return this.logsWriter.schedule();
     }
 
     // ---- Users ----
@@ -642,7 +805,7 @@ export class GatewayStore {
             username,
             role,
             enabled: input.enabled ?? true,
-            passwordHash: hashPassword(input.password),
+            passwordHash: await hashPassword(input.password),
             quotaLimit,
             quotaRemaining: quotaLimit,
             totalRequests: 0,
@@ -678,7 +841,7 @@ export class GatewayStore {
         }
         if (patch.password !== undefined && patch.password !== "") {
             if (patch.password.length < 4) throw new StoreError(400, "密码长度不能少于 4 位");
-            user.passwordHash = hashPassword(patch.password);
+            user.passwordHash = await hashPassword(patch.password);
             user.tokenVersion = (user.tokenVersion ?? 0) + 1;
         }
         user.role = nextRole;
@@ -1015,30 +1178,58 @@ export class GatewayStore {
         return { filename: saved.filename, imageUrl: saved.url };
     }
 
-    /** Lossless retention cleanup: deletes expired uploaded files older than retentionDays (0 disables). */
-    async cleanupExpiredUploads(retentionDays: number): Promise<number> {
-        if (!Number.isFinite(retentionDays) || retentionDays <= 0) return 0;
-        const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+    /** Cleans stale *.tmp files in dataDir/uploadsDir, removes files past retentionDays, and enforces maxUploadsMb LRU cap. */
+    async cleanupExpiredUploads(retentionDays: number, maxUploadsMb = DEFAULT_MAX_UPLOADS_MB): Promise<number> {
         let removed = 0;
+        removed += await this.cleanupStaleTmpFiles(this.dataDir);
+        removed += await this.cleanupStaleTmpFiles(this.uploadsDir);
+
         let entries: string[];
         try {
             entries = await fs.readdir(this.uploadsDir);
         } catch {
-            return 0;
+            return removed;
         }
+
+        const hasRetention = Number.isFinite(retentionDays) && retentionDays > 0;
+        const cutoffMs = hasRetention ? Date.now() - retentionDays * 24 * 60 * 60 * 1000 : -Infinity;
+        const files: Array<{ filePath: string; size: number; mtimeMs: number }> = [];
+
         for (const filename of entries) {
+            if (filename.endsWith(".tmp")) continue;
             const filePath = path.join(this.uploadsDir, filename);
             try {
                 const stat = await fs.stat(filePath);
                 if (!stat.isFile()) continue;
-                if (stat.mtimeMs < cutoffMs) {
+                if (hasRetention && stat.mtimeMs < cutoffMs) {
                     await fs.unlink(filePath);
                     removed += 1;
+                } else {
+                    files.push({ filePath, size: stat.size, mtimeMs: stat.mtimeMs });
                 }
             } catch {
                 /* ignore concurrent deletion or permission errors */
             }
         }
+
+        if (Number.isFinite(maxUploadsMb) && maxUploadsMb > 0) {
+            const maxBytes = Math.floor(maxUploadsMb * 1024 * 1024);
+            let totalBytes = files.reduce((sum, item) => sum + item.size, 0);
+            if (totalBytes > maxBytes) {
+                files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+                for (const item of files) {
+                    if (totalBytes <= maxBytes) break;
+                    try {
+                        await fs.unlink(item.filePath);
+                        totalBytes -= item.size;
+                        removed += 1;
+                    } catch {
+                        /* ignore concurrent deletion or permission errors */
+                    }
+                }
+            }
+        }
+
         return removed;
     }
 
@@ -1050,6 +1241,7 @@ export class GatewayStore {
             : entry;
         this.logs.unshift(normalized);
         this.trimLogs();
+        this.indexIdempotencyEntry(normalized);
         const statsChanged = this.recordDailyStatAdd(normalized);
         if (statsChanged) {
             await Promise.all([this.persistLogs(), this.persistState()]);
@@ -1062,11 +1254,15 @@ export class GatewayStore {
         const item = this.logs.find((log) => log.id === id);
         if (!item) return undefined;
         const prevStatus = item.status;
+        if (patch.idempotencyKey !== undefined && patch.idempotencyKey !== item.idempotencyKey) {
+            this.deleteIdempotencyEntry(item);
+        }
         Object.assign(item, patch, { updatedAt: new Date().toISOString() });
         if (!item.mediaUrl) {
             const mediaUrl = item.videoUrl ?? item.imageUrl;
             if (mediaUrl) item.mediaUrl = mediaUrl;
         }
+        this.indexIdempotencyEntry(item);
         const statsChanged = this.recordDailyStatTransition(item, prevStatus, item.status);
         if (statsChanged) {
             await Promise.all([this.persistLogs(), this.persistState()]);
@@ -1076,14 +1272,42 @@ export class GatewayStore {
         return item;
     }
 
+    async removeLogById(id: string): Promise<boolean> {
+        const index = this.logs.findIndex((log) => log.id === id);
+        if (index < 0) return false;
+        const [removed] = this.logs.splice(index, 1);
+        this.deleteIdempotencyEntry(removed);
+        const statsChanged = this.recordDailyStatRemove(removed);
+        if (statsChanged) {
+            await Promise.all([this.persistLogs(), this.persistState()]);
+        } else {
+            await this.persistLogs();
+        }
+        return true;
+    }
+
     getLogById(id: string): GenerationLog | undefined {
         return this.logs.find((log) => log.id === id);
     }
 
     findLogByIdempotency(userId: string, idempotencyKey: string, kind?: LogKind): GenerationLog | undefined {
-        return this.logs.find(
-            (log) => log.userId === userId && log.idempotencyKey === idempotencyKey && (!kind || log.kind === kind),
-        );
+        if (!idempotencyKey) return undefined;
+        if (kind) {
+            return this.idempotencyIndex.get(this.makeIdempotencyKey(userId, kind, idempotencyKey));
+        }
+        let best: GenerationLog | undefined;
+        let bestTs = -1;
+        for (const candidateKind of VALID_CATEGORIES) {
+            const hit = this.idempotencyIndex.get(this.makeIdempotencyKey(userId, candidateKind, idempotencyKey));
+            if (!hit) continue;
+            const ts = Date.parse(hit.createdAt);
+            const rank = Number.isFinite(ts) ? ts : 0;
+            if (!best || rank >= bestTs) {
+                best = hit;
+                bestTs = rank;
+            }
+        }
+        return best;
     }
 
     queryLogs(filters: {

@@ -359,7 +359,7 @@ importers:
   apps/gateway:
     dependencies:
       bcryptjs:
-        specifier: ^3.0.3
+        specifier: 3.0.3
         version: 3.0.3
 
   apps/proxy: {}

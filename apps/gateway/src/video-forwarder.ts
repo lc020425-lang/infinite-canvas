@@ -7,10 +7,12 @@ import {
     consumeChatSseStream,
     extractUpstreamError,
     fetchGeminiWithFallback,
+    fetchSafeAssetResponse,
     isOfficialGoogleHost,
     parseDataUrl,
     readResponseBytesBounded,
     readResponsePayload,
+    resolveHttpAssetUrl,
     resolveImageBase64,
     resolveImageBytes,
     sanitizeSecret,
@@ -62,7 +64,7 @@ export async function downloadVideoAsset(
     urlStr: string,
     extraHeaders?: Record<string, string>,
     secret?: string,
-    options?: { geminiApiKey?: string; uploadsDir?: string; maxBytes?: number; errorPrefix?: string },
+    options?: { blockPrivateNetwork?: boolean; geminiApiKey?: string; uploadsDir?: string; maxBytes?: number; errorPrefix?: string },
 ): Promise<{ bytes?: Uint8Array; savedFile?: SavedUploadFile; mimeType: string; externalUrl?: string }> {
     const maxBytes = options?.maxBytes ?? MAX_VIDEO_BYTES;
     const errorPrefix = options?.errorPrefix ?? "下载生成视频失败";
@@ -73,30 +75,16 @@ export async function downloadVideoAsset(
         }
         return { bytes: parsedData.bytes, mimeType: parsedData.mimeType || "video/mp4" };
     }
-    let url: URL;
     try {
-        url = new URL(urlStr);
-    } catch {
-        throw new ForwarderError("上游返回的视频地址无效");
-    }
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
-        throw new ForwarderError("上游返回的视频地址协议不受支持");
-    }
-    try {
-        const res = options?.geminiApiKey
-            ? await fetchGeminiWithFallback(url.href, options.geminiApiKey, {
-                method: "GET",
-                headers: extraHeaders,
-                signal: AbortSignal.timeout(180_000),
-            })
-            : await fetch(url.href, {
-                headers: extraHeaders,
-                signal: AbortSignal.timeout(180_000),
-            });
-        if (!res.ok) {
-            await res.body?.cancel().catch(() => undefined);
-            throw new ForwarderError(`${errorPrefix}（HTTP ${res.status}）`, undefined, res.status);
-        }
+        const { response: res, finalUrl } = await fetchSafeAssetResponse(urlStr, extraHeaders, secret, {
+            blockPrivateNetwork: options?.blockPrivateNetwork,
+            geminiApiKey: options?.geminiApiKey,
+            timeoutMs: 180_000,
+            errorPrefix,
+            invalidUrlMessage: "上游返回的视频地址无效",
+            unsupportedProtocolMessage: "上游返回的视频地址协议不受支持",
+            redirectErrorMessage: "视频地址重定向次数过多或无效",
+        });
         const contentLength = Number(res.headers.get("content-length") ?? "0");
         const rawMime = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
         if (rawMime.startsWith("text/html") || rawMime.includes("application/json")) {
@@ -106,12 +94,12 @@ export async function downloadVideoAsset(
         const mimeType = rawMime.startsWith("video/") ? rawMime : "video/mp4";
         if (Number.isFinite(contentLength) && contentLength > maxBytes) {
             await res.body?.cancel().catch(() => undefined);
-            return { mimeType, externalUrl: url.href };
+            return { mimeType, externalUrl: finalUrl.href };
         }
         if (options?.uploadsDir) {
             const streamed = await streamResponseToTempFile(res, options.uploadsDir, maxBytes);
             if (streamed.exceeded) {
-                return { mimeType, externalUrl: url.href };
+                return { mimeType, externalUrl: finalUrl.href };
             }
             if (streamed.totalBytes === 0) {
                 await fs.unlink(streamed.tmpPath).catch(() => undefined);
@@ -132,7 +120,7 @@ export async function downloadVideoAsset(
             buf = await readResponseBytesBounded(res, maxBytes, "__VIDEO_EXCEEDED__");
         } catch (err) {
             if (err instanceof ForwarderError && err.publicMessage === "__VIDEO_EXCEEDED__") {
-                return { mimeType, externalUrl: url.href };
+                return { mimeType, externalUrl: finalUrl.href };
             }
             throw err;
         }
@@ -151,6 +139,7 @@ async function pollUntilVideo<T>(
     extract: (value: T) => { done: false } | { done: true; url?: string; bytes?: Uint8Array; mimeType?: string },
     intervalMs = VIDEO_POLL_INTERVAL_MS,
     timeoutMs = VIDEO_POLL_TIMEOUT_MS,
+    secret?: string,
 ): Promise<{ url?: string; bytes?: Uint8Array; mimeType?: string }> {
     const deadline = Date.now() + timeoutMs;
     let transientErrors = 0;
@@ -164,7 +153,10 @@ async function pollUntilVideo<T>(
                 throw error;
             }
             transientErrors += 1;
-            if (transientErrors > 3) throw error;
+            if (transientErrors > 3) {
+                if (error instanceof ForwarderError) throw error;
+                throw new ForwarderError("查询视频生成状态失败", sanitizeSecret(String(error), secret));
+            }
             await sleep(intervalMs);
             continue;
         }
@@ -264,8 +256,7 @@ async function forwardFlow2ApiVideo(
     if (!extracted) {
         throw new ForwarderError("Flow2API 未返回可播放的视频链接", `Empty video URL in response: ${finalText.slice(0, 200)}`, response.status);
     }
-    const resolvedUrl = extracted.startsWith("data:") ? extracted : new URL(extracted, `${base}/`).href;
-    const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+    const { resolvedUrl, sameOrigin } = resolveHttpAssetUrl(extracted, base, "上游返回的视频地址无效");
     const downloaded = await downloadVideoAsset(
         resolvedUrl,
         sameOrigin && apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
@@ -331,10 +322,12 @@ async function forwardOpenAiVideo(
     if (createdRec.error || !taskId) {
         throw new ForwarderError(extractUpstreamError(createdRec, "视频服务未返回任务编号", apiKey), undefined, createdResp.status);
     }
+    const pollUrl = `${v1Root}/videos/${encodeURIComponent(taskId)}`;
+    options?.onUpstreamTask?.({ taskId, pollUrl });
 
     const done = await pollUntilVideo(
         async () => {
-            const resp = await fetch(`${v1Root}/videos/${encodeURIComponent(taskId)}`, {
+            const resp = await fetch(pollUrl, {
                 headers: authHeaders,
                 signal: AbortSignal.timeout(30_000),
             });
@@ -358,10 +351,12 @@ async function forwardOpenAiVideo(
             if (state.status === "completed") return { done: true, url: `${v1Root}/videos/${encodeURIComponent(taskId)}/content` };
             return { done: false };
         },
+        VIDEO_POLL_INTERVAL_MS,
+        VIDEO_POLL_TIMEOUT_MS,
+        apiKey,
     );
 
-    const resolvedUrl = done.url!.startsWith("data:") ? done.url! : new URL(done.url!, `${base}/`).href;
-    const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+    const { resolvedUrl, sameOrigin } = resolveHttpAssetUrl(done.url!, base, "上游返回的视频地址无效");
     const downloaded = await downloadVideoAsset(resolvedUrl, sameOrigin ? authHeaders : undefined, apiKey, options);
     return { ...downloaded, upstreamStatus: 200 };
 }
@@ -412,11 +407,13 @@ async function forwardGrokVideo(
     if (createdRec.error || !reqId) {
         throw new ForwarderError(extractUpstreamError(createdRec, "Grok 视频服务未返回任务编号", apiKey), undefined, createdResp.status);
     }
+    const pollUrl = `${root}/${encodeURIComponent(reqId)}`;
+    options?.onUpstreamTask?.({ taskId: reqId, pollUrl });
 
     const pollHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
     const done = await pollUntilVideo(
         async () => {
-            const resp = await fetch(`${root}/${encodeURIComponent(reqId)}`, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
+            const resp = await fetch(pollUrl, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
             const payload = await readResponsePayload(resp);
             if (!resp.ok) throw new ForwarderError(extractUpstreamError(payload, `查询 Grok 视频状态失败（HTTP ${resp.status}）`, apiKey), undefined, resp.status);
             return payload as { status?: string; error?: unknown; video?: { url?: string; respect_moderation?: boolean } };
@@ -433,6 +430,9 @@ async function forwardGrokVideo(
             }
             return { done: false };
         },
+        VIDEO_POLL_INTERVAL_MS,
+        VIDEO_POLL_TIMEOUT_MS,
+        apiKey,
     );
 
     const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey, options);
@@ -682,14 +682,22 @@ async function forwardGeminiOmniVideo(
     const status = (createdRec.status ?? "").toLowerCase();
     let videoUri = extractGeminiInteractionVideoUri(created);
 
+    if (createdRec.id) {
+        const pollUrl = `${v1betaRoot}/interactions/${encodeURIComponent(createdRec.id)}`;
+        options?.onUpstreamTask?.({ taskId: createdRec.id, pollUrl });
+    }
+
     if (!videoUri && createdRec.id) {
+        const pollUrl = `${v1betaRoot}/interactions/${encodeURIComponent(createdRec.id)}`;
         if (status === "failed" || status === "cancelled" || status === "error") {
             throw new ForwarderError(extractUpstreamError(createdRec, "Gemini Omni 视频生成失败", apiKey));
         }
         if (status === "completed" || status === "succeeded") {
-            const getResp = await fetchGeminiWithFallback(`${v1betaRoot}/interactions/${encodeURIComponent(createdRec.id)}`, apiKey, {
+            const getResp = await fetchGeminiWithFallback(pollUrl, apiKey, {
                 method: "GET",
                 signal: AbortSignal.timeout(30_000),
+            }).catch((err: unknown) => {
+                throw new ForwarderError("查询 Gemini Omni 视频失败", sanitizeSecret(String(err), apiKey));
             });
             const getPayload = await readResponsePayload(getResp);
             if (!getResp.ok) {
@@ -699,7 +707,7 @@ async function forwardGeminiOmniVideo(
         } else {
             const polled = await pollUntilVideo(
                 async () => {
-                    const resp = await fetchGeminiWithFallback(`${v1betaRoot}/interactions/${encodeURIComponent(createdRec.id!)}`, apiKey, {
+                    const resp = await fetchGeminiWithFallback(pollUrl, apiKey, {
                         method: "GET",
                         signal: AbortSignal.timeout(30_000),
                     });
@@ -722,6 +730,9 @@ async function forwardGeminiOmniVideo(
                     }
                     return { done: false };
                 },
+                VIDEO_POLL_INTERVAL_MS,
+                VIDEO_POLL_TIMEOUT_MS,
+                apiKey,
             );
             videoUri = polled.url ?? null;
         }
@@ -733,9 +744,11 @@ async function forwardGeminiOmniVideo(
 
     const fileMatch = videoUri.match(/files\/([A-Za-z0-9_-]+)/);
     const downloadUrl = fileMatch ? `${v1betaRoot}/files/${fileMatch[1]}:download?alt=media` : videoUri;
-    const downloaded = await downloadVideoAsset(downloadUrl, undefined, apiKey, {
+    const { resolvedUrl, sameOrigin } = resolveHttpAssetUrl(downloadUrl, base, "上游返回的视频地址无效");
+    const useGeminiAuth = Boolean(apiKey) && (sameOrigin || isOfficialGoogleHost(resolvedUrl));
+    const downloaded = await downloadVideoAsset(resolvedUrl, undefined, apiKey, {
         ...(options ?? {}),
-        geminiApiKey: apiKey,
+        ...(useGeminiAuth ? { geminiApiKey: apiKey } : {}),
         errorPrefix: "下载 Gemini Omni 视频失败",
     });
     return { ...downloaded, upstreamStatus: 200 };
@@ -794,10 +807,12 @@ async function forwardGeminiVideo(
         throw new ForwarderError(extractUpstreamError(createdRec, "Gemini 视频服务未返回任务标识", apiKey), undefined, createdResp.status);
     }
     const opName = createdRec.name.replace(/^\/+/, "");
+    const pollUrl = `${v1betaRoot}/${opName}`;
+    options?.onUpstreamTask?.({ taskId: opName, pollUrl });
 
     const done = await pollUntilVideo(
         async () => {
-            const resp = await fetchGeminiWithFallback(`${v1betaRoot}/${opName}`, apiKey, {
+            const resp = await fetchGeminiWithFallback(pollUrl, apiKey, {
                 method: "GET",
                 signal: AbortSignal.timeout(30_000),
             });
@@ -816,10 +831,12 @@ async function forwardGeminiVideo(
             if (!uri) throw new ForwarderError("Gemini 视频未返回成片地址");
             return { done: true, url: uri };
         },
+        VIDEO_POLL_INTERVAL_MS,
+        VIDEO_POLL_TIMEOUT_MS,
+        apiKey,
     );
 
-    const resolvedUrl = done.url!.startsWith("data:") ? done.url! : new URL(done.url!, `${base}/`).href;
-    const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+    const { resolvedUrl, sameOrigin } = resolveHttpAssetUrl(done.url!, base, "上游返回的视频地址无效");
     const useGeminiAuth = Boolean(apiKey) && (sameOrigin || isOfficialGoogleHost(resolvedUrl));
     const downloaded = await downloadVideoAsset(
         resolvedUrl,
@@ -869,11 +886,13 @@ async function forwardKlingVideo(
         throw new ForwarderError(extractUpstreamError(created, `Kling 视频提交失败（HTTP ${createdResp.status}）`, apiKey), undefined, createdResp.status);
     }
     const taskId = created.data.task_id;
+    const pollUrl = `${root}/${operation}/${encodeURIComponent(taskId)}`;
+    options?.onUpstreamTask?.({ taskId, pollUrl });
     const pollHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
 
     const done = await pollUntilVideo(
         async () => {
-            const resp = await fetch(`${root}/${operation}/${encodeURIComponent(taskId)}`, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
+            const resp = await fetch(pollUrl, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
             const payload = await readResponsePayload(resp);
             if (!resp.ok) throw new ForwarderError(extractUpstreamError(payload, `查询 Kling 状态失败（HTTP ${resp.status}）`, apiKey), undefined, resp.status);
             return payload as { code?: number; message?: string; data?: { task_status?: string; task_status_msg?: string; task_result?: { videos?: Array<{ url?: string }> } } };
@@ -889,6 +908,9 @@ async function forwardKlingVideo(
             if (st === "submitted" || st === "processing") return { done: false };
             throw new ForwarderError(state.data?.task_status_msg || "Kling 视频生成失败");
         },
+        VIDEO_POLL_INTERVAL_MS,
+        VIDEO_POLL_TIMEOUT_MS,
+        apiKey,
     );
 
     const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey, options);
@@ -929,11 +951,13 @@ async function forwardHailuoVideo(
         throw new ForwarderError(created?.base_resp?.status_msg || extractUpstreamError(created, `海螺视频提交失败（HTTP ${createdResp.status}）`, apiKey), undefined, createdResp.status);
     }
     const taskId = created.task_id;
+    const pollUrl = `${root}/query/video_generation?task_id=${encodeURIComponent(taskId)}`;
+    options?.onUpstreamTask?.({ taskId, pollUrl });
     const pollHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
 
     const done = await pollUntilVideo(
         async () => {
-            const resp = await fetch(`${root}/query/video_generation?task_id=${encodeURIComponent(taskId)}`, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
+            const resp = await fetch(pollUrl, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
             const payload = await readResponsePayload(resp);
             if (!resp.ok) throw new ForwarderError(extractUpstreamError(payload, `查询海螺视频失败（HTTP ${resp.status}）`, apiKey), undefined, resp.status);
             return payload as { status?: string; file_id?: string; base_resp?: { status_code?: number; status_msg?: string } };
@@ -944,11 +968,16 @@ async function forwardHailuoVideo(
             if (["Preparing", "Queueing", "Processing"].includes(state.status ?? "")) return { done: false };
             throw new ForwarderError("海螺视频生成失败");
         },
+        VIDEO_POLL_INTERVAL_MS,
+        VIDEO_POLL_TIMEOUT_MS,
+        apiKey,
     );
 
     const fileResp = await fetch(`${root}/files/retrieve?file_id=${encodeURIComponent(done.url!)}`, {
         headers: pollHeaders,
         signal: AbortSignal.timeout(30_000),
+    }).catch((err: unknown) => {
+        throw new ForwarderError("无法获取海螺视频下载地址", sanitizeSecret(String(err), apiKey));
     });
     const fileData = (await readResponsePayload(fileResp)) as { base_resp?: { status_code?: number }; file?: { download_url?: string } } | null;
     if (!fileResp.ok || !fileData?.file?.download_url) {
@@ -1009,11 +1038,13 @@ async function forwardSeedanceVideo(
         throw new ForwarderError(extractUpstreamError(created, `Seedance 视频提交失败（HTTP ${createdResp.status}）`, apiKey), undefined, createdResp.status);
     }
     const taskId = created.id;
+    const pollUrl = `${endpoint}/${encodeURIComponent(taskId)}`;
+    options?.onUpstreamTask?.({ taskId, pollUrl });
     const pollHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
 
     const done = await pollUntilVideo(
         async () => {
-            const resp = await fetch(`${endpoint}/${encodeURIComponent(taskId)}`, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
+            const resp = await fetch(pollUrl, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
             const payload = await readResponsePayload(resp);
             if (!resp.ok) throw new ForwarderError(extractUpstreamError(payload, `查询 Seedance 状态失败（HTTP ${resp.status}）`, apiKey), undefined, resp.status);
             return payload as { status?: string; error?: unknown; content?: { video_url?: string } };
@@ -1023,6 +1054,9 @@ async function forwardSeedanceVideo(
             if (state.status === "queued" || state.status === "running") return { done: false };
             throw new ForwarderError(extractUpstreamError(state, "Seedance 视频生成失败", apiKey));
         },
+        VIDEO_POLL_INTERVAL_MS,
+        VIDEO_POLL_TIMEOUT_MS,
+        apiKey,
     );
 
     const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey, options);
@@ -1068,11 +1102,13 @@ async function forwardViduVideo(
         throw new ForwarderError(extractUpstreamError(created, `Vidu 视频提交失败（HTTP ${createdResp.status}）`, apiKey), undefined, createdResp.status);
     }
     const taskId = created.task_id;
+    const pollUrl = `${root}/tasks/${encodeURIComponent(taskId)}/creations`;
+    options?.onUpstreamTask?.({ taskId, pollUrl });
     const pollHeaders: Record<string, string> = apiKey ? { Authorization: `Token ${apiKey}` } : {};
 
     const done = await pollUntilVideo(
         async () => {
-            const resp = await fetch(`${root}/tasks/${encodeURIComponent(taskId)}/creations`, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
+            const resp = await fetch(pollUrl, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
             const payload = await readResponsePayload(resp);
             if (!resp.ok) throw new ForwarderError(extractUpstreamError(payload, `查询 Vidu 状态失败（HTTP ${resp.status}）`, apiKey), undefined, resp.status);
             return payload as { state?: string; err_code?: string; creations?: Array<{ url?: string }> };
@@ -1082,6 +1118,9 @@ async function forwardViduVideo(
             if (["created", "queueing", "processing"].includes(state.state ?? "")) return { done: false };
             throw new ForwarderError(state.err_code || "Vidu 视频生成失败");
         },
+        VIDEO_POLL_INTERVAL_MS,
+        VIDEO_POLL_TIMEOUT_MS,
+        apiKey,
     );
 
     const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey, options);
@@ -1136,11 +1175,13 @@ async function forwardWanVideo(
         throw new ForwarderError(extractUpstreamError(created, `Wan 视频提交失败（HTTP ${createdResp.status}）`, apiKey), undefined, createdResp.status);
     }
     const taskId = created.output.task_id;
+    const pollUrl = `${root}/tasks/${encodeURIComponent(taskId)}`;
+    options?.onUpstreamTask?.({ taskId, pollUrl });
     const pollHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
 
     const done = await pollUntilVideo(
         async () => {
-            const resp = await fetch(`${root}/tasks/${encodeURIComponent(taskId)}`, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
+            const resp = await fetch(pollUrl, { headers: pollHeaders, signal: AbortSignal.timeout(30_000) });
             const payload = await readResponsePayload(resp);
             if (!resp.ok) throw new ForwarderError(extractUpstreamError(payload, `查询 Wan 状态失败（HTTP ${resp.status}）`, apiKey), undefined, resp.status);
             return payload as { output?: { task_status?: string; video_url?: string; message?: string } };
@@ -1151,6 +1192,9 @@ async function forwardWanVideo(
             if (st === "PENDING" || st === "RUNNING") return { done: false };
             throw new ForwarderError(state.output?.message || "Wan 视频生成失败");
         },
+        VIDEO_POLL_INTERVAL_MS,
+        VIDEO_POLL_TIMEOUT_MS,
+        apiKey,
     );
 
     const downloaded = await downloadVideoAsset(done.url!, undefined, apiKey, options);

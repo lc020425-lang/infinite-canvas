@@ -125,10 +125,21 @@ export function canCompareWorkSync(current: WorkSyncRecord | null, expected: Wor
 export type StorageRecord<T = unknown> = { key: string; updatedAt?: string; deletedAt?: string; projectId?: string; value: T | null };
 export type StorageChange = { collection: string; key: string; clientId: string };
 
+export type StorageErrorCode =
+    | "STORAGE_UNAVAILABLE"
+    | "STORAGE_QUOTA_EXCEEDED"
+    | "STORAGE_FILE_EXISTS"
+    | "STORAGE_INVALID"
+    | "STORAGE_WORK_TIME_MISSING"
+    | "STORAGE_CHAT_PROJECT_MISSING"
+    | "STORAGE_CHAT_DELETED"
+    | "WORKSPACE_LOCKED";
+
 export class StorageError extends Error {
-    constructor(public code: "STORAGE_UNAVAILABLE" | "STORAGE_FILE_EXISTS" | "STORAGE_INVALID" | "STORAGE_WORK_TIME_MISSING" | "STORAGE_CHAT_PROJECT_MISSING" | "STORAGE_CHAT_DELETED" | "WORKSPACE_LOCKED") {
+    constructor(public code: StorageErrorCode) {
         super({
             STORAGE_UNAVAILABLE: "暂时无法保存或读取，请确认本地程序仍在运行、目录可写，然后重试。",
+            STORAGE_QUOTA_EXCEEDED: "浏览器本地存储空间不足，请清理未使用的图片/视频缓存或导出备份后重试。",
             STORAGE_FILE_EXISTS: "此位置已有文件，请核对现有内容。",
             STORAGE_INVALID: "内容格式无法读取，请检查所选目录或导入文件。",
             STORAGE_WORK_TIME_MISSING: "有独立作品缺少保存时间，请打开该作品，编辑并保存后再同步。",
@@ -137,4 +148,20 @@ export class StorageError extends Error {
             WORKSPACE_LOCKED: "这个目录已被占用，请先退出使用它的本地程序。",
         }[code]);
     }
+}
+
+export function isQuotaExceededError(error: unknown): boolean {
+    if (!error || typeof error !== "object") return false;
+    const err = error as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+    if (err.code === "STORAGE_QUOTA_EXCEEDED") return true;
+    if (err.name === "QuotaExceededError" || err.name === "NS_ERROR_DOM_QUOTA_REACHED") return true;
+    if (err.code === 22 || err.code === 1014) return true;
+    if (typeof err.message === "string" && /quota|storage limit|exceeded/i.test(err.message)) return true;
+    return err.cause !== undefined && err.cause !== error && isQuotaExceededError(err.cause);
+}
+
+export function toStorageError(error: unknown, fallback: StorageErrorCode = "STORAGE_UNAVAILABLE"): StorageError {
+    if (error instanceof StorageError) return error;
+    if (isQuotaExceededError(error)) return new StorageError("STORAGE_QUOTA_EXCEEDED");
+    return new StorageError(fallback);
 }

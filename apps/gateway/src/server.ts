@@ -12,9 +12,85 @@ import type { ChannelCategory, GatewayDefaults, GenerateInput, GenerateVideoInpu
 
 const MAX_GENERATE_BODY_BYTES = 24 * 1024 * 1024;
 const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_LOGIN_BODY_BYTES = 64 * 1024;
+const DEFAULT_MAX_UPLOADS_MB = 8192;
 const TEXT_PROXY_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_TEXT_PROXY_HEADERS_TIMEOUT_MS = 55_000;
+const DEFAULT_TEXT_PROXY_IDLE_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_TEXT_PROXY_PER_USER = 6;
 const SAFE_UPLOAD_FILENAME = /^[a-zA-Z0-9._-]+$/;
+const LOOPBACK_ADDRS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+
+function getClientIp(req: http.IncomingMessage): string {
+    const remote = req.socket?.remoteAddress ?? "";
+    if (LOOPBACK_ADDRS.has(remote)) {
+        const realIp = req.headers["x-real-ip"];
+        if (typeof realIp === "string" && realIp.trim()) {
+            return realIp.trim();
+        }
+    }
+    return remote || "unknown";
+}
+
+class LoginRateLimiter {
+    private readonly windowMs: number;
+    private readonly userIpLimit: number;
+    private readonly ipLimit: number;
+    private readonly byUserIp = new Map<string, number[]>();
+    private readonly byIp = new Map<string, number[]>();
+
+    constructor(windowMs = 60_000, userIpLimit = 10, ipLimit = 30) {
+        this.windowMs = windowMs;
+        this.userIpLimit = userIpLimit;
+        this.ipLimit = ipLimit;
+    }
+
+    private pruneBucket(map: Map<string, number[]>, key: string, now: number): number[] {
+        const arr = map.get(key);
+        if (!arr) return [];
+        const cutoff = now - this.windowMs;
+        const filtered = arr.filter((ts) => ts > cutoff);
+        if (filtered.length === 0) {
+            map.delete(key);
+        } else if (filtered.length !== arr.length) {
+            map.set(key, filtered);
+        }
+        return filtered;
+    }
+
+    private pruneAll(now: number): void {
+        for (const key of this.byUserIp.keys()) this.pruneBucket(this.byUserIp, key, now);
+        for (const key of this.byIp.keys()) this.pruneBucket(this.byIp, key, now);
+    }
+
+    assertAllowed(ip: string, username: string): void {
+        const now = Date.now();
+        const userKey = `${ip}:${username.toLowerCase()}`;
+        if (this.pruneBucket(this.byUserIp, userKey, now).length >= this.userIpLimit
+            || this.pruneBucket(this.byIp, ip, now).length >= this.ipLimit) {
+            throw new StoreError(429, "登录失败次数过多，请 1 分钟后再试");
+        }
+    }
+
+    recordFailure(ip: string, username: string): void {
+        const now = Date.now();
+        if (this.byUserIp.size + this.byIp.size > 1000) {
+            this.pruneAll(now);
+        }
+        const userKey = `${ip}:${username.toLowerCase()}`;
+        const userArr = this.pruneBucket(this.byUserIp, userKey, now);
+        userArr.push(now);
+        this.byUserIp.set(userKey, userArr);
+
+        const ipArr = this.pruneBucket(this.byIp, ip, now);
+        ipArr.push(now);
+        this.byIp.set(ip, ipArr);
+    }
+
+    clearSuccess(ip: string, username: string): void {
+        this.byUserIp.delete(`${ip}:${username.toLowerCase()}`);
+    }
+}
 
 const STATIC_MIME: Record<string, string> = {
     ".html": "text/html; charset=utf-8",
@@ -402,7 +478,92 @@ function buildTextProxyTargetUrl(channel: StoredChannel, subpath: string, origin
     return target.href;
 }
 
+function buildWeakEtag(stat: fsSync.Stats): string {
+    return `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}"`;
+}
+
+function matchesIfNoneMatch(req: http.IncomingMessage, etag: string): boolean {
+    const raw = req.headers["if-none-match"];
+    if (typeof raw !== "string" || !raw.trim()) return false;
+    const normalizedTarget = etag.replace(/^W\//i, "");
+    for (const part of raw.split(",")) {
+        const token = part.trim();
+        if (!token) continue;
+        if (token === "*" || token === etag || token.replace(/^W\//i, "") === normalizedTarget) {
+            return true;
+        }
+    }
+    return false;
+}
+
+async function pipeFileToResponse(
+    res: http.ServerResponse,
+    filePath: string,
+    range?: { start: number; end: number },
+): Promise<void> {
+    await new Promise<void>((resolve) => {
+        const stream = fsSync.createReadStream(filePath, range);
+        const finish = () => {
+            res.off("close", onClose);
+            resolve();
+        };
+        const onClose = () => {
+            stream.destroy();
+            finish();
+        };
+        stream.on("error", () => {
+            stream.destroy();
+            if (!res.writableEnded) res.destroy();
+            finish();
+        });
+        stream.on("end", finish);
+        res.on("close", onClose);
+        stream.pipe(res);
+    });
+}
+
+async function writeWithBackpressure(res: http.ServerResponse, chunk: Uint8Array): Promise<boolean> {
+    if (res.writableEnded || res.destroyed) return false;
+    if (res.write(chunk)) return true;
+    if (res.writableEnded || res.destroyed) return false;
+    return new Promise<boolean>((resolve) => {
+        const cleanup = () => {
+            res.off("drain", onDrain);
+            res.off("close", onClosed);
+            res.off("error", onClosed);
+        };
+        const onDrain = () => {
+            cleanup();
+            resolve(true);
+        };
+        const onClosed = () => {
+            cleanup();
+            resolve(false);
+        };
+        res.once("drain", onDrain);
+        res.once("close", onClosed);
+        res.once("error", onClosed);
+    });
+}
+
+async function readChunkWithIdleTimeout(
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+    idleTimeoutMs: number,
+    onIdleTimeout: () => void,
+): Promise<{ done: boolean; value?: Uint8Array }> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+        if (idleTimeoutMs > 0) {
+            timer = setTimeout(onIdleTimeout, idleTimeoutMs);
+        }
+        return await reader.read();
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
 async function serveFile(
+    req: http.IncomingMessage,
     res: http.ServerResponse,
     filePath: string,
     contentType: string,
@@ -413,19 +574,29 @@ async function serveFile(
     try {
         const stat = await fs.stat(filePath);
         if (!stat.isFile()) return false;
+        const etag = buildWeakEtag(stat);
         setSecurityHeaders(res);
+        if (matchesIfNoneMatch(req, etag)) {
+            res.writeHead(304, {
+                "ETag": etag,
+                "Cache-Control": cacheControl,
+                ...(extraHeaders ?? {}),
+            });
+            res.end();
+            return true;
+        }
         res.writeHead(200, {
             "Content-Type": contentType,
             "Cache-Control": cacheControl,
             "Content-Length": stat.size,
+            "ETag": etag,
             ...(extraHeaders ?? {}),
         });
         if (headOnly) {
             res.end();
             return true;
         }
-        const content = await fs.readFile(filePath);
-        res.end(content);
+        await pipeFileToResponse(res, filePath);
         return true;
     } catch {
         return false;
@@ -448,6 +619,7 @@ async function serveUploadWithRange(
     }
 
     const total = stat.size;
+    const etag = buildWeakEtag(stat);
     setSecurityHeaders(res);
     const rangeHeader = req.headers.range;
 
@@ -485,30 +657,23 @@ async function serveUploadWithRange(
             "Content-Range": `bytes ${start}-${end}/${total}`,
             "Content-Length": chunkLen,
             "Cache-Control": "private, max-age=86400",
+            "ETag": etag,
         });
         if (headOnly) {
             res.end();
             return true;
         }
-        await new Promise<void>((resolve) => {
-            const stream = fsSync.createReadStream(filePath, { start, end });
-            const finish = () => {
-                res.off("close", onClose);
-                resolve();
-            };
-            const onClose = () => {
-                stream.destroy();
-                finish();
-            };
-            stream.on("error", () => {
-                stream.destroy();
-                if (!res.writableEnded) res.destroy();
-                finish();
-            });
-            stream.on("end", finish);
-            res.on("close", onClose);
-            stream.pipe(res);
+        await pipeFileToResponse(res, filePath, { start, end });
+        return true;
+    }
+
+    if (matchesIfNoneMatch(req, etag)) {
+        res.writeHead(304, {
+            "ETag": etag,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=86400",
         });
+        res.end();
         return true;
     }
 
@@ -517,30 +682,13 @@ async function serveUploadWithRange(
         "Accept-Ranges": "bytes",
         "Content-Length": total,
         "Cache-Control": "private, max-age=86400",
+        "ETag": etag,
     });
     if (headOnly) {
         res.end();
         return true;
     }
-    await new Promise<void>((resolve) => {
-        const stream = fsSync.createReadStream(filePath);
-        const finish = () => {
-            res.off("close", onClose);
-            resolve();
-        };
-        const onClose = () => {
-            stream.destroy();
-            finish();
-        };
-        stream.on("error", () => {
-            stream.destroy();
-            if (!res.writableEnded) res.destroy();
-            finish();
-        });
-        stream.on("end", finish);
-        res.on("close", onClose);
-        stream.pipe(res);
-    });
+    await pipeFileToResponse(res, filePath);
     return true;
 }
 
@@ -569,8 +717,11 @@ export type GatewayAppOptions = {
     ga4Id?: string;
     baiduId?: string;
     uploadsRetentionDays?: number;
+    maxUploadsMb?: number;
     textProxyHeadersTimeoutMs?: number;
     textProxyTimeoutMs?: number;
+    textProxyIdleTimeoutMs?: number;
+    maxTextProxyPerUser?: number;
     maxQueueGlobal?: number;
     maxQueuePerUser?: number;
     maxLogsByKind?: Partial<Record<LogKind, number>>;
@@ -585,10 +736,16 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
     const baiduId = sanitizeAnalyticsId(options.baiduId ?? process.env.ANALYTICS_BAIDU_ID);
     const rawRetention = options.uploadsRetentionDays ?? Number(process.env.UPLOADS_RETENTION_DAYS ?? "14");
     const uploadsRetentionDays = Number.isFinite(rawRetention) && rawRetention >= 0 ? rawRetention : 14;
+    const rawMaxUploadsMb = options.maxUploadsMb ?? Number(process.env.GATEWAY_MAX_UPLOADS_MB ?? String(DEFAULT_MAX_UPLOADS_MB));
+    const maxUploadsMb = Number.isFinite(rawMaxUploadsMb) && rawMaxUploadsMb >= 0 ? rawMaxUploadsMb : DEFAULT_MAX_UPLOADS_MB;
     const rawHeadersTimeout = options.textProxyHeadersTimeoutMs ?? Number(process.env.GATEWAY_TEXT_HEADERS_TIMEOUT_MS ?? String(DEFAULT_TEXT_PROXY_HEADERS_TIMEOUT_MS));
     const textProxyHeadersTimeoutMs = Number.isFinite(rawHeadersTimeout) && rawHeadersTimeout > 0 ? rawHeadersTimeout : DEFAULT_TEXT_PROXY_HEADERS_TIMEOUT_MS;
     const rawTotalTimeout = options.textProxyTimeoutMs ?? Number(process.env.GATEWAY_TEXT_PROXY_TIMEOUT_MS ?? String(TEXT_PROXY_TIMEOUT_MS));
     const textProxyTimeoutMs = Number.isFinite(rawTotalTimeout) && rawTotalTimeout > 0 ? rawTotalTimeout : TEXT_PROXY_TIMEOUT_MS;
+    const rawIdleTimeout = options.textProxyIdleTimeoutMs ?? Number(process.env.GATEWAY_TEXT_IDLE_TIMEOUT_MS ?? String(DEFAULT_TEXT_PROXY_IDLE_TIMEOUT_MS));
+    const textProxyIdleTimeoutMs = Number.isFinite(rawIdleTimeout) && rawIdleTimeout > 0 ? rawIdleTimeout : DEFAULT_TEXT_PROXY_IDLE_TIMEOUT_MS;
+    const rawMaxTextProxyPerUser = options.maxTextProxyPerUser ?? Number(process.env.GATEWAY_MAX_TEXT_PROXY_PER_USER ?? String(DEFAULT_MAX_TEXT_PROXY_PER_USER));
+    const maxTextProxyPerUser = Number.isFinite(rawMaxTextProxyPerUser) && rawMaxTextProxyPerUser >= 1 ? Math.floor(rawMaxTextProxyPerUser) : DEFAULT_MAX_TEXT_PROXY_PER_USER;
     const rawMaxQueueGlobal = options.maxQueueGlobal ?? Number(process.env.GATEWAY_MAX_QUEUE_GLOBAL ?? String(DEFAULT_MAX_QUEUE_GLOBAL));
     const maxQueueGlobal = Number.isFinite(rawMaxQueueGlobal) && rawMaxQueueGlobal >= 1 ? Math.floor(rawMaxQueueGlobal) : DEFAULT_MAX_QUEUE_GLOBAL;
     const rawMaxQueuePerUser = options.maxQueuePerUser ?? Number(process.env.GATEWAY_MAX_QUEUE_PER_USER ?? String(DEFAULT_MAX_QUEUE_PER_USER));
@@ -604,16 +761,18 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
     });
     await store.init();
 
-    let cleanupTimer: ReturnType<typeof setInterval> | null = null;
-    if (uploadsRetentionDays > 0) {
-        void store.cleanupExpiredUploads(uploadsRetentionDays).catch(() => undefined);
-        cleanupTimer = setInterval(() => {
-            void store.cleanupExpiredUploads(uploadsRetentionDays).catch(() => undefined);
-        }, 6 * 60 * 60 * 1000);
-        cleanupTimer.unref();
-    }
-
     const queue = new JobQueue(store, { maxQueueGlobal, maxQueuePerUser });
+    await queue.cleanupStaleJobRefs();
+
+    void store.cleanupExpiredUploads(uploadsRetentionDays, maxUploadsMb).catch(() => undefined);
+    let cleanupTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+        void store.cleanupExpiredUploads(uploadsRetentionDays, maxUploadsMb).catch(() => undefined);
+    }, 6 * 60 * 60 * 1000);
+    cleanupTimer.unref();
+
+    const loginLimiter = new LoginRateLimiter();
+    const activeTextProxyByUser = new Map<string, number>();
+    let shuttingDown = false;
 
     function authenticateToken(token: string): StoredUser {
         if (!token) throw new StoreError(401, "请先登录账号");
@@ -652,267 +811,328 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         }
         const safeSubpath = validateTextProxySubpath(channel.protocol, subpath);
 
-        const rawBody = await readRawBody(req, MAX_GENERATE_BODY_BYTES);
-        let parsedBody: unknown = null;
-        try {
-            parsedBody = rawBody.length ? JSON.parse(rawBody.toString("utf8")) : null;
-        } catch {
-            /* forward raw body as-is if non-JSON */
+        const activeForUser = activeTextProxyByUser.get(user.id) ?? 0;
+        if (activeForUser >= maxTextProxyPerUser) {
+            throw new StoreError(429, "当前并发对话请求过多，请稍后再试");
         }
+        activeTextProxyByUser.set(user.id, activeForUser + 1);
 
-        const meta = extractTextPromptMeta(parsedBody, safeSubpath);
-        if (channel.models.length > 0) {
-            const normalizedModel = meta.model.replace(/^models\//, "");
-            const allowed = channel.models.includes(meta.model) || channel.models.includes(normalizedModel);
-            if (!allowed) {
-                throw new StoreError(400, "所选对话模型未在该渠道启用");
-            }
-        }
-        const decryptedKey = store.getDecryptedApiKey(channel);
-        const targetUrl = buildTextProxyTargetUrl(channel, safeSubpath, url);
-
-        const upstreamHeaders: Record<string, string> = {
-            "Content-Type": typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : "application/json",
-        };
-        for (const h of ["accept", "anthropic-version", "anthropic-beta", "openai-beta"]) {
-            const val = req.headers[h];
-            if (typeof val === "string" && val) upstreamHeaders[h] = val;
-        }
-        if (channel.protocol === "anthropic-messages") {
-            if (!upstreamHeaders["anthropic-version"]) upstreamHeaders["anthropic-version"] = "2023-06-01";
-            if (decryptedKey) upstreamHeaders["x-api-key"] = decryptedKey;
-        } else if (channel.protocol === "openai-chat-text" || channel.protocol === "openai-responses-text") {
-            if (decryptedKey) upstreamHeaders.Authorization = `Bearer ${decryptedKey}`;
-        }
-
-        const startedMs = performance.now();
-        const now = new Date().toISOString();
-        const logId = `tjob_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-        await store.addLog({
-            id: logId,
-            kind: "text",
-            createdAt: now,
-            updatedAt: now,
-            startedAt: now,
-            durationMs: 0,
-            userId: user.id,
-            username: user.username,
-            provider: channel.id,
-            providerLabel: channel.name,
-            model: meta.model,
-            prompt: meta.prompt,
-            aspectRatio: "-",
-            resolution: "-",
-            referenceCount: 0,
-            status: "running",
-        });
-        await store.recordUserRequest(user.id);
-
-        const controller = new AbortController();
-        let headersTimedOut = false;
-        let totalTimedOut = false;
         let clientAborted = false;
-        const headersTimeoutId = setTimeout(() => {
-            headersTimedOut = true;
-            controller.abort();
-        }, textProxyHeadersTimeoutMs);
-        const timeoutId = setTimeout(() => {
-            totalTimedOut = true;
-            controller.abort();
-        }, textProxyTimeoutMs);
-        const onClientClose = () => {
+        let activeController: AbortController | null = null;
+        const markAborted = () => {
             if (!res.writableEnded) {
                 clientAborted = true;
-                controller.abort();
+                activeController?.abort();
             }
         };
-        res.on("close", onClientClose);
+        req.on("aborted", markAborted);
+        res.on("close", markAborted);
 
-        const requestBody = rawBody.length ? new Uint8Array(rawBody) : undefined;
         try {
-            let upstreamRes: Response;
+            const rawBody = await readRawBody(req, MAX_GENERATE_BODY_BYTES);
+            let parsedBody: unknown = null;
+            try {
+                parsedBody = rawBody.length ? JSON.parse(rawBody.toString("utf8")) : null;
+            } catch {
+                /* forward raw body as-is if non-JSON */
+            }
+
+            const meta = extractTextPromptMeta(parsedBody, safeSubpath);
             if (channel.protocol === "gemini-text") {
-                upstreamRes = await fetchGeminiWithFallback(targetUrl, decryptedKey, {
-                    method: "POST",
-                    headers: upstreamHeaders,
-                    body: requestBody,
-                    signal: controller.signal,
-                });
-            } else if (channel.protocol === "anthropic-messages") {
-                upstreamRes = await fetch(targetUrl, {
-                    method: "POST",
-                    headers: upstreamHeaders,
-                    body: requestBody,
-                    signal: controller.signal,
-                });
-                if (decryptedKey && !isOfficialAnthropicHost(targetUrl) && (upstreamRes.status === 401 || upstreamRes.status === 403)) {
-                    await upstreamRes.body?.cancel().catch(() => undefined);
-                    const retryHeaders: Record<string, string> = { ...upstreamHeaders, Authorization: `Bearer ${decryptedKey}` };
-                    delete retryHeaders["x-api-key"];
+                const geminiMatch = safeSubpath.match(/\/models\/([^/:]+)/);
+                if (!geminiMatch?.[1]) {
+                    throw new StoreError(400, "缺少有效的 Gemini 模型名称");
+                }
+                const pathModel = safeDecodeParam(geminiMatch[1]).trim();
+                if (!pathModel) {
+                    throw new StoreError(400, "缺少有效的 Gemini 模型名称");
+                }
+                meta.model = pathModel;
+            }
+            if (channel.models.length > 0) {
+                const normalizedModel = meta.model.replace(/^models\//, "");
+                const allowed = channel.models.includes(meta.model) || channel.models.includes(normalizedModel);
+                if (!allowed) {
+                    throw new StoreError(400, "所选对话模型未在该渠道启用");
+                }
+            }
+            if (clientAborted) return;
+
+            const decryptedKey = store.getDecryptedApiKey(channel);
+            const targetUrl = buildTextProxyTargetUrl(channel, safeSubpath, url);
+
+            const upstreamHeaders: Record<string, string> = {
+                "Content-Type": typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : "application/json",
+            };
+            for (const h of ["accept", "anthropic-version", "anthropic-beta", "openai-beta"]) {
+                const val = req.headers[h];
+                if (typeof val === "string" && val) upstreamHeaders[h] = val;
+            }
+            if (channel.protocol === "anthropic-messages") {
+                if (!upstreamHeaders["anthropic-version"]) upstreamHeaders["anthropic-version"] = "2023-06-01";
+                if (decryptedKey) upstreamHeaders["x-api-key"] = decryptedKey;
+            } else if (channel.protocol === "openai-chat-text" || channel.protocol === "openai-responses-text") {
+                if (decryptedKey) upstreamHeaders.Authorization = `Bearer ${decryptedKey}`;
+            }
+
+            const startedMs = performance.now();
+            const now = new Date().toISOString();
+            const logId = `tjob_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+            await store.addLog({
+                id: logId,
+                kind: "text",
+                createdAt: now,
+                updatedAt: now,
+                startedAt: now,
+                durationMs: 0,
+                userId: user.id,
+                username: user.username,
+                provider: channel.id,
+                providerLabel: channel.name,
+                model: meta.model,
+                prompt: meta.prompt,
+                aspectRatio: "-",
+                resolution: "-",
+                referenceCount: 0,
+                status: "running",
+            });
+
+            const controller = new AbortController();
+            activeController = controller;
+            let headersTimedOut = false;
+            let idleTimedOut = false;
+            let totalTimedOut = false;
+            const headersTimeoutId = setTimeout(() => {
+                headersTimedOut = true;
+                controller.abort();
+            }, textProxyHeadersTimeoutMs);
+            const timeoutId = setTimeout(() => {
+                totalTimedOut = true;
+                controller.abort();
+            }, textProxyTimeoutMs);
+            if (clientAborted) {
+                controller.abort();
+            }
+
+            const requestBody = rawBody.length ? new Uint8Array(rawBody) : undefined;
+            try {
+                await store.recordUserRequest(user.id);
+                let upstreamRes: Response;
+                if (channel.protocol === "gemini-text") {
+                    upstreamRes = await fetchGeminiWithFallback(targetUrl, decryptedKey, {
+                        method: "POST",
+                        headers: upstreamHeaders,
+                        body: requestBody,
+                        signal: controller.signal,
+                    });
+                } else if (channel.protocol === "anthropic-messages") {
                     upstreamRes = await fetch(targetUrl, {
                         method: "POST",
-                        headers: retryHeaders,
+                        headers: upstreamHeaders,
+                        body: requestBody,
+                        signal: controller.signal,
+                    });
+                    if (decryptedKey && !isOfficialAnthropicHost(targetUrl) && (upstreamRes.status === 401 || upstreamRes.status === 403)) {
+                        await upstreamRes.body?.cancel().catch(() => undefined);
+                        const retryHeaders: Record<string, string> = { ...upstreamHeaders, Authorization: `Bearer ${decryptedKey}` };
+                        delete retryHeaders["x-api-key"];
+                        upstreamRes = await fetch(targetUrl, {
+                            method: "POST",
+                            headers: retryHeaders,
+                            body: requestBody,
+                            signal: controller.signal,
+                        });
+                    }
+                } else {
+                    upstreamRes = await fetch(targetUrl, {
+                        method: "POST",
+                        headers: upstreamHeaders,
                         body: requestBody,
                         signal: controller.signal,
                     });
                 }
-            } else {
-                upstreamRes = await fetch(targetUrl, {
-                    method: "POST",
-                    headers: upstreamHeaders,
-                    body: requestBody,
-                    signal: controller.signal,
+                clearTimeout(headersTimeoutId);
+
+                const contentType = upstreamRes.headers.get("content-type") || "application/json; charset=utf-8";
+                setSecurityHeaders(res);
+
+                if (!upstreamRes.ok) {
+                    const maxErrBytes = 64 * 1024;
+                    let errText = "";
+                    if (upstreamRes.body) {
+                        const reader = upstreamRes.body.getReader();
+                        const decoder = new TextDecoder();
+                        let bytesRead = 0;
+                        try {
+                            for (;;) {
+                                const { done, value } = await readChunkWithIdleTimeout(reader, textProxyIdleTimeoutMs, () => {
+                                    idleTimedOut = true;
+                                    controller.abort();
+                                });
+                                if (done) break;
+                                if (!value) continue;
+                                bytesRead += value.byteLength;
+                                if (bytesRead <= maxErrBytes) {
+                                    errText += decoder.decode(value, { stream: true });
+                                } else {
+                                    break;
+                                }
+                            }
+                            errText += decoder.decode();
+                        } finally {
+                            await reader.cancel().catch(() => undefined);
+                            reader.releaseLock();
+                        }
+                    }
+                    const sanitizedBody = sanitizeSecret(errText, decryptedKey);
+                    const safeBodyBuf = Buffer.from(sanitizedBody, "utf8");
+                    if (!res.headersSent && !clientAborted) {
+                        res.writeHead(upstreamRes.status, {
+                            "Content-Type": contentType,
+                            "Cache-Control": "no-store",
+                            "Content-Length": safeBodyBuf.byteLength,
+                        });
+                    }
+                    if (!res.writableEnded) res.end(safeBodyBuf);
+
+                    const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
+                    const finishedAt = new Date().toISOString();
+                    const safeErr = (sanitizedBody.trim() || `HTTP ${upstreamRes.status}`).slice(0, 300);
+                    await store.updateLog(logId, {
+                        status: "failed",
+                        upstreamStatus: upstreamRes.status,
+                        publicError: `上游对话服务返回错误（HTTP ${upstreamRes.status}）`,
+                        error: safeErr,
+                        durationMs,
+                        finishedAt,
+                    });
+                    return;
+                }
+
+                res.writeHead(upstreamRes.status, {
+                    "Content-Type": contentType,
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
                 });
-            }
-            clearTimeout(headersTimeoutId);
+                res.flushHeaders();
 
-            const contentType = upstreamRes.headers.get("content-type") || "application/json; charset=utf-8";
-            setSecurityHeaders(res);
-
-            if (!upstreamRes.ok) {
-                const maxErrBytes = 64 * 1024;
-                let errText = "";
+                const sniffer = createTextStreamErrorSniffer(contentType);
                 if (upstreamRes.body) {
                     const reader = upstreamRes.body.getReader();
-                    const decoder = new TextDecoder();
-                    let bytesRead = 0;
                     try {
                         for (;;) {
-                            const { done, value } = await reader.read();
+                            const { done, value } = await readChunkWithIdleTimeout(reader, textProxyIdleTimeoutMs, () => {
+                                idleTimedOut = true;
+                                controller.abort();
+                            });
                             if (done) break;
-                            bytesRead += value.byteLength;
-                            if (bytesRead <= maxErrBytes) {
-                                errText += decoder.decode(value, { stream: true });
-                            } else {
+                            if (!value || value.byteLength === 0) continue;
+                            sniffer.feed(value);
+                            const writable = await writeWithBackpressure(res, value);
+                            if (!writable) {
+                                clientAborted = true;
+                                controller.abort();
                                 break;
                             }
                         }
-                        errText += decoder.decode();
                     } finally {
                         await reader.cancel().catch(() => undefined);
                         reader.releaseLock();
                     }
                 }
-                const sanitizedBody = sanitizeSecret(errText, decryptedKey);
-                const safeBodyBuf = Buffer.from(sanitizedBody, "utf8");
-                if (!res.headersSent) {
-                    res.writeHead(upstreamRes.status, {
-                        "Content-Type": contentType,
-                        "Cache-Control": "no-store",
-                        "Content-Length": safeBodyBuf.byteLength,
-                    });
-                }
-                if (!res.writableEnded) res.end(safeBodyBuf);
+                if (!res.writableEnded) res.end();
 
                 const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
                 const finishedAt = new Date().toISOString();
-                const safeErr = (sanitizedBody.trim() || `HTTP ${upstreamRes.status}`).slice(0, 300);
-                await store.updateLog(logId, {
-                    status: "failed",
-                    upstreamStatus: upstreamRes.status,
-                    publicError: `上游对话服务返回错误（HTTP ${upstreamRes.status}）`,
-                    error: safeErr,
-                    durationMs,
-                    finishedAt,
-                });
-                return;
-            }
-
-            res.writeHead(upstreamRes.status, {
-                "Content-Type": contentType,
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            });
-            res.flushHeaders();
-
-            const sniffer = createTextStreamErrorSniffer(contentType);
-            if (upstreamRes.body) {
-                const reader = upstreamRes.body.getReader();
-                try {
-                    for (;;) {
-                        const { done, value } = await reader.read();
-                        if (done) break;
-                        sniffer.feed(value);
-                        if (!res.writableEnded) res.write(value);
-                    }
-                } finally {
-                    await reader.cancel().catch(() => undefined);
-                    reader.releaseLock();
+                if (clientAborted) {
+                    await store.updateLog(logId, {
+                        status: "failed",
+                        upstreamStatus: upstreamRes.status,
+                        publicError: "客户端已取消对话请求",
+                        error: "Client aborted during text proxy stream",
+                        durationMs,
+                        finishedAt,
+                    });
+                    return;
                 }
-            }
-            if (!res.writableEnded) res.end();
-
-            const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
-            const finishedAt = new Date().toISOString();
-            const inlineError = sniffer.finish();
-            if (inlineError) {
-                const safeInline = sanitizeSecret(inlineError, decryptedKey).slice(0, 300);
+                const inlineError = sniffer.finish();
+                if (inlineError) {
+                    const safeInline = sanitizeSecret(inlineError, decryptedKey).slice(0, 300);
+                    await store.updateLog(logId, {
+                        status: "failed",
+                        upstreamStatus: upstreamRes.status,
+                        publicError: `上游对话服务返回错误：${safeInline.slice(0, 120)}`,
+                        error: safeInline,
+                        durationMs,
+                        finishedAt,
+                    });
+                    return;
+                }
+                await store.recordUserTextSuccess(user.id);
                 await store.updateLog(logId, {
-                    status: "failed",
+                    status: "succeeded",
                     upstreamStatus: upstreamRes.status,
-                    publicError: `上游对话服务返回错误：${safeInline.slice(0, 120)}`,
-                    error: safeInline,
                     durationMs,
                     finishedAt,
                 });
-                return;
-            }
-            await store.recordUserTextSuccess(user.id);
-            await store.updateLog(logId, {
-                status: "succeeded",
-                upstreamStatus: upstreamRes.status,
-                durationMs,
-                finishedAt,
-            });
-        } catch (error) {
-            const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
-            const finishedAt = new Date().toISOString();
-            if ((headersTimedOut || totalTimedOut) && !clientAborted) {
-                const isHeadersTimeout = headersTimedOut;
-                const timeoutPublic = isHeadersTimeout
-                    ? "上游对话服务响应超时，请稍后重试"
-                    : "上游对话服务流式传输超时，请稍后重试";
-                const timeoutDiag = isHeadersTimeout
-                    ? `Upstream response headers timed out after ${textProxyHeadersTimeoutMs}ms`
-                    : `Upstream text proxy timed out after ${textProxyTimeoutMs}ms`;
-                await store.updateLog(logId, {
-                    status: "failed",
-                    upstreamStatus: 504,
-                    publicError: timeoutPublic,
-                    error: timeoutDiag,
-                    durationMs,
-                    finishedAt,
-                });
-                if (!res.headersSent) {
-                    sendJson(res, 504, {
-                        error: { message: timeoutPublic, type: "upstream_timeout" },
+            } catch (error) {
+                const durationMs = Math.max(1, Math.round(performance.now() - startedMs));
+                const finishedAt = new Date().toISOString();
+                if ((headersTimedOut || idleTimedOut || totalTimedOut) && !clientAborted) {
+                    const isHeadersTimeout = headersTimedOut;
+                    const timeoutPublic = isHeadersTimeout
+                        ? "上游对话服务响应超时，请稍后重试"
+                        : "上游对话服务流式传输超时，请稍后重试";
+                    const timeoutDiag = isHeadersTimeout
+                        ? `Upstream response headers timed out after ${textProxyHeadersTimeoutMs}ms`
+                        : idleTimedOut
+                            ? `Upstream text stream idle timed out after ${textProxyIdleTimeoutMs}ms`
+                            : `Upstream text proxy timed out after ${textProxyTimeoutMs}ms`;
+                    await store.updateLog(logId, {
+                        status: "failed",
+                        upstreamStatus: 504,
                         publicError: timeoutPublic,
-                    });
-                } else if (!res.writableEnded) {
-                    res.end();
+                        error: timeoutDiag,
+                        durationMs,
+                        finishedAt,
+                    }).catch(() => undefined);
+                    if (!res.headersSent) {
+                        sendJson(res, 504, {
+                            error: { message: timeoutPublic, type: "upstream_timeout" },
+                            publicError: timeoutPublic,
+                        });
+                    } else if (!res.writableEnded) {
+                        res.end();
+                    }
+                } else {
+                    const safeErr = sanitizeSecret(error instanceof Error ? error.message : String(error), decryptedKey).slice(0, 300);
+                    await store.updateLog(logId, {
+                        status: "failed",
+                        publicError: clientAborted ? "客户端已取消对话请求" : "上游对话服务连接中断或超时",
+                        error: safeErr,
+                        durationMs,
+                        finishedAt,
+                    }).catch(() => undefined);
+                    if (!res.headersSent) {
+                        sendJson(res, 502, {
+                            error: { message: "无法连接上游对话服务", type: "upstream_error" },
+                            publicError: "无法连接上游对话服务",
+                        });
+                    } else if (!res.writableEnded) {
+                        res.end();
+                    }
                 }
-            } else {
-                const safeErr = sanitizeSecret(error instanceof Error ? error.message : String(error), decryptedKey).slice(0, 300);
-                await store.updateLog(logId, {
-                    status: "failed",
-                    publicError: clientAborted ? "客户端已取消对话请求" : "上游对话服务连接中断或超时",
-                    error: safeErr,
-                    durationMs,
-                    finishedAt,
-                });
-                if (!res.headersSent) {
-                    sendJson(res, 502, {
-                        error: { message: "无法连接上游对话服务", type: "upstream_error" },
-                        publicError: "无法连接上游对话服务",
-                    });
-                } else if (!res.writableEnded) {
-                    res.end();
-                }
+            } finally {
+                clearTimeout(headersTimeoutId);
+                clearTimeout(timeoutId);
+                activeController = null;
             }
         } finally {
-            clearTimeout(headersTimeoutId);
-            clearTimeout(timeoutId);
-            res.off("close", onClientClose);
+            req.off("aborted", markAborted);
+            res.off("close", markAborted);
+            const cur = activeTextProxyByUser.get(user.id) ?? 0;
+            if (cur <= 1) activeTextProxyByUser.delete(user.id);
+            else activeTextProxyByUser.set(user.id, cur - 1);
         }
     }
 
@@ -922,6 +1142,18 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         // Health (public)
         if (method === "GET" && pathname === "/tuhui/api/health") {
             const counts = store.getChannelCounts();
+            if (shuttingDown) {
+                sendJson(res, 503, {
+                    ok: false,
+                    status: "shutting_down",
+                    uptimeSec: Math.floor(process.uptime()),
+                    version: appVersion,
+                    concurrency: queue.getStats(),
+                    enabledChannels: counts.enabledChannels,
+                    totalChannels: counts.totalChannels,
+                });
+                return;
+            }
             sendJson(res, 200, {
                 ok: true,
                 status: "healthy",
@@ -936,19 +1168,23 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
 
         // Member Auth: login
         if (method === "POST" && pathname === "/tuhui/api/user-auth/login") {
-            const body = await readJsonBody(req, MAX_JSON_BODY_BYTES);
+            const clientIp = getClientIp(req);
+            const body = await readJsonBody(req, MAX_LOGIN_BODY_BYTES);
             const username = typeof body.username === "string" ? body.username.trim() : "";
             const password = typeof body.password === "string" ? body.password : "";
+            loginLimiter.assertAllowed(clientIp, username);
             if (!username || !password) {
                 throw new StoreError(401, "请输入用户名和密码");
             }
             const user = store.findUserByUsername(username);
-            if (!user || !verifyPassword(password, user.passwordHash)) {
+            if (!user || !(await verifyPassword(password, user.passwordHash))) {
+                loginLimiter.recordFailure(clientIp, username);
                 throw new StoreError(401, "用户名或密码错误");
             }
             if (!user.enabled) {
                 throw new StoreError(403, "该账号已被停用，请联系管理员");
             }
+            loginLimiter.clearSuccess(clientIp, username);
             await store.recordUserLogin(user.id);
             const token = signToken(
                 { sub: user.id, username: user.username, role: user.role, tv: user.tokenVersion ?? 0 },
@@ -987,6 +1223,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         // Image generation submission
         if (method === "POST" && pathname === "/tuhui/api/generate") {
             const user = authenticate(req);
+            queue.canAcceptJob(user.id, "image");
             const body = await readJsonBody(req, MAX_GENERATE_BODY_BYTES);
             const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
             const model = typeof body.model === "string" ? body.model.trim() : "";
@@ -1057,6 +1294,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         // Video generation submission
         if (method === "POST" && pathname === "/tuhui/api/video/generate") {
             const user = authenticate(req);
+            queue.canAcceptJob(user.id, "video");
             const body = await readJsonBody(req, MAX_GENERATE_BODY_BYTES);
             const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
             const model = typeof body.model === "string" ? body.model.trim() : "";
@@ -1369,7 +1607,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         const cdnNoStore = { "CDN-Cache-Control": "no-store" };
 
         if (pathname === "/assets" || pathname === "/assets/") {
-            const served = await serveFile(res, indexHtml, "text/html; charset=utf-8", "no-cache", headOnly, cdnNoStore);
+            const served = await serveFile(req, res, indexHtml, "text/html; charset=utf-8", "no-cache", headOnly, cdnNoStore);
             if (!served) sendJson(res, 404, { error: "Frontend dist not found" });
             return;
         }
@@ -1389,7 +1627,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
             }
             const ext = path.extname(resolved).toLowerCase();
             const mime = STATIC_MIME[ext] ?? "application/octet-stream";
-            const served = await serveFile(res, resolved, mime, "public, max-age=31536000, immutable", headOnly);
+            const served = await serveFile(req, res, resolved, mime, "public, max-age=31536000, immutable", headOnly);
             if (!served) sendJson(res, 404, { error: "Not found" });
             return;
         }
@@ -1414,13 +1652,13 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
                             ? "no-cache"
                             : "public, max-age=3600";
                     const extraHeaders = isSw || isIndex ? cdnNoStore : undefined;
-                    const served = await serveFile(res, resolved, mime, cacheControl, headOnly, extraHeaders);
+                    const served = await serveFile(req, res, resolved, mime, cacheControl, headOnly, extraHeaders);
                     if (served) return;
                 }
             }
         }
 
-        const served = await serveFile(res, indexHtml, "text/html; charset=utf-8", "no-cache", headOnly, cdnNoStore);
+        const served = await serveFile(req, res, indexHtml, "text/html; charset=utf-8", "no-cache", headOnly, cdnNoStore);
         if (!served) sendJson(res, 404, { error: "Frontend dist not found" });
     }
 
@@ -1438,28 +1676,47 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
                 if (error instanceof StoreError) {
                     if (!res.headersSent) {
                         sendJson(res, error.status, { error: error.message, publicError: error.message });
+                    } else if (!res.writableEnded) {
+                        res.end();
                     }
                     return;
                 }
                 console.error("[gateway] unhandled error:", error instanceof Error ? error.message : String(error));
                 if (!res.headersSent) {
                     sendJson(res, 500, { error: "服务器内部错误", publicError: "服务器内部错误" });
+                } else if (!res.writableEnded) {
+                    res.end();
                 }
             }
         })();
     });
+
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 66_000;
+    server.requestTimeout = Math.max(300_000, textProxyTimeoutMs + 30_000);
 
     return {
         server,
         store,
         queue,
         async close() {
+            shuttingDown = true;
             if (cleanupTimer) {
                 clearInterval(cleanupTimer);
                 cleanupTimer = null;
             }
-            await new Promise<void>((resolve) => server.close(() => resolve()));
-            await queue.waitIdle();
+            const closeServerPromise = new Promise<void>((resolve) => {
+                const forceTimer = setTimeout(() => {
+                    server.closeAllConnections?.();
+                }, 15_000);
+                forceTimer.unref();
+                server.close(() => {
+                    clearTimeout(forceTimer);
+                    resolve();
+                });
+            });
+            server.closeIdleConnections?.();
+            await Promise.all([closeServerPromise, queue.beginShutdown(20_000)]);
         },
     };
 }
@@ -1473,7 +1730,10 @@ if (isMain) {
             server.listen(port, host, () => {
                 console.log(`[gateway] Infinite Canvas standalone gateway listening on http://${host}:${port}`);
             });
+            let stopping = false;
             const shutdown = () => {
+                if (stopping) return;
+                stopping = true;
                 console.log("[gateway] shutting down...");
                 void close().finally(() => process.exit(0));
             };

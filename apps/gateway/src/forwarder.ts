@@ -33,6 +33,8 @@ export type SavedUploadFile = {
 export type ForwardMediaOptions = {
     uploadsDir?: string;
     maxBytes?: number;
+    blockPrivateNetwork?: boolean;
+    onUpstreamTask?: (info: { taskId: string; pollUrl?: string }) => void;
 };
 
 export type ForwardResult = {
@@ -155,8 +157,8 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
     return true;
 }
 
-export async function assertPublicHttpUrl(url: URL): Promise<void> {
-    if (process.env.GATEWAY_ALLOW_PRIVATE_URLS === "1") return;
+export async function assertPublicHttpUrl(url: URL, forceBlock = false): Promise<void> {
+    if (!forceBlock && process.env.GATEWAY_ALLOW_PRIVATE_URLS === "1") return;
     const hostname = url.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
     if (!hostname || hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
         throw new ForwarderError("不支持访问内网或本地参考图地址");
@@ -350,27 +352,67 @@ export async function streamResponseToTempFile(
     return { exceeded: false, tmpPath, totalBytes, headerBytes: headerBuf.subarray(0, headerLen) };
 }
 
-async function fetchImageResponse(
+export function resolveHttpAssetUrl(
+    raw: string,
+    base: string,
+    invalidMessage = "上游返回的媒体地址无效",
+): { resolvedUrl: string; sameOrigin: boolean } {
+    if (raw.startsWith("data:")) {
+        return { resolvedUrl: raw, sameOrigin: false };
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(raw, `${base}/`);
+    } catch {
+        throw new ForwarderError(invalidMessage);
+    }
+    return {
+        resolvedUrl: parsed.href,
+        sameOrigin: parsed.origin === new URL(base).origin,
+    };
+}
+
+/**
+ * Fetches a remote media asset with SSRF defense and manual redirect handling (max 3 hops).
+ * Cross-origin redirects strip caller extraHeaders and restrict geminiApiKey to official Google hosts.
+ */
+export async function fetchSafeAssetResponse(
     source: string,
     extraHeaders?: Record<string, string>,
     secret?: string,
-    options?: { blockPrivateNetwork?: boolean; geminiApiKey?: string },
-): Promise<Response> {
+    options?: {
+        blockPrivateNetwork?: boolean;
+        geminiApiKey?: string;
+        timeoutMs?: number;
+        errorPrefix?: string;
+        invalidUrlMessage?: string;
+        unsupportedProtocolMessage?: string;
+        redirectErrorMessage?: string;
+    },
+): Promise<{ response: Response; finalUrl: URL }> {
+    const invalidUrlMessage = options?.invalidUrlMessage ?? "上游返回的媒体地址无效";
+    const unsupportedProtocolMessage = options?.unsupportedProtocolMessage ?? "上游返回的媒体地址协议不受支持";
+    const redirectErrorMessage = options?.redirectErrorMessage ?? "媒体地址重定向次数过多或无效";
+    const errorPrefix = options?.errorPrefix ?? "下载媒体文件失败";
+    const timeoutMs = options?.timeoutMs ?? 60_000;
+    const blockPrivate = options?.blockPrivateNetwork ?? (process.env.GATEWAY_ALLOW_PRIVATE_URLS !== "1");
+    const forceBlock = options?.blockPrivateNetwork === true;
+
     let currentUrl: URL;
     try {
         currentUrl = new URL(source);
     } catch {
-        throw new ForwarderError("上游返回的图片地址无效");
+        throw new ForwarderError(invalidUrlMessage);
     }
     if (currentUrl.protocol !== "http:" && currentUrl.protocol !== "https:") {
-        throw new ForwarderError("上游返回的图片地址协议不受支持");
+        throw new ForwarderError(unsupportedProtocolMessage);
     }
 
     const initialOrigin = currentUrl.origin;
     let response: Response | null = null;
     for (let redirectHop = 0; redirectHop <= 3; redirectHop += 1) {
-        if (options?.blockPrivateNetwork) {
-            await assertPublicHttpUrl(currentUrl);
+        if (blockPrivate) {
+            await assertPublicHttpUrl(currentUrl, forceBlock);
         }
         const sendAuth = currentUrl.origin === initialOrigin;
         const headers = sendAuth ? extraHeaders : undefined;
@@ -379,26 +421,31 @@ async function fetchImageResponse(
             ? fetchGeminiWithFallback(currentUrl.href, options!.geminiApiKey!, {
                 method: "GET",
                 headers,
-                redirect: options?.blockPrivateNetwork ? "manual" : "follow",
-                signal: AbortSignal.timeout(60_000),
+                redirect: "manual",
+                signal: AbortSignal.timeout(timeoutMs),
             })
             : fetch(currentUrl.href, {
                 headers,
-                redirect: options?.blockPrivateNetwork ? "manual" : "follow",
-                signal: AbortSignal.timeout(60_000),
+                redirect: "manual",
+                signal: AbortSignal.timeout(timeoutMs),
             })).catch((err: unknown) => {
-            throw new ForwarderError("下载生成图片失败", sanitizeSecret(String(err), secret));
+            throw new ForwarderError(errorPrefix, sanitizeSecret(String(err), secret));
         });
 
-        if (options?.blockPrivateNetwork && res.status >= 300 && res.status < 400) {
+        if (res.status >= 300 && res.status < 400) {
             const loc = res.headers.get("location");
             await res.body?.cancel().catch(() => undefined);
             if (!loc || redirectHop === 3) {
-                throw new ForwarderError("图片地址重定向次数过多或无效");
+                throw new ForwarderError(redirectErrorMessage);
             }
-            const nextUrl = new URL(loc, currentUrl);
+            let nextUrl: URL;
+            try {
+                nextUrl = new URL(loc, currentUrl);
+            } catch {
+                throw new ForwarderError(invalidUrlMessage);
+            }
             if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
-                throw new ForwarderError("上游返回的图片地址协议不受支持");
+                throw new ForwarderError(unsupportedProtocolMessage);
             }
             currentUrl = nextUrl;
             continue;
@@ -408,12 +455,30 @@ async function fetchImageResponse(
     }
 
     if (!response) {
-        throw new ForwarderError("下载生成图片失败");
+        throw new ForwarderError(errorPrefix);
     }
     if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        throw new ForwarderError(`下载生成图片失败（HTTP ${response.status}）`, undefined, response.status);
+        throw new ForwarderError(`${errorPrefix}（HTTP ${response.status}）`, undefined, response.status);
     }
+    return { response, finalUrl: currentUrl };
+}
+
+async function fetchImageResponse(
+    source: string,
+    extraHeaders?: Record<string, string>,
+    secret?: string,
+    options?: { blockPrivateNetwork?: boolean; geminiApiKey?: string },
+): Promise<Response> {
+    const { response } = await fetchSafeAssetResponse(source, extraHeaders, secret, {
+        blockPrivateNetwork: options?.blockPrivateNetwork,
+        geminiApiKey: options?.geminiApiKey,
+        timeoutMs: 60_000,
+        errorPrefix: "下载生成图片失败",
+        invalidUrlMessage: "上游返回的图片地址无效",
+        unsupportedProtocolMessage: "上游返回的图片地址协议不受支持",
+        redirectErrorMessage: "图片地址重定向次数过多或无效",
+    });
     return response;
 }
 
@@ -771,7 +836,7 @@ async function forwardOpenAiImage(
         });
         payload = await readResponsePayload(response);
 
-        if (!response.ok && [400, 404, 415, 422].includes(response.status)) {
+        if (!response.ok && [404, 415].includes(response.status)) {
             const fallbackUrl = response.status === 404 ? `${v1Root}/images/generations` : `${v1Root}/images/edits`;
             const jsonBody: Record<string, unknown> = {
                 model: input.model,
@@ -791,6 +856,8 @@ async function forwardOpenAiImage(
             if (retryResponse && retryResponse.ok) {
                 response = retryResponse;
                 payload = await readResponsePayload(retryResponse);
+            } else if (retryResponse) {
+                await retryResponse.body?.cancel().catch(() => undefined);
             }
         }
     } else {
@@ -831,8 +898,7 @@ async function forwardOpenAiImage(
 
     const first = record.data?.[0] ?? record.images?.[0];
     if (typeof first === "string") {
-        const resolvedUrl = first.startsWith("data:") ? first : new URL(first, `${base}/`).href;
-        const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+        const { resolvedUrl, sameOrigin } = resolveHttpAssetUrl(first, base, "上游返回的图片地址无效");
         const resolved = await downloadImageAsset(
             resolvedUrl,
             sameOrigin && apiKey ? authHeaders : undefined,
@@ -853,8 +919,7 @@ async function forwardOpenAiImage(
             };
         }
         if (typeof first.url === "string" && first.url) {
-            const resolvedUrl = first.url.startsWith("data:") ? first.url : new URL(first.url, `${base}/`).href;
-            const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+            const { resolvedUrl, sameOrigin } = resolveHttpAssetUrl(first.url, base, "上游返回的图片地址无效");
             const resolved = await downloadImageAsset(
                 resolvedUrl,
                 sameOrigin && apiKey ? authHeaders : undefined,
@@ -952,10 +1017,7 @@ async function forwardGeminiImage(
                 };
             }
             if (part.fileData?.fileUri) {
-                const resolvedUri = part.fileData.fileUri.startsWith("data:")
-                    ? part.fileData.fileUri
-                    : new URL(part.fileData.fileUri, `${base}/`).href;
-                const sameOrigin = !resolvedUri.startsWith("data:") && new URL(resolvedUri).origin === new URL(base).origin;
+                const { resolvedUrl: resolvedUri, sameOrigin } = resolveHttpAssetUrl(part.fileData.fileUri, base, "上游返回的图片地址无效");
                 const useGeminiAuth = Boolean(apiKey) && (sameOrigin || isOfficialGoogleHost(resolvedUri));
                 const resolved = await downloadImageAsset(
                     resolvedUri,
@@ -1024,6 +1086,7 @@ async function forwardTuhuiUpstream(
     }
 
     const statusUrl = `${base}/api/generate/status/${encodeURIComponent(job.id)}`;
+    options?.onUpstreamTask?.({ taskId: job.id, pollUrl: statusUrl });
     const pollHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
     const deadline = Date.now() + TUHUI_POLL_TIMEOUT_MS;
     let transientErrors = 0;
@@ -1047,6 +1110,7 @@ async function forwardTuhuiUpstream(
         if (!statusResp.ok) {
             if ([429, 502, 503, 504].includes(statusResp.status) && transientErrors < 3) {
                 transientErrors += 1;
+                await statusResp.body?.cancel().catch(() => undefined);
                 await new Promise((r) => setTimeout(r, TUHUI_POLL_INTERVAL_MS));
                 continue;
             }
@@ -1074,10 +1138,7 @@ async function forwardTuhuiUpstream(
             if (!state.imageUrl) {
                 throw new ForwarderError("上游图绘未返回图片地址", undefined, statusResp.status);
             }
-            const resolvedUrl = state.imageUrl.startsWith("data:image/")
-                ? state.imageUrl
-                : new URL(state.imageUrl, `${base}/`).href;
-            const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+            const { resolvedUrl, sameOrigin } = resolveHttpAssetUrl(state.imageUrl, base, "上游返回的图片地址无效");
             const downloaded = await downloadImageAsset(
                 resolvedUrl,
                 sameOrigin && apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
@@ -1286,10 +1347,7 @@ async function forwardOpenAiChat(
         return { ...decoded, upstreamStatus: response.status };
     }
     if (candidate.source) {
-        const resolvedUrl = candidate.source.startsWith("data:")
-            ? candidate.source
-            : new URL(candidate.source, `${base}/`).href;
-        const sameOrigin = !resolvedUrl.startsWith("data:") && new URL(resolvedUrl).origin === new URL(base).origin;
+        const { resolvedUrl, sameOrigin } = resolveHttpAssetUrl(candidate.source, base, "上游返回的图片地址无效");
         const resolved = await downloadImageAsset(
             resolvedUrl,
             sameOrigin && apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,

@@ -1,25 +1,27 @@
 import crypto from "node:crypto";
+import { promisify } from "node:util";
 import bcrypt from "bcryptjs";
 import type { TokenPayload, UserRole } from "./types.ts";
 
+const scryptAsync = promisify(crypto.scrypt);
 const SCRYPT_KEYLEN = 64;
 const TOKEN_TTL_SEC = 7 * 24 * 60 * 60;
 const BCRYPT_HASH_RE = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
 
-export function hashPassword(password: string): string {
+export async function hashPassword(password: string): Promise<string> {
     const salt = crypto.randomBytes(16).toString("hex");
-    const derived = crypto.scryptSync(password, salt, SCRYPT_KEYLEN).toString("hex");
-    return `scrypt:${salt}:${derived}`;
+    const derived = (await scryptAsync(password, salt, SCRYPT_KEYLEN)) as Buffer;
+    return `scrypt:${salt}:${derived.toString("hex")}`;
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
     if (typeof password !== "string" || typeof storedHash !== "string" || !storedHash) {
         return false;
     }
     if (BCRYPT_HASH_RE.test(storedHash)) {
         try {
             const normalized = storedHash.startsWith("$2y$") ? `$2a$${storedHash.slice(4)}` : storedHash;
-            return bcrypt.compareSync(password, normalized);
+            return await bcrypt.compare(password, normalized);
         } catch {
             return false;
         }
@@ -31,7 +33,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
     try {
         const expected = Buffer.from(expectedHex, "hex");
         if (expected.length !== SCRYPT_KEYLEN) return false;
-        const derived = crypto.scryptSync(password, salt, SCRYPT_KEYLEN);
+        const derived = (await scryptAsync(password, salt, SCRYPT_KEYLEN)) as Buffer;
         return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
     } catch {
         return false;

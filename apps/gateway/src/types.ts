@@ -174,6 +174,8 @@ export type GenerationLog = {
     publicError?: string;
     error?: string;
     upstreamStatus?: number;
+    upstreamTaskId?: string;
+    upstreamPollUrl?: string;
 };
 
 export type GenerateInput = {
