@@ -29,6 +29,7 @@ import { resolveModelForCapability, useConfigStore, useEffectiveConfig, type AiC
 import { useAssetStore } from "@workbench/stores/use-asset-store";
 import { getDataUrlByteSize } from "@workbench/lib/image-utils";
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
+import { clearTextStreamDraft, setTextStreamDraft } from "@workbench/lib/canvas/text-stream-draft";
 import { audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@workbench/lib/canvas/canvas-node-factory";
 import { buildGenerationConfig, generationReferences, getGenerationCount, hasResumableVideoTask, isGenerationCanceled, resetWebVideoSubmission, resolveMetadataReferences, sourceNodeReferenceImages } from "@workbench/lib/canvas/canvas-generation-helpers";
 import { buildNodeGenerationContext, buildNodeResponseMessages } from "@workbench/components/canvas/canvas-node-generation";
@@ -131,7 +132,11 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
     }, [applyResult, session, task.applied, task.canApply]);
 
     useEffect(() => () => {
-        generationRequestsRef.current.forEach(({ controller, release }) => { release(); controller.abort(); });
+        generationRequestsRef.current.forEach(({ controller, release, targetNodeId }) => {
+            clearTextStreamDraft(targetNodeId);
+            release();
+            controller.abort();
+        });
         generationRequestsRef.current.clear();
     }, [projectId]);
     useEffect(() => session.subscribe(() => {
@@ -562,24 +567,14 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                                 (text) => {
                                     if (controller.signal.aborted || options.taskId && !task.canApply(options.taskId, rootId, controller.signal)) return;
                                     streamed = text;
-                                    setGenerationNodes((prev) =>
-                                        prev.map((node) =>
-                                            node.id === rootId
-                                                ? {
-                                                      ...node,
-                                                      metadata: {
-                                                          ...node.metadata,
-                                                          ...(node.metadata?.primaryTextId === textId ? { content: text } : {}),
-                                                          texts: node.metadata?.texts?.map((item) => (item.id === textId ? { ...item, content: text } : item)),
-                                                      },
-                                                  }
-                                                : node,
-                                        ),
-                                    );
+                                    const currentNode = session.getSnapshot().nodes.find((item) => item.id === rootId);
+                                    const isPrimary = (currentNode?.metadata?.primaryTextId ?? textIds[0]) === textId;
+                                    setTextStreamDraft(rootId, text, textId, isPrimary);
                                 },
                                 options,
                             );
                             const content = answer || streamed;
+                            clearTextStreamDraft(rootId, textId);
                             applyResult(rootId, "text", controller.signal, (prev) =>
                                 prev.map((node) =>
                                     node.id === rootId && node.metadata?.texts?.some((item) => item.id === textId)
@@ -597,6 +592,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                             );
                             return { id: textId, status: NODE_STATUS_SUCCESS, content } satisfies CanvasNodeText;
                         } catch (error) {
+                            clearTextStreamDraft(rootId, textId);
                             if (controller.signal.aborted || isGenerationCanceled(error)) return null;
                             const errorDetails = generationErrorMessage(error);
                             setGenerationNodes((prev) => prev.map((node) => (node.id === rootId ? { ...node, metadata: { ...node.metadata, texts: node.metadata?.texts?.map((item) => (item.id === textId ? { ...item, status: NODE_STATUS_ERROR, errorDetails } : item)) } } : node)));
@@ -715,24 +711,31 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     if (!context) throw new PluginError("PLUGIN_OPERATION_FAILED");
                     const options = task.options(node.id, node.id, controller.signal);
                     let streamed = "";
+                    const existingTexts = node.metadata?.texts;
+                    const activeTextId = existingTexts?.length ? (node.metadata?.primaryTextId || existingTexts[0]?.id) : undefined;
                     const updateTextSlot = (item: CanvasNodeData, text: string, status: CanvasNodeText["status"]) => {
-                        const existingTexts = item.metadata?.texts;
-                        if (!existingTexts?.length) return undefined;
-                        const activeTextId = item.metadata?.primaryTextId || existingTexts[0]?.id;
-                        return existingTexts.map((entry) => (entry.id === activeTextId ? { ...entry, content: text, status, errorDetails: undefined } : entry));
+                        const slotTexts = item.metadata?.texts;
+                        if (!slotTexts?.length) return undefined;
+                        const slotId = item.metadata?.primaryTextId || slotTexts[0]?.id;
+                        return slotTexts.map((entry) => (entry.id === slotId ? { ...entry, content: text, status, errorDetails: undefined } : entry));
                     };
-                    const answer = await requestImageQuestion(
-                        generationConfig,
-                        buildNodeResponseMessages({ ...context, prompt }),
-                        (text) => {
-                            if (controller.signal.aborted || options.taskId && !task.canApply(options.taskId, node.id, controller.signal)) return;
-                            streamed = text;
-                            setGenerationNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: text, texts: updateTextSlot(item, text, NODE_STATUS_LOADING), status: NODE_STATUS_LOADING } } : item)));
-                        },
-                        options,
-                    );
-                    const finalText = answer || streamed;
-                    applyResult(node.id, "text", controller.signal, (prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: finalText, texts: updateTextSlot(item, finalText, NODE_STATUS_SUCCESS), prompt, status: NODE_STATUS_SUCCESS } } : item)), options.taskId);
+                    try {
+                        const answer = await requestImageQuestion(
+                            generationConfig,
+                            buildNodeResponseMessages({ ...context, prompt }),
+                            (text) => {
+                                if (controller.signal.aborted || options.taskId && !task.canApply(options.taskId, node.id, controller.signal)) return;
+                                streamed = text;
+                                setTextStreamDraft(node.id, text, activeTextId, true);
+                            },
+                            options,
+                        );
+                        const finalText = answer || streamed;
+                        clearTextStreamDraft(node.id, activeTextId);
+                        applyResult(node.id, "text", controller.signal, (prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: finalText, texts: updateTextSlot(item, finalText, NODE_STATUS_SUCCESS), prompt, status: NODE_STATUS_SUCCESS } } : item)), options.taskId);
+                    } finally {
+                        clearTextStreamDraft(node.id, activeTextId);
+                    }
                     return;
                 }
                 if (node.type === CanvasNodeType.Video) {

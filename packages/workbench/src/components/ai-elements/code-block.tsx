@@ -21,13 +21,15 @@ import {
   useRef,
   useState,
 } from "react";
-import type {
-  BundledLanguage,
-  BundledTheme,
-  HighlighterGeneric,
-  ThemedToken,
-} from "shiki";
-import { createHighlighter } from "shiki";
+import {
+  createHighlighterCore,
+  type HighlighterCore,
+  type LanguageRegistration,
+  type ThemedToken,
+} from "shiki/core";
+import { createOnigurumaEngine } from "shiki/engine/oniguruma";
+
+import { MarkdownErrorBoundary } from "./markdown-error-boundary";
 
 // Shiki uses bitflags for font styles: 1=italic, 2=bold, 4=underline
 // oxlint-disable-next-line eslint(no-bitwise)
@@ -110,7 +112,7 @@ const LineSpan = ({
 // Types
 type CodeBlockProps = HTMLAttributes<HTMLDivElement> & {
   code: string;
-  language: BundledLanguage;
+  language: string;
   showLineNumbers?: boolean;
 };
 
@@ -129,11 +131,55 @@ const CodeBlockContext = createContext<CodeBlockContextType>({
   code: "",
 });
 
-// Highlighter cache (singleton per language)
-const highlighterCache = new Map<
+const CURATED_LANGUAGES: Record<
   string,
-  Promise<HighlighterGeneric<BundledLanguage, BundledTheme>>
->();
+  () => Promise<{ default: LanguageRegistration[] }>
+> = {
+  json: () => import("@shikijs/langs/json"),
+  jsonc: () => import("@shikijs/langs/jsonc"),
+  javascript: () => import("@shikijs/langs/javascript"),
+  typescript: () => import("@shikijs/langs/typescript"),
+  jsx: () => import("@shikijs/langs/jsx"),
+  tsx: () => import("@shikijs/langs/tsx"),
+  python: () => import("@shikijs/langs/python"),
+  bash: () => import("@shikijs/langs/bash"),
+  markdown: () => import("@shikijs/langs/markdown"),
+  html: () => import("@shikijs/langs/html"),
+  css: () => import("@shikijs/langs/css"),
+  yaml: () => import("@shikijs/langs/yaml"),
+  sql: () => import("@shikijs/langs/sql"),
+  xml: () => import("@shikijs/langs/xml"),
+};
+
+const LANGUAGE_ALIASES: Record<string, string> = {
+  js: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  ts: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  py: "python",
+  sh: "bash",
+  shell: "bash",
+  zsh: "bash",
+  md: "markdown",
+  yml: "yaml",
+  htm: "html",
+};
+
+const resolveCuratedLanguage = (language: string): string | null => {
+  const normalized = language.trim().toLowerCase();
+  if (!normalized || normalized === "text" || normalized === "plaintext") {
+    return null;
+  }
+  const canonical = LANGUAGE_ALIASES[normalized] ?? normalized;
+  return canonical in CURATED_LANGUAGES ? canonical : null;
+};
+
+let coreHighlighterPromise: Promise<HighlighterCore> | null = null;
+const loadedLangPromises = new Map<string, Promise<void>>();
+
+const MAX_TOKEN_CACHE_ENTRIES = 200;
 
 // Token cache
 const tokensCache = new Map<string, TokenizedCode>();
@@ -141,27 +187,52 @@ const tokensCache = new Map<string, TokenizedCode>();
 // Subscribers for async token updates
 const subscribers = new Map<string, Set<(result: TokenizedCode) => void>>();
 
-const getTokensCacheKey = (code: string, language: BundledLanguage) => {
+const getTokensCacheKey = (code: string, language: string) => {
   const start = code.slice(0, 100);
   const end = code.length > 100 ? code.slice(-100) : "";
   return `${language}:${code.length}:${start}:${end}`;
 };
 
-const getHighlighter = (
-  language: BundledLanguage
-): Promise<HighlighterGeneric<BundledLanguage, BundledTheme>> => {
-  const cached = highlighterCache.get(language);
-  if (cached) {
-    return cached;
+const getCoreHighlighter = (language: string): Promise<HighlighterCore> => {
+  if (!coreHighlighterPromise) {
+    coreHighlighterPromise = createHighlighterCore({
+      themes: [
+        import("@shikijs/themes/github-light"),
+        import("@shikijs/themes/github-dark"),
+      ],
+      langs: [],
+      engine: createOnigurumaEngine(() => import("shiki/wasm")),
+    }).catch((error) => {
+      coreHighlighterPromise = null;
+      throw error;
+    });
   }
 
-  const highlighterPromise = createHighlighter({
-    langs: [language],
-    themes: ["github-light", "github-dark"],
-  });
+  const basePromise = coreHighlighterPromise;
+  const loader = CURATED_LANGUAGES[language];
+  if (!loader) {
+    return basePromise;
+  }
 
-  highlighterCache.set(language, highlighterPromise);
-  return highlighterPromise;
+  let langPromise = loadedLangPromises.get(language);
+  if (!langPromise) {
+    langPromise = basePromise
+      .then(async (highlighter) => {
+        if (!highlighter.getLoadedLanguages().includes(language)) {
+          const mod = await loader();
+          await highlighter.loadLanguage(mod.default);
+        }
+      })
+      .catch((error) => {
+        loadedLangPromises.delete(language);
+        throw error;
+      });
+    loadedLangPromises.set(language, langPromise);
+  }
+
+  return Promise.all([basePromise, langPromise]).then(
+    ([highlighter]) => highlighter
+  );
 };
 
 // Create raw tokens for immediate display while highlighting loads
@@ -183,11 +254,16 @@ const createRawTokens = (code: string): TokenizedCode => ({
 // Synchronous highlight with callback for async results
 export const highlightCode = (
   code: string,
-  language: BundledLanguage,
+  language: string,
   // oxlint-disable-next-line eslint-plugin-promise(prefer-await-to-callbacks)
   callback?: (result: TokenizedCode) => void
 ): TokenizedCode | null => {
-  const tokensCacheKey = getTokensCacheKey(code, language);
+  const resolvedLang = resolveCuratedLanguage(language);
+  if (!resolvedLang) {
+    return createRawTokens(code);
+  }
+
+  const tokensCacheKey = getTokensCacheKey(code, resolvedLang);
 
   // Return cached result if available
   const cached = tokensCache.get(tokensCacheKey);
@@ -204,11 +280,13 @@ export const highlightCode = (
   }
 
   // Start highlighting in background - fire-and-forget async pattern
-  getHighlighter(language)
+  getCoreHighlighter(resolvedLang)
     // oxlint-disable-next-line eslint-plugin-promise(prefer-await-to-then)
     .then((highlighter) => {
       const availableLangs = highlighter.getLoadedLanguages();
-      const langToUse = availableLangs.includes(language) ? language : "text";
+      const langToUse = availableLangs.includes(resolvedLang)
+        ? resolvedLang
+        : "text";
 
       const result = highlighter.codeToTokens(code, {
         lang: langToUse,
@@ -224,7 +302,13 @@ export const highlightCode = (
         tokens: result.tokens,
       };
 
-      // Cache the result
+      // Cache the result with a bounded size
+      if (tokensCache.size >= MAX_TOKEN_CACHE_ENTRIES) {
+        const oldestKey = tokensCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          tokensCache.delete(oldestKey);
+        }
+      }
       tokensCache.set(tokensCacheKey, tokenized);
 
       // Notify all subscribers
@@ -377,7 +461,7 @@ export const CodeBlockContent = ({
   showLineNumbers = false,
 }: {
   code: string;
-  language: BundledLanguage;
+  language: string;
   showLineNumbers?: boolean;
 }) => {
   // Memoized raw tokens for immediate display
@@ -439,11 +523,13 @@ export const CodeBlock = ({
     <CodeBlockContext.Provider value={contextValue}>
       <CodeBlockContainer className={className} language={language} {...props}>
         {children}
-        <CodeBlockContent
-          code={code}
-          language={language}
-          showLineNumbers={showLineNumbers}
-        />
+        <MarkdownErrorBoundary content={code}>
+          <CodeBlockContent
+            code={code}
+            language={language}
+            showLineNumbers={showLineNumbers}
+          />
+        </MarkdownErrorBoundary>
       </CodeBlockContainer>
     </CodeBlockContext.Provider>
   );

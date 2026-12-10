@@ -1,5 +1,6 @@
 import { commitHostTransaction } from "@workbench/lib/canvas/host-transaction";
-import { useCallback, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { lazyWithRetry } from "@workbench/lib/chunk-reload";
+import { Suspense, useCallback, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { toast } from "sonner";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { nanoid } from "nanoid";
@@ -8,14 +9,14 @@ import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { nodeOpenPanel } from "@infinite-canvas/plugin-sdk/builtin";
 import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plugins";
 import { CanvasNodeType, type CanvasNodeData } from "@infinite-canvas/shared/canvas/schema/canvas";
-import { CanvasNodeAngleDialog } from "@workbench/components/canvas/canvas-node-angle-dialog";
-import { CanvasNodeCropDialog } from "@workbench/components/canvas/canvas-node-crop-dialog";
-import { CanvasNodeMaskEditDialog } from "@workbench/components/canvas/canvas-node-mask-edit-dialog";
-import { CanvasNodeSplitDialog } from "@workbench/components/canvas/canvas-node-split-dialog";
-import { CanvasNodeUpscaleDialog } from "@workbench/components/canvas/canvas-node-upscale-dialog";
 import type { CanvasSession } from "@workbench/lib/canvas/canvas-session";
 import { prepareImage } from "@workbench/lib/canvas/canvas-session-media";
-import { cropImage, splitImage, upscaleImage } from "@workbench/lib/canvas/canvas-image-data";
+
+const LazyCanvasNodeAngleDialog = lazyWithRetry(() => import("@workbench/components/canvas/canvas-node-angle-dialog").then((mod) => ({ default: mod.CanvasNodeAngleDialog })));
+const LazyCanvasNodeCropDialog = lazyWithRetry(() => import("@workbench/components/canvas/canvas-node-crop-dialog").then((mod) => ({ default: mod.CanvasNodeCropDialog })));
+const LazyCanvasNodeMaskEditDialog = lazyWithRetry(() => import("@workbench/components/canvas/canvas-node-mask-edit-dialog").then((mod) => ({ default: mod.CanvasNodeMaskEditDialog })));
+const LazyCanvasNodeSplitDialog = lazyWithRetry(() => import("@workbench/components/canvas/canvas-node-split-dialog").then((mod) => ({ default: mod.CanvasNodeSplitDialog })));
+const LazyCanvasNodeUpscaleDialog = lazyWithRetry(() => import("@workbench/components/canvas/canvas-node-upscale-dialog").then((mod) => ({ default: mod.CanvasNodeUpscaleDialog })));
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
 import { imageMetadata } from "@workbench/lib/canvas/canvas-node-factory";
 import { readNodeResource } from "@workbench/lib/canvas/node-registry";
@@ -44,6 +45,36 @@ function imageTarget(session: CanvasSession, nodeId: string, context: CommandCon
     return { node, resource };
 }
 
+async function runBounded<T, R>(items: readonly T[], concurrency: number, worker: (item: T, index: number) => Promise<R>, signal?: AbortSignal): Promise<R[]> {
+    if (!items.length) return [];
+    const results = new Array<R>(items.length);
+    let nextIndex = 0;
+    let firstError: unknown = null;
+    let hasError = false;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (!hasError) {
+            signal?.throwIfAborted();
+            const current = nextIndex;
+            if (current >= items.length) return;
+            nextIndex = current + 1;
+            try {
+                results[current] = await worker(items[current], current);
+            } catch (error) {
+                if (!hasError) {
+                    hasError = true;
+                    firstError = error;
+                }
+                throw error;
+            }
+        }
+    });
+    const settled = await Promise.allSettled(workers);
+    if (hasError) throw firstError;
+    const rejected = settled.find((item) => item.status === "rejected");
+    if (rejected) throw rejected.reason;
+    return results;
+}
+
 async function editImage(session: CanvasSession, nodeId: string, edit: ImageEdit, context: CommandContext, setDialogNodeId: Dispatch<SetStateAction<string | null>>) {
     const { node, resource } = imageTarget(session, nodeId, context);
     const canvas = context.canvas!;
@@ -63,9 +94,11 @@ async function editImage(session: CanvasSession, nodeId: string, edit: ImageEdit
     });
     const unsubscribeRegistry = pluginRegistry.subscribeAll(check);
     try {
+        const { cropImage, splitImage, upscaleImage } = await import("@workbench/lib/canvas/canvas-image-data");
+        signal.throwIfAborted();
         const pieces = edit.tool === "split" ? await splitImage(resource, edit.params, signal) : [{ row: 0, column: 0, blob: edit.tool === "crop" ? await cropImage(resource, edit.crop, signal) : await upscaleImage(resource, edit.params, signal) }];
         signal.throwIfAborted();
-        const results = await Promise.allSettled(pieces.map(async (piece) => {
+        const children = await runBounded(pieces, 4, async (piece) => {
             try {
                 const image = await prepareImage(piece.blob, signal);
                 const width = Math.min(node.width, Math.max(220, image.width));
@@ -77,10 +110,7 @@ async function editImage(session: CanvasSession, nodeId: string, edit: ImageEdit
                     ...size, metadata: { ...imageMetadata(image), prompt: node.metadata?.prompt },
                 } satisfies CanvasNodeData;
             } catch (error) { controller.abort(error); throw error; }
-        }));
-        const failure = results.find((result) => result.status === "rejected");
-        if (failure) throw failure.reason;
-        const children = results.map((result) => (result as PromiseFulfilledResult<CanvasNodeData>).value);
+        }, signal);
         check();
         signal.throwIfAborted();
         const snapshot = commitHostTransaction(canvas, [
@@ -88,7 +118,7 @@ async function editImage(session: CanvasSession, nodeId: string, edit: ImageEdit
             ...children.map((child) => ({ type: "connect_nodes" as const, connection: { id: nanoid(), fromNodeId: nodeId, toNodeId: child.id } })),
         ], { selection: { nodeIds: children.map((child) => child.id), connectionId: null } });
         signal.throwIfAborted();
-        await Promise.all(children.map((child) => registerCanvasNodeAsset(child, "上传")));
+        await runBounded(children, 4, (child) => registerCanvasNodeAsset(child, "上传"), signal);
         if (edit.tool === "split") setDialogNodeId(null);
         else await executeCommand(nodeOpenPanel, { nodeId: children[0].id }, { scope: context.scope, signal, session });
         signal.throwIfAborted();
@@ -191,8 +221,8 @@ export function useImageNodeEdits(session: CanvasSession, setDialogNodeId: Dispa
             if (records.current.get(record.tool) === record) setEditors([...records.current.values()]);
         }
     };
-    return <>{editors.map((record) => {
+    return <Suspense fallback={null}>{editors.map((record) => {
         const props: ImageNodeEditorProps = { nodeId: record.nodeId, scope: record.scope, dataUrl: record.dataUrl, image: record.image, loadingPreview: record.loadingPreview, open: true, onClose: () => close(record), onLoadPreview: () => { void loadPreview(record); } };
-        return record.tool === "crop" ? <CanvasNodeCropDialog key={record.id} {...props} /> : record.tool === "split" ? <CanvasNodeSplitDialog key={record.id} {...props} /> : record.tool === "upscale" ? <CanvasNodeUpscaleDialog key={record.id} {...props} /> : record.tool === "angle" ? <CanvasNodeAngleDialog key={record.id} {...props} /> : <CanvasNodeMaskEditDialog key={record.id} {...props} />;
-    })}</>;
+        return record.tool === "crop" ? <LazyCanvasNodeCropDialog key={record.id} {...props} /> : record.tool === "split" ? <LazyCanvasNodeSplitDialog key={record.id} {...props} /> : record.tool === "upscale" ? <LazyCanvasNodeUpscaleDialog key={record.id} {...props} /> : record.tool === "angle" ? <LazyCanvasNodeAngleDialog key={record.id} {...props} /> : <LazyCanvasNodeMaskEditDialog key={record.id} {...props} />;
+    })}</Suspense>;
 }

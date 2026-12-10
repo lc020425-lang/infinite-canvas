@@ -2,11 +2,12 @@ import { create } from "zustand";
 import { nanoid } from "nanoid";
 import type { StorageAdapter, StorageCollection } from "@infinite-canvas/shared/storage";
 import { canvasDocumentSchema, type CanvasDocument, type PluginProjectDomainRecord } from "@infinite-canvas/shared/canvas/schema/canvas";
-import { serializeCanvasDocument, StorageError } from "@infinite-canvas/shared/storage-data";
+import { serializeCanvasDocument, StorageError, toStorageError } from "@infinite-canvas/shared/storage-data";
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import { readonlySnapshot } from "@infinite-canvas/plugin-sdk/readonly-snapshot";
 import type { CanvasChangeSource } from "@infinite-canvas/plugin-sdk";
 import { storage } from "@workbench/services/storage/runtime";
+import { clearStorageError, reportStorageError } from "@workbench/services/storage/status";
 import { cloneNodeForCopy } from "@workbench/lib/canvas/node-copy";
 import type { CanvasBackgroundMode } from "@workbench/lib/canvas-theme";
 import type { ViewportTransform } from "@workbench/types/canvas";
@@ -60,6 +61,19 @@ function changeTombstone(markers: CanvasDeletedProject[], id: string, next?: Can
     return current.deletedAt === next.deletedAt ? markers : markers.map((item) => item.id === id ? next : item);
 }
 
+function fingerprintDocument(document: CanvasDocument | null): string {
+    if (document === null) return "null";
+    const json = JSON.stringify(document);
+    let h1 = 0x811c9dc5;
+    let h2 = 5381;
+    for (let i = 0; i < json.length; i += 1) {
+        const code = json.charCodeAt(i);
+        h1 = Math.imul(h1 ^ code, 0x01000193);
+        h2 = (Math.imul(h2, 33) ^ code) | 0;
+    }
+    return `${json.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
 export function createCanvasStore(projects: StorageAdapter["projects"], preferences: StorageCollection) {
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const dirty = new Map<string, ProjectWrite>();
@@ -80,7 +94,12 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
     const revisions = new Map<string, number>();
     const commits = new Map<string, CanvasSaveCommit>();
     const listeners = new Set<(receipt: CanvasSaveReceipt) => void>();
-    const saved = new Map<string, string>();
+    const savedFingerprints = new Map<string, string>();
+    const savedDocs = new Map<string, CanvasDocument | null>();
+    function markSavedDocument(id: string, document: CanvasDocument | null) {
+        savedFingerprints.set(id, fingerprintDocument(document));
+        savedDocs.set(id, document);
+    }
     function pendingLocal(id: string) {
         return dirty.has(id) || pending.has(id) || dirtyPreferences.has(id) || pendingPreferences.has(id) || deletionTargets.has(id) || pendingDeletions.has(id) || discarding.has(id) || !!store.getState().projectDeletions[id];
     }
@@ -147,7 +166,8 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                     }
                     await projects.removeItem(id);
                 }
-                saved.set(id, JSON.stringify(document));
+                markSavedDocument(id, document);
+                clearStorageError("STORAGE_QUOTA_EXCEEDED");
                 if (dirty.get(id) === snapshot) {
                     dirty.delete(id);
                     failed.delete(id);
@@ -155,7 +175,8 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                 notify({ projectId: id, revision: snapshot.revision, snapshot: document, commit: snapshot.commit, status: "saved" });
             } catch (error) {
                 if (dirty.get(id) === snapshot) failed.set(id, snapshot);
-                const failure = error instanceof StorageError ? error : new StorageError("STORAGE_UNAVAILABLE");
+                const failure = toStorageError(error);
+                if (failure.code === "STORAGE_QUOTA_EXCEEDED") reportStorageError(failure);
                 notify({ projectId: id, revision: snapshot.revision, snapshot: document, commit: snapshot.commit, status: "failed", code: failure.code });
                 throw error instanceof PluginError ? error : failure;
             } finally {
@@ -203,7 +224,9 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                 }
             } catch (error) {
                 if (dirtyPreferences.get(key) === value && pendingPreferences.get(key)?.promise === write) failedPreferences.set(key, value);
-                throw error instanceof StorageError ? error : new StorageError("STORAGE_UNAVAILABLE");
+                const failure = toStorageError(error);
+                if (failure.code === "STORAGE_QUOTA_EXCEEDED") reportStorageError(failure);
+                throw failure;
             }
         });
         pendingPreferences.set(key, { value, promise: write });
@@ -302,7 +325,7 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
         }
         if (discard && deletionEpoch !== epoch) throw new StorageError("STORAGE_UNAVAILABLE");
         if (superseded()) return;
-        if (!discard && JSON.stringify(document) === saved.get(id) && marker?.deletedAt === store.getState().deletedProjects.find((item) => item.id === id)?.deletedAt) return;
+        if (!discard && fingerprintDocument(document) === savedFingerprints.get(id) && marker?.deletedAt === store.getState().deletedProjects.find((item) => item.id === id)?.deletedAt) return;
         if (discard) latest.set(id, ++sequence);
         dirty.delete(id);
         failed.delete(id);
@@ -314,7 +337,7 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
     }
     function showStoredProject(id: string, document: CanvasDocument | null, restored: CanvasProject | null, marker?: CanvasDeletedProject, finishDeletion = false) {
         commits.delete(id);
-        saved.set(id, JSON.stringify(document));
+        markSavedDocument(id, document);
         store.setState((state) => ({
             projects: restored ? [restored, ...state.projects.filter((project) => project.id !== id)] : state.projects.filter((project) => project.id !== id),
             projectDeletions: finishDeletion ? Object.fromEntries(Object.entries(state.projectDeletions).filter(([key]) => key !== id))
@@ -359,8 +382,8 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                     if (deletedIds.has(id)) projectDeletions[id] = "error";
                     saveStatus[id] = deletedIds.has(id) ? "error" : "saved";
                 });
-                for (const project of state.projects) if (!keep(project.id) && !loadedIds.has(project.id)) saved.set(project.id, "null");
-                for (const document of documents) if (loadedIds.has(document.id)) saved.set(document.id, JSON.stringify(document));
+                for (const project of state.projects) if (!keep(project.id) && !loadedIds.has(project.id)) markSavedDocument(project.id, null);
+                for (const document of documents) if (loadedIds.has(document.id)) markSavedDocument(document.id, document);
                 set({ projects: visible.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), deletedProjects, projectDeletions, saveStatus, hydrated: true, loadError: "" });
             })().catch(() => {
                 set({ loadError: "画布暂时无法读取，请确认保存位置可用后重试。" });
@@ -437,7 +460,7 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                     }
                     if (projects.deleteProject) {
                         await (async () => {
-                            const record = await projects.deleteProject!(id, marked ? { expectedDocument: JSON.parse(saved.get(id) ?? "null") } : {});
+                            const record = await projects.deleteProject!(id, marked ? { expectedDocument: savedDocs.get(id) ?? null } : {});
                             if (record.value !== null) {
                                 showStoredProject(id, record.value, await restore(record.value), undefined, true);
                                 throw new PluginError("PLUGIN_CONFLICT");
@@ -445,7 +468,7 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                             set((state) => ({ deletedProjects: changeTombstone(state.deletedProjects, id, { id, deletedAt: record.deletedAt! }) }));
                         })();
                     } else await projects.removeItem(id);
-                    saved.set(id, "null");
+                    markSavedDocument(id, null);
                     await preferences.removeItem(id);
                 });
                 pendingDeletions.set(id, operation);
@@ -456,7 +479,7 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                 const failure = results.find((result) => result.status === "rejected");
                 if (failure?.status === "rejected") {
                     get().failProjectDeletion(targets);
-                    throw failure.reason instanceof StorageError || failure.reason instanceof PluginError ? failure.reason : new StorageError("STORAGE_UNAVAILABLE");
+                    throw failure.reason instanceof StorageError || failure.reason instanceof PluginError ? failure.reason : toStorageError(failure.reason);
                 }
                 const removing = new Set(targets);
                 for (const id of targets) {

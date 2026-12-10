@@ -2,8 +2,6 @@ import { useThemeStore } from "@workbench/stores/use-theme-store";
 import React from "react";
 import * as reactDom from "react-dom";
 import * as jsxRuntime from "react/jsx-runtime";
-import * as jsxDevRuntime from "react/jsx-dev-runtime";
-import * as radix from "radix-ui";
 import { PluginScope } from "@infinite-canvas/plugin-sdk/scope";
 import { readonlySnapshot } from "@infinite-canvas/plugin-sdk/readonly-snapshot";
 import type { CanvasChangeSource, CanvasNodeDefinition, CanvasPlugin, CanvasSession, CanvasSessionCapability, ModelsCapability, PluginAppearance, PluginCanvas, PluginCanvasEvents, PluginCommand, PluginContext, PluginEvents } from "@infinite-canvas/plugin-sdk";
@@ -300,7 +298,13 @@ function createPluginInstance(pkg: PluginPackage, scope: PluginScope, registry =
                     const { uploadImage } = await import("@workbench/services/image-storage");
                     assertEnabled();
                     const image = await uploadImage(file, { signal: active });
-                    active.throwIfAborted();
+                    if (active.aborted) {
+                        if (image.url.startsWith("blob:")) URL.revokeObjectURL(image.url);
+                        active.throwIfAborted();
+                    }
+                    if (image.url.startsWith("blob:")) {
+                        scope.add(() => URL.revokeObjectURL(image.url));
+                    }
                     return image;
                 });
             },
@@ -386,6 +390,12 @@ function createPluginInstance(pkg: PluginPackage, scope: PluginScope, registry =
 async function importPlugin(pkg: PluginPackage, source: string | InstalledPlugin, scope: PluginScope) {
     scope.assertActive();
     const id = pkg.infiniteCanvas.id;
+    const isDev = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
+    const [radix, jsxDevRuntime] = await Promise.all([
+        import("radix-ui"),
+        isDev ? import("react/jsx-dev-runtime") : Promise.resolve(jsxRuntime),
+    ]);
+    scope.assertActive();
     (globalThis as unknown as { InfiniteCanvasRuntime: unknown }).InfiniteCanvasRuntime = { React, reactDom, jsxRuntime, jsxDevRuntime, radix };
     const url = typeof source === "string" ? URL.createObjectURL(new Blob([source], { type: "text/javascript" })) : await openClientFiles(source, scope);
     let plugin: CanvasPlugin;

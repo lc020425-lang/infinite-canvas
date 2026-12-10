@@ -1,9 +1,6 @@
 import { createParser } from "eventsource-parser";
 import { network } from "@workbench/services/network/runtime";
 import { RetryError, ToolLoopAgent, wrapLanguageModel, type ModelMessage, type TextStreamPart, type ToolSet } from "ai";
-import { createOpenAI } from "@ai-sdk/openai";
-import { createAnthropic } from "@ai-sdk/anthropic";
-import { createGoogleGenerativeAI } from "@ai-sdk/google";
 
 import { models } from "./models/runtime";
 import { modelCallMiddleware } from "./models/observe-text";
@@ -149,8 +146,38 @@ function forwardReasoning(response: Response, onDelta: (text: string) => void) {
     const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
     if (!response.ok || !response.body || !contentType.includes("text/event-stream")) return response;
     const [body, monitor] = response.body.tee();
+    const bodyReader = body.getReader();
+    const monitorReader = monitor.getReader();
+    let monitorStopped = false;
+    const stopMonitor = () => {
+        monitorStopped = true;
+        return monitorReader.cancel().catch(() => undefined);
+    };
+    const wrappedBody = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            try {
+                const { done, value } = await bodyReader.read();
+                if (done) {
+                    controller.close();
+                    try { bodyReader.releaseLock(); } catch { /* ignore */ }
+                    return;
+                }
+                controller.enqueue(value);
+            } catch (error) {
+                controller.error(error);
+                try { bodyReader.releaseLock(); } catch { /* ignore */ }
+                void stopMonitor();
+            }
+        },
+        async cancel(reason) {
+            await Promise.allSettled([
+                bodyReader.cancel(reason).catch(() => undefined),
+                stopMonitor(),
+            ]);
+            try { bodyReader.releaseLock(); } catch { /* ignore */ }
+        },
+    });
     void (async () => {
-        const reader = monitor.getReader();
         const decoder = new TextDecoder();
         const parser = createParser({
             onEvent: ({ data }) => {
@@ -165,21 +192,23 @@ function forwardReasoning(response: Response, onDelta: (text: string) => void) {
             },
         });
         try {
-            while (true) {
-                const { done, value } = await reader.read();
+            while (!monitorStopped) {
+                const { done, value } = await monitorReader.read();
                 if (done) break;
                 parser.feed(decoder.decode(value, { stream: true }));
             }
-            parser.feed(decoder.decode());
-            parser.reset({ consume: true });
+            if (!monitorStopped) {
+                parser.feed(decoder.decode());
+                parser.reset({ consume: true });
+            }
         } catch (error) {
-            if (!(error instanceof DOMException && error.name === "AbortError")) console.error("[text-agent] reasoning stream", error);
+            if (!monitorStopped && !(error instanceof DOMException && error.name === "AbortError")) console.error("[text-agent] reasoning stream", error);
         } finally {
-            await reader.cancel().catch(() => undefined);
-            reader.releaseLock();
+            await monitorReader.cancel().catch(() => undefined);
+            try { monitorReader.releaseLock(); } catch { /* ignore */ }
         }
     })();
-    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    return new Response(wrappedBody, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 /**
@@ -209,10 +238,13 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
                 : response;
         },
     };
-    const baseModel = protocol === "gemini" ? createGoogleGenerativeAI(options)(config.model)
-        : protocol === "anthropic" ? createAnthropic({ ...options, headers: { "anthropic-dangerous-direct-browser-access": "true" } })(config.model)
-        : protocol === "responses" ? createOpenAI(options).responses(config.model)
-        : createOpenAI(options).chat(config.model);
+    const baseModel = protocol === "gemini"
+        ? (await import("@ai-sdk/google")).createGoogleGenerativeAI(options)(config.model)
+        : protocol === "anthropic"
+            ? (await import("@ai-sdk/anthropic")).createAnthropic({ ...options, headers: { "anthropic-dangerous-direct-browser-access": "true" } })(config.model)
+            : protocol === "responses"
+                ? (await import("@ai-sdk/openai")).createOpenAI(options).responses(config.model)
+                : (await import("@ai-sdk/openai")).createOpenAI(options).chat(config.model);
     const model = args.tools ? wrapLanguageModel({ model: baseModel, middleware: modelCallMiddleware(config, "chat") }) : baseModel;
     const summaryModel = wrapLanguageModel({ model: baseModel, middleware: modelCallMiddleware(config, "summary") });
     if (args.compactContext) {

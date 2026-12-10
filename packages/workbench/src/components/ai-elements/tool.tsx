@@ -16,10 +16,11 @@ import {
   WrenchIcon,
   XCircleIcon,
 } from "lucide-react";
+import { lazyWithRetry } from "@workbench/lib/chunk-reload";
 import type { ComponentProps, ReactNode } from "react";
-import { isValidElement, lazy, Suspense } from "react";
+import { isValidElement, Suspense } from "react";
 
-const LazyCodeBlock = lazy(() =>
+const LazyCodeBlock = lazyWithRetry(() =>
   import("./code-block").then((mod) => ({ default: mod.CodeBlock }))
 );
 

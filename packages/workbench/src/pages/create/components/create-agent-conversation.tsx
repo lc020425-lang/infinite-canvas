@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { ArrowDownLeft, ArrowUpRight, Brain, Database, Gauge, CheckCircle2, Circle, CircleDot, Sparkles } from "lucide-react";
 import { cn } from "@infinite-canvas/plugin-sdk/ui/utils";
 import type { CreateLog } from "@workbench/services/create/logs";
@@ -75,7 +75,10 @@ function AgentStatus({ label }: { label: string }) {
     );
 }
 
-function AgentItem({ item, logs, config, actions, onConfirmGeneration, onRejectGeneration }: {
+const STREAMDOWN_CONTROLS = { code: { copy: true, download: false }, table: { copy: true, download: false, fullscreen: false } } as const;
+const STREAMDOWN_TRANSLATIONS = { copyCode: "复制代码", copied: "已复制", copyLink: "复制链接" } as const;
+
+const AgentItem = memo(function AgentItem({ item, logs, config, actions, onConfirmGeneration, onRejectGeneration }: {
     item: CreateAgentItem;
     logs: CreateLog[];
     config: AiConfig;
@@ -106,10 +109,10 @@ function AgentItem({ item, logs, config, actions, onConfirmGeneration, onRejectG
     return (
         <Message from="assistant" className="max-w-full">
             {item.reasoning ? <Reasoning isStreaming={item.status === "running"}><ReasoningTrigger /><ReasoningContent>{item.reasoning}</ReasoningContent></Reasoning> : null}
-            {item.text ? <MessageResponse className="agent-streamdown" isAnimating={item.status === "running"} lineNumbers={false} controls={{ code: { copy: true, download: false }, table: { copy: true, download: false, fullscreen: false } }} translations={{ copyCode: "复制代码", copied: "已复制", copyLink: "复制链接" }}>{item.text}</MessageResponse> : null}
+            {item.text ? <MessageResponse className="agent-streamdown" isAnimating={item.status === "running"} lineNumbers={false} controls={STREAMDOWN_CONTROLS} translations={STREAMDOWN_TRANSLATIONS}>{item.text}</MessageResponse> : null}
         </Message>
     );
-}
+});
 
 const toolStates = { running: "input-available", generating: "input-available", waiting: "approval-requested", failed: "output-error", rejected: "output-denied", done: "output-available" } as const;
 

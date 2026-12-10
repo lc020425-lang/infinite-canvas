@@ -6,8 +6,9 @@ import { modelCapabilityLabels } from "@workbench/constant/labels";
 import { Button as SettingsButton } from "@infinite-canvas/plugin-sdk/ui/button";
 import { Input as SettingsInput } from "@infinite-canvas/plugin-sdk/ui/input";
 import { ChevronRight, CircleAlert, CircleX, CodeXml, LoaderCircle, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import { lazyWithRetry } from "@workbench/lib/chunk-reload";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@infinite-canvas/plugin-sdk/ui/select";
-import { useEffect, useId, useRef, useState } from "react";
+import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { ModelIcon } from "@workbench/components/model-icon";
@@ -17,8 +18,9 @@ import { channels } from "@workbench/services/channels/runtime";
 import { channelWrites, createModelGroup, useConfigStore } from "@workbench/stores/use-config-store";
 import { listCallScripts, useCallScriptStore } from "@workbench/stores/use-call-script-store";
 import { modelCapabilities } from "@infinite-canvas/shared/models";
-import { ModelCallSelectModal } from "./model-call-select-modal";
 import { ModelSelectModal, type FetchedModelList } from "./model-select-modal";
+
+const LazyModelCallSelectModal = lazyWithRetry(() => import("./model-call-select-modal").then((mod) => ({ default: mod.ModelCallSelectModal })));
 import { ChannelRemoveConfirmation } from "./channel-remove-confirmation";
 import { ChannelSegments } from "./channel-segments";
 import { SettingsPasswordInput } from "./settings-network-controls";
@@ -228,7 +230,7 @@ export function ChannelEditorPanel({ channel, groupId, onChange, newChannel }: {
                 ) : <div className="py-8 text-center text-sm text-(--channel-secondary)">选择或新增 Key 分组，填写密钥并管理模型。</div>}
             </div>
             {fetched && group ? <ModelSelectModal group={group} {...fetched} onConfirm={addModels} onClose={() => setFetched(null)} /> : null}
-            {callTarget ? <ModelCallSelectModal {...callTarget} onSelect={updateModel} onClose={() => setCallTarget(null)} /> : null}
+            {callTarget ? <Suspense fallback={null}><LazyModelCallSelectModal {...callTarget} onSelect={updateModel} onClose={() => setCallTarget(null)} /></Suspense> : null}
         </div>
     );
 }

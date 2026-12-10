@@ -1,7 +1,7 @@
 import { commitHostTransaction } from "@workbench/lib/canvas/host-transaction";
 import type { Dispatch, SetStateAction } from "react";
 import { nanoid } from "nanoid";
-import type { CanvasSnapshot, CommandContext, ImageAngleParams, ImageMaskEditParams } from "@infinite-canvas/plugin-sdk";
+import type { CanvasSnapshot, CommandContext, ImageAngleParams } from "@infinite-canvas/plugin-sdk";
 import { nodeOpenPanel } from "@infinite-canvas/plugin-sdk/builtin";
 import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plugins";
 import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
@@ -34,7 +34,7 @@ type ImageEditGeneration = {
 };
 
 type AngleInput = { nodeId: string; params: ImageAngleParams };
-type MaskInput = { nodeId: string } & ImageMaskEditParams;
+type MaskInput = { nodeId: string; prompt: string; maskDataUrl?: string; maskBlob?: Blob; generate: boolean };
 
 export function createImageEditCommands(generation: ImageEditGeneration) {
     const { session } = generation;
@@ -50,7 +50,7 @@ export function createImageEditCommands(generation: ImageEditGeneration) {
     };
     const run = async (input: AngleInput | MaskInput, context: CommandContext): Promise<CanvasSnapshot> => {
         const { nodeId } = input;
-        const mask = "maskDataUrl" in input ? input : undefined;
+        const mask = "maskBlob" in input || "maskDataUrl" in input ? input : undefined;
         const generate = mask ? mask.generate : true;
         const { node, resource } = source(nodeId, context);
         const config = generate ? { ...buildGenerationConfig(generation.getConfig(), node, "image"), count: "1", ...(mask ? { size: node.metadata?.size || "auto" } : {}) } : undefined;
@@ -93,7 +93,8 @@ export function createImageEditCommands(generation: ImageEditGeneration) {
         });
         try {
             let generationMetadata: ReturnType<typeof buildImageGenerationMetadata> | undefined;
-            const image = mask && await prepareImage(mask.maskDataUrl, signal);
+            const maskSource = mask?.maskBlob ?? mask?.maskDataUrl;
+            const image = maskSource ? await prepareImage(maskSource, signal) : undefined;
             {
                 checkNodes();
                 signal.throwIfAborted();

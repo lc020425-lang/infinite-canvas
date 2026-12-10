@@ -1,7 +1,6 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
-import { exportCanvasProjects } from "@workbench/lib/canvas/canvas-export";
 import type { CanvasProject } from "@workbench/stores/canvas/use-canvas-store";
 
 export function useProjectExport() {
@@ -18,7 +17,8 @@ export function useProjectExport() {
         const signal = current.current?.signal;
         if (!signal || signal.aborted) return;
         try {
-            await exportCanvasProjects(projects, fileName, signal);
+            const { exportCanvasProjects } = await import("@workbench/lib/canvas/canvas-export");
+            await exportCanvasProjects(projects as unknown as Parameters<typeof exportCanvasProjects>[0], fileName, signal);
         } catch (error) {
             console.error("[canvas] project export", error);
             if (!signal.aborted) toast.error("导出失败，请重试。", workbenchMessageOptions.error);

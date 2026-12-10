@@ -1,11 +1,11 @@
 import { models } from "@workbench/services/api/models/runtime";
 import { PluginPanels } from "@workbench/components/plugins/plugin-contributions";
 import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plugins";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
+import { lazyWithRetry } from "@workbench/lib/chunk-reload";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { Group, LoaderCircle, Video } from "lucide-react";
-import { saveAs } from "file-saver";
 
 import { useConfigStore } from "@workbench/stores/use-config-store";
 import { nanoid } from "nanoid";
@@ -18,13 +18,12 @@ import { toast } from "sonner";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { ActiveConnectionPath, ConnectionPath } from "@workbench/components/canvas/canvas-connections";
 import { CanvasNodeContextMenu } from "@workbench/components/canvas/canvas-context-menu";
-import { CanvasNodeHoverToolbar, CanvasNodeInfoModal } from "@workbench/components/canvas/canvas-node-hover-toolbar";
+import { CanvasNodeHoverToolbar } from "@workbench/components/canvas/canvas-node-hover-toolbar";
 import { CanvasSelectionToolbar } from "@workbench/components/canvas/canvas-selection-toolbar";
 import { InfiniteCanvas } from "@workbench/components/canvas/infinite-canvas";
 import { Minimap } from "@workbench/components/canvas/canvas-mini-map";
 import { CanvasNode } from "@workbench/components/canvas/canvas-node";
 import { CanvasToolbar } from "@workbench/components/canvas/canvas-toolbar";
-import { AssetPickerModal } from "@workbench/components/canvas/asset-picker-modal";
 import { CanvasSidePanel } from "@workbench/components/canvas/canvas-side-panel";
 import { CanvasHoverPreview } from "@workbench/components/canvas/canvas-hover-preview";
 import { CanvasChrome } from "@workbench/components/canvas/canvas-chrome";
@@ -92,6 +91,9 @@ type ImagePreviewRecord = { nodeId: string; title: string; url?: string; close: 
 
 const CONNECTION_HANDLE_HIT_RADIUS = 40;
 const CONNECTION_NODE_HIT_PADDING = 32;
+
+const LazyAssetPickerModal = lazyWithRetry(() => import("@workbench/components/canvas/asset-picker-modal").then((mod) => ({ default: mod.AssetPickerModal })));
+const LazyCanvasNodeInfoModal = lazyWithRetry(() => import("@workbench/components/canvas/canvas-node-info-modal").then((mod) => ({ default: mod.CanvasNodeInfoModal })));
 
 export default function CanvasPage() {
     const { id: projectId = "" } = useParams<{ id: string }>();
@@ -310,6 +312,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                 const blob = media.kind === "image" ? await readImageBlob(media.storageKey, media.url, { signal }) : await readMediaBlob(media.storageKey, media.url, { signal });
                 signal.throwIfAborted();
                 const extension = media.kind === "video" ? "mp4" : media.kind === "audio" ? audioExtension(blob.type || node.metadata?.mimeType) : imageExtension(blob.type);
+                const { saveAs } = await import("file-saver");
                 saveAs(blob, `canvas-${media.kind}-${node.id}${input.slotId !== undefined ? `-${input.slotId}` : ""}.${extension}`);
             } finally { access.close(); }
         } })];
@@ -456,14 +459,12 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
     const viewBounds = useMemo(() => {
         const padding = 280;
-        const rect = containerRef.current?.getBoundingClientRect();
-        const width = rect?.width || size.width;
-        const height = rect?.height || size.height;
+        const width = size.width;
+        const height = size.height;
         const left = -viewport.x / viewport.k - padding;
         const top = -viewport.y / viewport.k - padding;
         return { left, top, right: left + width / viewport.k + padding * 2, bottom: top + height / viewport.k + padding * 2 };
-        // `nodes` keeps the container rect re-read on node changes, matching the previous behaviour when the container resizes without a size update.
-    }, [nodes, size.height, size.width, viewport.k, viewport.x, viewport.y]);
+    }, [size.height, size.width, viewport.k, viewport.x, viewport.y]);
 
     const visibleNodes = useMemo(
         () => nodes.filter((node) => node.position.x + node.width > viewBounds.left && node.position.x < viewBounds.right && node.position.y + node.height > viewBounds.top && node.position.y < viewBounds.bottom),
@@ -820,17 +821,16 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                 // Drop-target detection and node updates both run once per frame; mousemove can fire far more often than the display refreshes.
                 if (rafRef.current) cancelAnimationFrame(rafRef.current);
                 rafRef.current = requestAnimationFrame(() => {
+                    const nextPositions = new Map<string, { x: number; y: number }>();
                     const previewNodes = nodesRef.current.map((node) => {
                         const initial = initialPositions.get(node.id);
-                        return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
+                        if (!initial) return node;
+                        const position = { x: initial.x + dx, y: initial.y + dy };
+                        nextPositions.set(node.id, position);
+                        return { ...node, position };
                     });
                     setDropTargetGroupId(findGroupDropTarget(movedIds, previewNodes)?.id || null);
-                    try { previewRef.current!.update((document) => ({ ...document, nodes:
-                        document.nodes.map((node) => {
-                            const initial = initialPositions.get(node.id);
-                            return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
-                        }),
-                    })); } catch (error) { console.error("[canvas] drag cancelled", error); }
+                    try { previewRef.current!.updatePositions(nextPositions); } catch (error) { console.error("[canvas] drag cancelled", error); }
                     rafRef.current = null;
                 });
                 return;
@@ -1094,6 +1094,18 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         setContextMenu({ type: "node", x: event.clientX, y: event.clientY, nodeId });
     }, []);
 
+    const handleSelectConnection = useCallback((connectionId: string) => {
+        setSelectedConnectionId(connectionId);
+        setSelectedNodeIds(new Set());
+        setContextMenu(null);
+    }, [setSelectedConnectionId, setSelectedNodeIds]);
+
+    const handleConnectionContextMenu = useCallback((connectionId: string, event: ReactMouseEvent<SVGPathElement>) => {
+        setSelectedConnectionId(connectionId);
+        setSelectedNodeIds(new Set());
+        setContextMenu({ type: "connection", x: event.clientX, y: event.clientY, connectionId });
+    }, [setSelectedConnectionId, setSelectedNodeIds]);
+
     return (
         <main className="isolate flex h-full min-h-0 overflow-hidden" style={{ background: theme.canvas.background, color: theme.node.text }}>
             {view ? <CanvasSidePanel view={view} /> : null}
@@ -1126,16 +1138,8 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                                 from={from}
                                 to={to}
                                 active={selectedConnectionId === connection.id || relatedHighlight.connectionIds.has(connection.id)}
-                                onSelect={() => {
-                                    setSelectedConnectionId(connection.id);
-                                    setSelectedNodeIds(new Set());
-                                    setContextMenu(null);
-                                }}
-                                onContextMenu={(event) => {
-                                    setSelectedConnectionId(connection.id);
-                                    setSelectedNodeIds(new Set());
-                                    setContextMenu({ type: "connection", x: event.clientX, y: event.clientY, connectionId: connection.id });
-                                }}
+                                onSelect={handleSelectConnection}
+                                onContextMenu={handleConnectionContextMenu}
                             />
                         ))}
                         {connectingParams ? <ActiveConnectionPath node={nodeById.get(connectingParams.nodeId)} handle={connectingParams} mouseWorld={mouseWorld} target={connectionTargetNodeId ? nodeById.get(connectionTargetNodeId) : undefined} /> : null}
@@ -1158,6 +1162,8 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                                 showPanel={showPanel}
                                 isGroupDropTarget={dropTargetGroupId === node.id}
                                 pluginHost={pluginHost}
+                                isBatchExpanded={expandedBatchNodeIds.has(node.id)}
+                                isGenerating={isGenerating(node.id)}
                                 registryVersion={nodeRegistryVersion}
                                 renderPanel={dialogNodeId === node.id ? renderPluginPanel : undefined}
                                 onMouseDown={handleNodeMouseDown}
@@ -1231,7 +1237,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                     />
                 ) : null}
 
-                {nodeInfo ? <CanvasNodeInfoModal node={infoNode} open={Boolean(infoNode)} onClose={nodeInfo.close} /> : null}
+                {nodeInfo ? <Suspense fallback={null}><LazyCanvasNodeInfoModal node={infoNode} open={Boolean(infoNode)} onClose={nodeInfo.close} /></Suspense> : null}
 
                 {imageEditors}
 
@@ -1262,7 +1268,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                     </footer>
                 </CanvasDialog>
 
-                <AssetPickerModal parentSignal={commandOptions.scope.signal} open={assetPickerOpen} onInsert={handleAssetInsert} onClose={() => setAssetPickerOpen(false)} />
+                {assetPickerOpen ? <Suspense fallback={null}><LazyAssetPickerModal parentSignal={commandOptions.scope.signal} open={assetPickerOpen} onInsert={handleAssetInsert} onClose={() => setAssetPickerOpen(false)} /></Suspense> : null}
             </section>
         </main>
     );

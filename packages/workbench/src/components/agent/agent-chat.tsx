@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { useMatch } from "react-router-dom";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { PluginError } from "@infinite-canvas/shared/plugins";
@@ -17,7 +17,7 @@ import { getAgentUsage } from "@workbench/lib/agent/agent-chat-usage";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { decodeGroupModel, findGroupModel, getModelConfigIssue, selectableModelsByCapability, useConfigStore } from "@workbench/stores/use-config-store";
 import { useAgentStore } from "@workbench/stores/use-agent-store";
-import { holdChatDraft, useAgentChatStore, type ChatSubmission } from "@workbench/stores/use-agent-chat-store";
+import { holdChatDraft, useAgentChatStore, type AgentChatItem, type ChatSubmission } from "@workbench/stores/use-agent-chat-store";
 import { createChatSubmission, sendAgentMessage } from "@workbench/services/api/agent-chat";
 import { gatewayGroup, gatewayId, gatewayMember } from "@workbench/services/tuhui";
 import { toast } from "sonner";
@@ -36,6 +36,46 @@ const toolLabels: Record<string, string> = {
     generation_get_status: "查看生成进度", prompts_search: "搜索提示词", assets_list: "查看资产", assets_add: "添加资产",
     canvas_list_references: "查看参考图", canvas_insert_media: "插入素材", canvas_view_image: "查看图片",
 };
+
+const STREAMDOWN_CONTROLS = { code: { copy: true, download: false }, table: { copy: true, download: false, fullscreen: false } } as const;
+const STREAMDOWN_TRANSLATIONS = { copyCode: "复制代码", copied: "已复制", copyLink: "复制链接" } as const;
+
+const AgentChatItemRow = memo(function AgentChatItemRow({
+    item,
+    imageGroupKey,
+    activePreview,
+    mutedColor,
+}: {
+    item: AgentChatItem;
+    imageGroupKey: string;
+    activePreview: MutableRefObject<(() => void) | null>;
+    mutedColor: string;
+}) {
+    if (item.role === "tool") {
+        return (
+            <Tool className="mb-0" title={item.text}>
+                <ToolHeader type={`tool-${item.toolName}`} state={item.status === "running" ? "input-available" : item.status === "failed" ? "output-error" : "output-available"} title={toolLabels[item.toolName!] ?? "画布操作"} />
+            </Tool>
+        );
+    }
+    if (item.role === "user") {
+        return (
+            <Message from="user" className="max-w-[85%]">
+                {item.images?.length ? <AgentChatImages key={imageGroupKey} images={item.images} activePreview={activePreview} /> : null}
+                {item.text ? <MessageContent className="whitespace-pre-wrap break-words leading-7">{item.text}</MessageContent> : null}
+            </Message>
+        );
+    }
+    if (item.role === "error" || item.role === "notice") {
+        return <p role="status" className="text-sm leading-6" style={{ color: mutedColor }}>{item.text}</p>;
+    }
+    if (!item.text) return null;
+    return (
+        <Message from="assistant" className="max-w-full">
+            <MessageResponse className="agent-streamdown" isAnimating={item.status === "running"} lineNumbers={false} controls={STREAMDOWN_CONTROLS} translations={STREAMDOWN_TRANSLATIONS}>{item.text}</MessageResponse>
+        </Message>
+    );
+});
 
 export function AgentChat() {
     const projectId = useMatch("/canvas/:id")!.params.id!;
@@ -148,22 +188,15 @@ export function AgentChat() {
                 </div>
             ) : <Conversation className="min-h-0 flex-1">
                 <ConversationContent className="gap-5 px-5 py-5">
-                    {items.map((item) => item.role === "tool" ? (
-                        <Tool key={item.id} className="mb-0" title={item.text}>
-                            <ToolHeader type={`tool-${item.toolName}`} state={item.status === "running" ? "input-available" : item.status === "failed" ? "output-error" : "output-available"} title={toolLabels[item.toolName!] ?? "画布操作"} />
-                        </Tool>
-                    ) : item.role === "user" ? (
-                        <Message key={item.id} from="user" className="max-w-[85%]">
-                            {item.images?.length ? <AgentChatImages key={`${projectId}:${threadId}`} images={item.images} activePreview={activeImagePreview} /> : null}
-                            {item.text ? <MessageContent className="whitespace-pre-wrap break-words leading-7">{item.text}</MessageContent> : null}
-                        </Message>
-                    ) : item.role === "error" || item.role === "notice" ? (
-                        <p key={item.id} role="status" className="text-sm leading-6" style={{ color: theme.node.muted }}>{item.text}</p>
-                    ) : item.text ? (
-                        <Message key={item.id} from="assistant" className="max-w-full">
-                            <MessageResponse className="agent-streamdown" isAnimating={item.status === "running"} lineNumbers={false} controls={{ code: { copy: true, download: false }, table: { copy: true, download: false, fullscreen: false } }} translations={{ copyCode: "复制代码", copied: "已复制", copyLink: "复制链接" }}>{item.text}</MessageResponse>
-                        </Message>
-                    ) : null)}
+                    {items.map((item) => (
+                        <AgentChatItemRow
+                            key={item.id}
+                            item={item}
+                            imageGroupKey={`${projectId}:${threadId}`}
+                            activePreview={activeImagePreview}
+                            mutedColor={theme.node.muted}
+                        />
+                    ))}
                     {thinking ? <div role="status" aria-live="polite"><Shimmer className="text-sm">{compacting ? "正在压缩上下文…" : "正在思考…"}</Shimmer></div> : null}
                 </ConversationContent>
                 <ConversationScrollButton aria-label="回到最新消息" />

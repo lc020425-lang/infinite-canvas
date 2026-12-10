@@ -4,7 +4,6 @@ import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { Download, FileUp, LoaderCircle, Plus } from "lucide-react";
 import { toast } from "sonner";
 
-import { ArchivePublishError, importProjectArchive } from "@workbench/lib/canvas/work-archive";
 import { CanvasDeleteProjectsDialog } from "@workbench/components/canvas/canvas-delete-projects-dialog";
 import { CanvasProjectCard } from "@workbench/components/canvas/canvas-project-card";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
@@ -40,11 +39,17 @@ export default function CanvasPage() {
     }, [agentQuery, createProject, navigate, scope]);
     const importCanvas = async (file?: File) => {
         if (!file || !scope || scope.signal.aborted) return;
+        let ArchiveErrorClass: typeof import("@workbench/lib/canvas/work-archive").ArchivePublishError | undefined;
         try {
+            const { ArchivePublishError, importProjectArchive } = await import("@workbench/lib/canvas/work-archive");
+            ArchiveErrorClass = ArchivePublishError;
             const ids = await importProjectArchive(file, scope.signal);
             if (!scope.signal.aborted) toast.success(`已导入 ${ids.length} 个画布`, workbenchMessageOptions.success);
         } catch (error) {
-            if (!scope.signal.aborted) toast.error(error instanceof ArchivePublishError ? error.message : "导入失败，请选择包含完整文件的画布作品包。", workbenchMessageOptions.error);
+            if (!scope.signal.aborted) {
+                const isArchiveError = ArchiveErrorClass ? error instanceof ArchiveErrorClass : error instanceof Error && error.name === "ArchivePublishError";
+                toast.error(isArchiveError ? (error as Error).message : "导入失败，请选择包含完整文件的画布作品包。", workbenchMessageOptions.error);
+            }
         } finally {
             if (inputRef.current) inputRef.current.value = "";
         }

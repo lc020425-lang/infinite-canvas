@@ -1,10 +1,10 @@
 import { create } from "zustand";
 import { storage } from "@workbench/services/storage/runtime";
-import { reportStorageError } from "@workbench/services/storage/status";
+import { clearStorageError, reportStorageError } from "@workbench/services/storage/status";
 import { nanoid } from "nanoid";
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import type { ArchiveThread } from "@infinite-canvas/shared/chat";
-import { nextRecordUpdatedAt, sameChatSyncRecord, storedChatSyncRecord, StorageError, type ChatSyncRecord } from "@infinite-canvas/shared/storage-data";
+import { nextRecordUpdatedAt, sameChatSyncRecord, storedChatSyncRecord, StorageError, toStorageError, type ChatSyncRecord } from "@infinite-canvas/shared/storage-data";
 import { useCanvasStore } from "./canvas/use-canvas-store";
 import type { ModelMessage } from "ai";
 import type { AgentTokenUsage } from "@workbench/lib/agent/agent-chat-usage";
@@ -29,12 +29,22 @@ type ChatStore = {
 };
 const chatStorage = storage.chats;
 type ChatWrite = { id: string; projectId: string } & ({ thread: AgentThread } | { thread: null; deletedAt: string });
+const CHAT_WRITE_DEBOUNCE_MS = 300;
+const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const dirty = new Map<string, ChatWrite>();
 const pending = new Map<string, { write: ChatWrite; promise: Promise<void> }>();
 const failed = new Set<string>();
 const drafts = new Map<symbol, string>();
 let loadFailed = false;
 let saveQueue = Promise.resolve();
+
+function clearThreadTimer(id: string) {
+    const timer = timers.get(id);
+    if (timer !== undefined) {
+        clearTimeout(timer);
+        timers.delete(id);
+    }
+}
 
 export function holdChatDraft(threadId: string) {
     const view = Symbol();
@@ -89,6 +99,7 @@ export async function confirmChatSubmission(submission: ChatSubmission, signal: 
 }
 
 function writeThread(write: ChatWrite, manualDeletion = false) {
+    clearThreadTimer(write.id);
     const promise = saveQueue.then(async () => {
         let saved: AgentThread | null = null;
         if (write.thread) {
@@ -100,6 +111,9 @@ function writeThread(write: ChatWrite, manualDeletion = false) {
                     dirty.delete(write.id);
                     failed.delete(write.id);
                     receiveThread(write.id, null);
+                } else {
+                    const storageError = toStorageError(error);
+                    if (storageError.code === "STORAGE_QUOTA_EXCEEDED") reportStorageError(storageError);
                 }
                 throw error;
             }
@@ -125,6 +139,7 @@ function writeThread(write: ChatWrite, manualDeletion = false) {
         if (dirty.get(write.id) === write) {
             dirty.delete(write.id);
             failed.delete(write.id);
+            clearStorageError("STORAGE_QUOTA_EXCEEDED");
             if (saved && write.thread && saved.updatedAt !== write.thread.updatedAt) receiveThread(write.id, saved);
         }
         if (!write.thread) receiveThread(write.id, null);
@@ -150,7 +165,7 @@ function writeThread(write: ChatWrite, manualDeletion = false) {
         });
         if (current) {
             const nextWrite = dirty.get(write.id);
-            if (nextWrite && nextWrite !== write && nextWrite.thread && !loadFailed && !useAgentChatStore.getState().storageError) {
+            if (nextWrite && nextWrite !== write && nextWrite.thread && !timers.has(write.id) && !loadFailed && !useAgentChatStore.getState().storageError) {
                 void writeThread(nextWrite);
             }
         }
@@ -162,10 +177,21 @@ function writeThread(write: ChatWrite, manualDeletion = false) {
     return promise;
 }
 
-function saveThread(thread: AgentThread) {
+function saveThread(thread: AgentThread, debounceMs = 0) {
     const write: ChatWrite = { id: thread.id, projectId: thread.projectId, thread };
     dirty.set(thread.id, write);
-    if (!useAgentChatStore.getState().storageError && !pending.has(thread.id)) void writeThread(write);
+    clearThreadTimer(thread.id);
+    if (useAgentChatStore.getState().storageError) return;
+    if (debounceMs > 0) {
+        timers.set(thread.id, setTimeout(() => {
+            timers.delete(thread.id);
+            if (dirty.get(thread.id) === write && !useAgentChatStore.getState().storageError && !pending.has(thread.id)) {
+                void writeThread(write);
+            }
+        }, debounceMs));
+        return;
+    }
+    if (!pending.has(thread.id)) void writeThread(write);
 }
 
 async function flushChatWrites(projectId?: string) {
@@ -180,6 +206,7 @@ async function flushChatWrites(projectId?: string) {
             const active = pending.get(id);
             const write = active?.write ?? dirty.get(id);
             if (!write || projectId !== undefined && write.projectId !== projectId) continue;
+            clearThreadTimer(id);
             if (active) { attempted.add(write); writes.push(active.promise); }
             else if (!attempted.has(write)) { attempted.add(write); writes.push(writeThread(write)); }
         }
@@ -194,6 +221,7 @@ async function flushChatWrites(projectId?: string) {
 async function deleteThreads(threads: readonly AgentThread[]) {
     if (threads.some((thread) => useAgentChatStore.getState().receiving.has(thread.id))) throw new PluginError("PLUGIN_CHAT_BUSY");
     const writes = threads.map((thread) => {
+        clearThreadTimer(thread.id);
         const active = pending.get(thread.id);
         if (active?.write.thread === null) return active.promise;
         const write = { id: thread.id, projectId: thread.projectId, thread: null, deletedAt: nextRecordUpdatedAt(thread.updatedAt) };
@@ -254,7 +282,7 @@ export const useAgentChatStore = create<ChatStore>((set, get) => ({
         if (!current || dirty.get(threadId)?.thread === null) throw new PluginError("PLUGIN_NOT_FOUND");
         const thread = { ...current, ...patch, updatedAt: nextRecordUpdatedAt(current.updatedAt) };
         set((state) => ({ threads: state.threads.map((item) => item.id === threadId ? thread : item) }));
-        saveThread(thread);
+        saveThread(thread, CHAT_WRITE_DEBOUNCE_MS);
     },
 }));
 

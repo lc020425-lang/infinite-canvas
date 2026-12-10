@@ -9,6 +9,7 @@ import { getPluginErrorMessage } from "@infinite-canvas/shared/plugins";
 import { GripHorizontal, Puzzle } from "lucide-react";
 
 import { canvasThemes } from "@workbench/lib/canvas-theme";
+import { colorWithAlpha } from "@workbench/lib/color-alpha";
 import { getNodeDefinition, getNodePluginId, readNodeResource, useNodeRegistryVersion } from "@workbench/lib/canvas/node-registry";
 import { buildNodeContext } from "@workbench/lib/canvas/plugin-node-context";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
@@ -29,6 +30,8 @@ type CanvasNodeProps = {
     referenceSelectionState?: "target" | "disabled" | "available";
     showPanel: boolean;
     pluginHost?: CanvasPluginHost;
+    isBatchExpanded?: boolean;
+    isGenerating?: boolean;
     registryVersion?: number;
     renderPanel?: (node: CanvasNodeData) => ReactNode;
     isGroupDropTarget?: boolean;
@@ -63,6 +66,8 @@ export const CanvasNode = React.memo(function CanvasNode({
     referenceSelectionState,
     showPanel,
     pluginHost,
+    isBatchExpanded,
+    isGenerating,
     renderPanel,
     isGroupDropTarget = false,
     onMouseDown,
@@ -82,7 +87,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     const [hovered, setHovered] = useState(false);
     const registryVersion = useNodeRegistryVersion((state) => state.version);
     const definition = getNodeDefinition(data.type);
-    const pluginContext = useMemo<CanvasNodeContext | null>(() => (pluginHost ? buildNodeContext(pluginHost, data, theme, scale, isSelected) : null), [pluginHost, data, theme, scale, isSelected, registryVersion]);
+    const pluginContext = useMemo<CanvasNodeContext | null>(() => (pluginHost ? buildNodeContext(pluginHost, data, theme, scale, isSelected, undefined, { expanded: isBatchExpanded, isGenerating }) : null), [pluginHost, data, theme, scale, isSelected, registryVersion, isBatchExpanded, isGenerating]);
     const [isEditingTitle, setIsEditingTitle] = useState(false);
     const [titleDraft, setTitleDraft] = useState(data.title || "");
     const isGroup = data.type === CanvasNodeType.Group;
@@ -297,7 +302,13 @@ export const CanvasNode = React.memo(function CanvasNode({
                     background,
                     borderColor: isGroup ? (isGroupDropTarget || isActive ? selectionColor : theme.node.stroke) : isActive ? selectionColor : isRelated ? theme.node.muted : appearance.border === "none" ? "transparent" : theme.node.stroke,
                     borderStyle: isGroup ? "dashed" : "solid",
-                    boxShadow: isGroupDropTarget ? `0 0 0 2px color-mix(in srgb, ${selectionColor} 40%, transparent), inset 0 0 0 999px color-mix(in srgb, ${selectionColor} 6%, transparent)` : isActive ? `0 0 0 1px color-mix(in srgb, ${selectionColor} 33%, transparent)` : isRelated ? `0 0 0 1px color-mix(in srgb, ${theme.node.muted} 33%, transparent), 0 18px 48px rgba(0,0,0,.14)` : undefined,
+                    boxShadow: isGroupDropTarget
+                        ? `0 0 0 2px ${colorWithAlpha(selectionColor, 0.4)}, inset 0 0 0 999px ${colorWithAlpha(selectionColor, 0.06)}`
+                        : isActive
+                          ? `0 0 0 1px ${colorWithAlpha(selectionColor, 0.33)}`
+                          : isRelated
+                            ? `0 0 0 1px ${colorWithAlpha(theme.node.muted, 0.33)}, 0 18px 48px rgba(0,0,0,.14)`
+                            : undefined,
                 }}
                 onMouseDown={(event) => {
                     if (!referenceSelectionState) onMouseDown(event, data.id);
@@ -339,15 +350,15 @@ export const CanvasNode = React.memo(function CanvasNode({
 
                 {supportsInteractionToggle && hasResource && !forceInteractive && contentInteractive ? (
                     // 交互模式下内容会接管鼠标，顶部留一条抓取条，保证仍能选中、拖动节点并呼出工具条。
-                    <div aria-hidden="true" className="absolute inset-x-0 top-0 z-[55] flex h-5 cursor-move items-center justify-center rounded-t-[inherit] opacity-0 transition-opacity duration-150 group-hover/node:opacity-100" style={{ background: `linear-gradient(to bottom, color-mix(in srgb, ${theme.canvas.background} 70%, transparent), transparent)`, color: theme.node.muted }}>
+                    <div aria-hidden="true" className="absolute inset-x-0 top-0 z-[55] flex h-5 cursor-move items-center justify-center rounded-t-[inherit] opacity-0 transition-opacity duration-150 group-hover/node:opacity-100" style={{ background: `linear-gradient(to bottom, ${colorWithAlpha(theme.canvas.background, 0.7)}, transparent)`, color: theme.node.muted }}>
                         <GripHorizontal className="size-4" />
                     </div>
                 ) : null}
 
-                {!isGroup && appearance.bottomGradient ? <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12" style={{ background: `linear-gradient(to top, color-mix(in srgb, ${theme.canvas.background} 40%, transparent), transparent)` }} /> : null}
+                {!isGroup && appearance.bottomGradient ? <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12" style={{ background: `linear-gradient(to top, ${colorWithAlpha(theme.canvas.background, 0.4)}, transparent)` }} /> : null}
 
                 {referenceSelectionState && (referenceSelectionState !== "available" || hovered) ? (
-                    <div className="pointer-events-none absolute inset-0 z-[60] grid place-items-center rounded-[inherit]" style={{ background: `color-mix(in srgb, ${theme.canvas.background} ${referenceSelectionState === "target" ? 78 : referenceSelectionState === "disabled" ? 60 : 34}%, transparent)`, boxShadow: referenceSelectionState === "available" ? `inset 0 0 0 2px ${selectionColor}` : undefined }}>
+                    <div className="pointer-events-none absolute inset-0 z-[60] grid place-items-center rounded-[inherit]" style={{ background: colorWithAlpha(theme.canvas.background, referenceSelectionState === "target" ? 0.78 : referenceSelectionState === "disabled" ? 0.6 : 0.34), boxShadow: referenceSelectionState === "available" ? `inset 0 0 0 2px ${selectionColor}` : undefined }}>
                         {referenceSelectionState !== "disabled" ? <span className="rounded-lg px-3 py-2 text-sm font-medium shadow-sm" style={{ background: theme.toolbar.panel, color: theme.node.text }}>{(referenceSelectionState === "target" ? "正在添加参考" : "选择")}</span> : null}
                     </div>
                 ) : null}

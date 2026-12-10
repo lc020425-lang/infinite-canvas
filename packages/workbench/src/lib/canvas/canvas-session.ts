@@ -29,7 +29,7 @@ export class CanvasSession implements PublicCanvasSession {
     private events = new Map<keyof CanvasSessionEvents, Set<(payload: never) => void | Promise<void>>>();
     private notifications: (() => void)[] = [];
     private notifying = false;
-    private preview?: { graph: CanvasGraph };
+    private preview?: { graph: CanvasGraph; needsValidation?: boolean };
     private viewportTimer?: ReturnType<typeof setTimeout>;
     private savedRevision = 0;
     private unsubscribeSaves: () => void;
@@ -124,7 +124,7 @@ export class CanvasSession implements PublicCanvasSession {
         const viewport = candidateViewport.x === before.viewport.x && candidateViewport.y === before.viewport.y && candidateViewport.k === before.viewport.k ? before.viewport : candidateViewport;
         if (!changed && selection === before.selection && viewport === before.viewport) return before;
         const source = readonlySnapshot({ ...options.source });
-        const nextHistory = changed ? { past: history ? [...this.history.past.slice(-49), this.document] : this.history.past, future: [] } : this.history;
+        const nextHistory = changed ? { past: history ? [...this.history.past.slice(-49), this.document] : this.history.past, future: history ? [] : this.history.future } : this.history;
         const document = readonlySnapshot(graph) as CanvasGraph;
         const snapshot = readonlySnapshot({ ...visualGraph, projectId: this.projectId, revision: before.revision + Number(changed), selection, viewport, canUndo: nextHistory.past.length > 0, canRedo: nextHistory.future.length > 0 }) as CanvasSessionSnapshot;
         if (changed) this.preview = undefined;
@@ -181,18 +181,43 @@ export class CanvasSession implements PublicCanvasSession {
     beginPreview() {
         this.assertActive();
         if (this.preview) throw new PluginError("PLUGIN_OPERATION_FAILED");
-        const preview = { graph: this.document };
+        const preview: { graph: CanvasGraph; needsValidation?: boolean } = { graph: this.document };
         this.preview = preview;
         const active = () => { this.assertActive(); if (this.preview !== preview) throw new PluginError("PLUGIN_INACTIVE"); };
         return {
             update: (updater: (graph: CanvasGraph) => CanvasGraph) => {
                 active();
                 const graph = applyOps(preview.graph, [{ type: "replace_graph", graph: updater(preview.graph) }]);
+                preview.needsValidation = false;
                 preview.graph = readonlySnapshot(graph) as CanvasGraph;
                 this.snapshot = readonlySnapshot({ ...this.snapshot, ...preview.graph }) as CanvasSessionSnapshot;
                 this.announce(() => this.publish());
             },
-            commit: (source: CanvasChangeSource) => { active(); const result = this.commit(preview.graph, { source }); this.preview = undefined; return result; },
+            updatePositions: (positions: ReadonlyMap<string, { x: number; y: number }>) => {
+                active();
+                let changed = false;
+                const nodes = preview.graph.nodes.map((node) => {
+                    const pos = positions.get(node.id);
+                    if (!pos || (pos.x === node.position.x && pos.y === node.position.y)) return node;
+                    if (!Number.isFinite(pos.x) || !Number.isFinite(pos.y)) throw new Error("INVALID_POSITION");
+                    changed = true;
+                    return { ...node, position: { x: pos.x, y: pos.y } };
+                });
+                if (!changed) return;
+                preview.needsValidation = true;
+                preview.graph = readonlySnapshot({ nodes, connections: preview.graph.connections }) as CanvasGraph;
+                this.snapshot = readonlySnapshot({ ...this.snapshot, ...preview.graph }) as CanvasSessionSnapshot;
+                this.announce(() => this.publish());
+            },
+            commit: (source: CanvasChangeSource) => {
+                active();
+                const graph = preview.needsValidation
+                    ? applyOps(this.document, [{ type: "replace_graph", graph: preview.graph }])
+                    : preview.graph;
+                const result = this.commit(graph, { source });
+                this.preview = undefined;
+                return result;
+            },
             cancel: () => {
                 active();
                 this.preview = undefined;

@@ -7,7 +7,7 @@ import type { AgentTokenUsage } from "@workbench/lib/agent/agent-chat-usage";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { runModelCall } from "@workbench/services/api/model-plugin";
 import { gatewayGroup, gatewayId, gatewayMember } from "@workbench/services/tuhui";
-import { hasToolCall, type ModelMessage } from "ai";
+import type { ModelMessage } from "ai";
 import type { TextAgentResult } from "@workbench/services/api/text-agent";
 import { formatTextAgentError } from "@workbench/services/api/text-agent-errors";
 import { sanitizeMessagesForPersistence } from "@workbench/services/api/text-agent-tool-images";
@@ -25,6 +25,12 @@ function usageOf(usage: { inputTokens?: number; outputTokens?: number; outputTok
         reasoningTokens: usage.outputTokenDetails?.reasoningTokens,
         cacheReadTokens: usage.inputTokenDetails?.cacheReadTokens,
     };
+}
+
+function stopOnToolNames(...names: string[]) {
+    const target = new Set(names);
+    return ({ steps }: { steps: ReadonlyArray<{ toolCalls?: ReadonlyArray<{ toolName: string }> }> }) =>
+        Boolean(steps.at(-1)?.toolCalls?.some((call) => target.has(call.toolName)));
 }
 
 function safeOutput(output: unknown) {
@@ -147,9 +153,37 @@ export function useCreateAgent({ config, openConfigDialog }: {
             contextTokens: current?.contextTokens,
         };
         let latest = thread;
-        const update = (nextItems: CreateAgentItem[], nextMessages = latest.messages) => {
+        const UI_THROTTLE_MS = 60;
+        let uiFlushTimer: ReturnType<typeof setTimeout> | null = null;
+        let lastUiCommitAt = Date.now();
+        const clearUiFlush = () => {
+            if (uiFlushTimer !== null) {
+                clearTimeout(uiFlushTimer);
+                uiFlushTimer = null;
+            }
+        };
+        const update = (nextItems: CreateAgentItem[], nextMessages = latest.messages, throttle = false) => {
             latest = { ...latest, items: nextItems, messages: nextMessages, updatedAt: Date.now() };
-            commit(latest, false);
+            if (!throttle) {
+                clearUiFlush();
+                lastUiCommitAt = Date.now();
+                commit(latest, false);
+                return;
+            }
+            const elapsed = Date.now() - lastUiCommitAt;
+            if (elapsed >= UI_THROTTLE_MS) {
+                clearUiFlush();
+                lastUiCommitAt = Date.now();
+                commit(latest, false);
+                return;
+            }
+            if (uiFlushTimer !== null) return;
+            uiFlushTimer = setTimeout(() => {
+                uiFlushTimer = null;
+                if (signal.aborted || removedRef.current.has(sessionId)) return;
+                lastUiCommitAt = Date.now();
+                commit(latest, false);
+            }, UI_THROTTLE_MS - elapsed);
         };
         commit(thread, true);
         options.onStarted?.();
@@ -161,6 +195,8 @@ export function useCreateAgent({ config, openConfigDialog }: {
         let stepItemsReady = false;
         let stepMessagesReady = false;
         const persistStep = () => {
+            clearUiFlush();
+            lastUiCommitAt = Date.now();
             stepItemsReady = false;
             stepMessagesReady = false;
             commit(latest, true);
@@ -173,12 +209,14 @@ export function useCreateAgent({ config, openConfigDialog }: {
                 script: requestConfig.script,
                 config: requestConfig,
                 tools: createCreateAgentTools(),
-                stopWhen: hasToolCall("generate_image", "generate_video", "generate_audio"),
+                stopWhen: stopOnToolNames("generate_image", "generate_video", "generate_audio"),
                 messages: [{ role: "system", content: createAgentSystemPrompt }, ...messages],
                 contextTokens: latest.contextTokens,
                 signal,
                 onAgentCompacting: (value) => setCompacting(value),
                 onAgentContextCompacted: (compactedMessages, usage) => {
+                    clearUiFlush();
+                    lastUiCommitAt = Date.now();
                     latest = {
                         ...latest,
                         messages: sanitizeMessagesForPersistence(compactedMessages.slice(1)),
@@ -190,7 +228,7 @@ export function useCreateAgent({ config, openConfigDialog }: {
                 },
                 onReasoningDelta: (text) => {
                     if (!assistantId) { pendingReasoning += text; return; }
-                    update(latest.items.map((item) => item.id === assistantId && item.role === "assistant" ? { ...item, reasoning: (item.reasoning ?? "") + text } : item));
+                    update(latest.items.map((item) => item.id === assistantId && item.role === "assistant" ? { ...item, reasoning: (item.reasoning ?? "") + text } : item), latest.messages, true);
                 },
                 onAgentEvent: (event) => {
                     if (event.type === "start-step") {
@@ -200,9 +238,9 @@ export function useCreateAgent({ config, openConfigDialog }: {
                         pendingReasoning = "";
                         update([...latest.items, { id: assistantId, role: "assistant", text: "", reasoning, status: "running", createdAt: Date.now() }]);
                     } else if (event.type === "text-delta") {
-                        update(latest.items.map((item) => item.id === assistantId && item.role === "assistant" ? { ...item, text: item.text + event.text } : item));
+                        update(latest.items.map((item) => item.id === assistantId && item.role === "assistant" ? { ...item, text: item.text + event.text } : item), latest.messages, true);
                     } else if (event.type === "reasoning-delta") {
-                        update(latest.items.map((item) => item.id === assistantId && item.role === "assistant" ? { ...item, reasoning: (item.reasoning ?? "") + event.text } : item));
+                        update(latest.items.map((item) => item.id === assistantId && item.role === "assistant" ? { ...item, reasoning: (item.reasoning ?? "") + event.text } : item), latest.messages, true);
                     } else if (event.type === "tool-call") {
                         // 每次 update_plan 都在当前时间线位置新增一张规划卡片，不回头改写之前的计划。
                         const id = nanoid();
@@ -239,6 +277,8 @@ export function useCreateAgent({ config, openConfigDialog }: {
                     if (stepItemsReady) persistStep();
                 },
             });
+            clearUiFlush();
+            commit(latest, false);
             if (stepItemsReady || stepMessagesReady) persistStep();
             if (typeof result === "string" || !result.messages) throw new Error("TEXT_TOOLS_UNSUPPORTED");
             signal.throwIfAborted();
@@ -249,6 +289,7 @@ export function useCreateAgent({ config, openConfigDialog }: {
                 commit(latest, true);
             }
         } catch (error) {
+            clearUiFlush();
             if (removedRef.current.has(sessionId)) return;
             const aborted = signal.aborted;
             if (!aborted) console.error("[create-agent] run failed", error);
@@ -262,6 +303,7 @@ export function useCreateAgent({ config, openConfigDialog }: {
             latest = { ...latest, items: [...nextItems, { id: nanoid(), role: "error", text: message, createdAt: Date.now() }] };
             commit(latest, true);
         } finally {
+            clearUiFlush();
             runRef.current = null;
             setRunningSession(null);
             setCompacting(false);

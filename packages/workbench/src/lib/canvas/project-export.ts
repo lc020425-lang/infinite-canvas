@@ -1,6 +1,5 @@
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
-import { exportCanvasNodes, exportCanvasProjects } from "./canvas-export";
 import type { CanvasSession } from "./canvas-session";
 import { bindHostActions } from "./host-actions";
 import { readNodeResource } from "./node-registry";
@@ -13,7 +12,12 @@ export function registerCanvasProjectExport(session: CanvasSession) {
             const snapshot = canvas.getSnapshot();
             const project = useCanvasStore.getState().projects.find((item) => item.id === session.projectId);
             if (!project) throw new PluginError("PLUGIN_NOT_FOUND");
-            await exportCanvasProjects([{ ...project, nodes: snapshot.nodes, connections: snapshot.connections, viewport: snapshot.viewport }], project.title || "图绘", canvas.signal);
+            const { exportCanvasProjects } = await import("./canvas-export");
+            await exportCanvasProjects(
+                [{ ...project, nodes: snapshot.nodes, connections: snapshot.connections, viewport: snapshot.viewport }] as unknown as Parameters<typeof exportCanvasProjects>[0],
+                project.title || "图绘",
+                canvas.signal,
+            );
         },
         canvasExportNodes: async ({ nodeIds }, context) => {
             context.signal.throwIfAborted();
@@ -28,7 +32,10 @@ export function registerCanvasProjectExport(session: CanvasSession) {
             });
             const caller = AbortSignal.any([context.signal, canvas.signal, session.signal]);
             const sources = targets.flatMap(({ resource }) => resource ? [resource.signal] : []);
-            try { await exportCanvasNodes(targets, AbortSignal.any([caller, ...sources])); }
+            try {
+                const { exportCanvasNodes } = await import("./canvas-export");
+                await exportCanvasNodes(targets, AbortSignal.any([caller, ...sources]));
+            }
             catch (error) {
                 caller.throwIfAborted();
                 if (sources.some((source) => source.aborted)) throw new PluginError("PLUGIN_INACTIVE", { cause: error });

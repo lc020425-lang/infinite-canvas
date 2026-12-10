@@ -12,6 +12,7 @@ import type { ComponentProps, ReactNode } from "react";
 import {
   createContext,
   memo,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -19,9 +20,12 @@ import {
   useRef,
   useState,
 } from "react";
-import { Streamdown } from "streamdown";
+import { lazyWithRetry } from "@workbench/lib/chunk-reload";
 
+import { hasMarkdownSyntax, MarkdownErrorBoundary } from "./markdown-error-boundary";
 import { Shimmer } from "./shimmer";
+
+const LazyStreamdown = lazyWithRetry(() => import("./streamdown-lazy"));
 
 interface ReasoningContextValue {
   isStreaming: boolean;
@@ -202,18 +206,29 @@ export type ReasoningContentProps = ComponentProps<
 
 
 export const ReasoningContent = memo(
-  ({ className, children, ...props }: ReasoningContentProps) => (
-    <CollapsibleContent
-      className={cn(
-        "mt-4 text-sm",
-        "data-[state=closed]:fade-out-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2 text-muted-foreground outline-none data-[state=closed]:animate-out data-[state=open]:animate-in",
-        className
-      )}
-      {...props}
-    >
-      <Streamdown>{children}</Streamdown>
-    </CollapsibleContent>
-  )
+  ({ className, children, ...props }: ReasoningContentProps) => {
+    const text = typeof children === "string" ? children : "";
+    return (
+      <CollapsibleContent
+        className={cn(
+          "mt-4 text-sm",
+          "data-[state=closed]:fade-out-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2 text-muted-foreground outline-none data-[state=closed]:animate-out data-[state=open]:animate-in",
+          className
+        )}
+        {...props}
+      >
+        {typeof children === "string" && !hasMarkdownSyntax(text) ? (
+          <div className="whitespace-pre-wrap break-words">{text}</div>
+        ) : (
+          <MarkdownErrorBoundary content={text}>
+            <Suspense fallback={<div className="whitespace-pre-wrap break-words">{text}</div>}>
+              <LazyStreamdown>{children}</LazyStreamdown>
+            </Suspense>
+          </MarkdownErrorBoundary>
+        )}
+      </CollapsibleContent>
+    );
+  }
 );
 
 Reasoning.displayName = "Reasoning";

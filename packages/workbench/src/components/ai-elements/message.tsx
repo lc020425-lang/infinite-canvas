@@ -18,13 +18,19 @@ import type { ComponentProps, HTMLAttributes, ReactElement } from "react";
 import {
   createContext,
   memo,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
   useMemo,
   useState,
 } from "react";
-import { Streamdown } from "streamdown";
+import type { Streamdown } from "streamdown";
+import { lazyWithRetry } from "@workbench/lib/chunk-reload";
+
+import { hasMarkdownSyntax, MarkdownErrorBoundary } from "./markdown-error-boundary";
+
+const LazyStreamdown = lazyWithRetry(() => import("./streamdown-lazy"));
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: UIMessage["role"];
@@ -319,15 +325,35 @@ export type MessageResponseProps = ComponentProps<typeof Streamdown>;
 
 
 export const MessageResponse = memo(
-  ({ className, ...props }: MessageResponseProps) => (
-    <Streamdown
-      className={cn(
-        "size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
-        className
-      )}
-      {...props}
-    />
-  ),
+  ({ className, ...props }: MessageResponseProps) => {
+    const text = typeof props.children === "string" ? props.children : "";
+    if (typeof props.children === "string" && !hasMarkdownSyntax(text)) {
+      return (
+        <div className={cn("size-full whitespace-pre-wrap break-words", className)}>
+          {text}
+        </div>
+      );
+    }
+    return (
+      <MarkdownErrorBoundary content={text}>
+        <Suspense
+          fallback={
+            <div className={cn("size-full whitespace-pre-wrap break-words", className)}>
+              {text}
+            </div>
+          }
+        >
+          <LazyStreamdown
+            className={cn(
+              "size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+              className
+            )}
+            {...props}
+          />
+        </Suspense>
+      </MarkdownErrorBoundary>
+    );
+  },
   (prevProps, nextProps) =>
     prevProps.children === nextProps.children &&
     nextProps.isAnimating === prevProps.isAnimating

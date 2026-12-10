@@ -8,7 +8,15 @@ import type { CanvasNodeContext, CanvasPluginHost } from "@infinite-canvas/plugi
 import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { readonlySnapshot } from "@infinite-canvas/plugin-sdk/readonly-snapshot";
 
-export function buildNodeContext(host: CanvasPluginHost, node: CanvasNodeData, theme: CanvasTheme, scale: number, isSelected = false, viewBinding?: ScopeBinding): CanvasNodeContext {
+export function buildNodeContext(
+    host: CanvasPluginHost,
+    node: CanvasNodeData,
+    theme: CanvasTheme,
+    scale: number,
+    isSelected = false,
+    viewBinding?: ScopeBinding,
+    overrides?: { expanded?: boolean; isGenerating?: boolean },
+): CanvasNodeContext {
     const { ctx: context, canvas } = getPluginNodeContext(node.type, host.canvas, viewBinding);
     return Object.freeze({
         plugin: context,
@@ -17,8 +25,8 @@ export function buildNodeContext(host: CanvasPluginHost, node: CanvasNodeData, t
         images: context.images,
         media: context.media,
         node: readonlySnapshot(node), theme: readonlySnapshot(theme), scale, isSelected,
-        isGenerating: host.isGenerating(node.id),
-        expanded: host.isExpanded(node.id),
+        isGenerating: overrides?.isGenerating ?? host.isGenerating(node.id),
+        expanded: overrides?.expanded ?? host.isExpanded(node.id),
         setExpanded: (expanded) => { canvas.signal.throwIfAborted(); host.setExpanded(node.id, expanded); },
         async updateMetadata(patch, attachments) {
             if (!attachments) return canvas.transact([{ type: "update_node", id: node.id, metadata: patch }]);

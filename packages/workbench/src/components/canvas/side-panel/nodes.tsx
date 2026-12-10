@@ -34,11 +34,19 @@ function nodePreviewText(node: ReadonlyCanvasNode) {
 export function CanvasNodesTab({ ctx, view }: ComponentProps<PluginCanvasSideTab["Content"]>) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const canvas = useMemo(() => ctx.canvas(), [ctx]);
-    const snapshot = useSyncExternalStore(canvas.subscribe, canvas.getSnapshot);
-    const nodes = snapshot.nodes;
+    const cachedGraphRef = useRef<{ sourceSelectedIds: readonly string[]; value: { nodes: ReturnType<typeof canvas.getSnapshot>["nodes"]; selectedNodeIds: Set<string> } } | null>(null);
+    const { nodes, selectedNodeIds } = useSyncExternalStore(canvas.subscribe, () => {
+        const snap = canvas.getSnapshot();
+        const prev = cachedGraphRef.current;
+        if (prev && prev.value.nodes === snap.nodes && prev.sourceSelectedIds === snap.selection.nodeIds) {
+            return prev.value;
+        }
+        const value = { nodes: snap.nodes, selectedNodeIds: new Set(snap.selection.nodeIds) };
+        cachedGraphRef.current = { sourceSelectedIds: snap.selection.nodeIds, value };
+        return value;
+    });
     const registryVersion = useNodeRegistryVersion((state) => state.version);
     const resources = useMemo(() => new Map(nodes.map((node) => [node.id, readNodeResource(node, "render", ctx.scope)])), [nodes, ctx.scope, registryVersion]);
-    const selectedNodeIds = new Set(snapshot.selection.nodeIds);
     const [keyword, setKeyword] = useState("");
     const [typeFilter, setTypeFilter] = useState<string>("all");
     const [selectMode, setSelectMode] = useState(false);

@@ -12,9 +12,18 @@ import { bindCanvasScope, getPluginContext, getPluginContributions, pluginProjec
 
 const definitions = new WeakMap<RegisteredContribution<CanvasNodeDefinition>, CanvasNodeDefinition>();
 
-// Increment the registry version on registration or removal to update dependent UI such as creation menus.
+// Increment the registry version only when nodes or nodeResources extension snapshots change.
 export const useNodeRegistryVersion = create<{ version: number }>(() => ({ version: 0 }));
-pluginRegistry.subscribeAll(() => useNodeRegistryVersion.setState((state) => ({ version: state.version + 1 })));
+let prevNodesSnapshot = pluginRegistry.getSnapshot(nodes);
+let prevNodeResourcesSnapshot = pluginRegistry.getSnapshot(nodeResources);
+pluginRegistry.subscribeAll(() => {
+    const nextNodes = pluginRegistry.getSnapshot(nodes);
+    const nextResources = pluginRegistry.getSnapshot(nodeResources);
+    if (nextNodes === prevNodesSnapshot && nextResources === prevNodeResourcesSnapshot) return;
+    prevNodesSnapshot = nextNodes;
+    prevNodeResourcesSnapshot = nextResources;
+    useNodeRegistryVersion.setState((state) => ({ version: state.version + 1 }));
+});
 
 export function registerNodeDefinitions(defs: CanvasNodeDefinition[]) {
     const disposers = defs.map((value) => builtinPlugin.extensions.contribute(nodes, { id: `builtin:${value.type}`, value }));

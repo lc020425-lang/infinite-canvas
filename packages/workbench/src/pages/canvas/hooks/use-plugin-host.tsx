@@ -51,10 +51,18 @@ type PluginHostParams = {
 
 /** 节点宿主绑定本次项目会话；模型服务由工作区统一提供。 */
 export function usePluginHost({ session, theme, dialogPanel, setDialogNodeId, isGenerating, expandedNodeIds, setExpandedNodeIds, onImageSettingsOpenChange }: PluginHostParams) {
+    const isGeneratingRef = useRef(isGenerating);
+    const expandedNodeIdsRef = useRef(expandedNodeIds);
+    useLayoutEffect(() => {
+        isGeneratingRef.current = isGenerating;
+    }, [isGenerating]);
+    useLayoutEffect(() => {
+        expandedNodeIdsRef.current = expandedNodeIds;
+    }, [expandedNodeIds]);
     const pluginHost = useMemo<CanvasPluginHost>(() => ({
         canvas: session,
-        isGenerating,
-        isExpanded: (nodeId) => expandedNodeIds.has(nodeId),
+        isGenerating: (nodeId) => isGeneratingRef.current(nodeId),
+        isExpanded: (nodeId) => expandedNodeIdsRef.current.has(nodeId),
         setExpanded: (nodeId, expanded) => {
             session.signal.throwIfAborted();
             setExpandedNodeIds((current) => { const next = new Set(current); if (expanded) next.add(nodeId); else next.delete(nodeId); return next; });
@@ -63,18 +71,19 @@ export function usePluginHost({ session, theme, dialogPanel, setDialogNodeId, is
         getDownstream: nodeId => canvasNeighbors(session.getSnapshot(), nodeId, "downstream", "connection"),
         openPanel: (nodeId) => { session.signal.throwIfAborted(); setDialogNodeId(nodeId); },
         closePanel: (nodeId) => setDialogNodeId((current) => current === nodeId ? null : current),
-    }), [session, setDialogNodeId, isGenerating, expandedNodeIds, setExpandedNodeIds]);
+    }), [session, setDialogNodeId, setExpandedNodeIds]);
     useLayoutEffect(() => {
         setPluginCanvas(session);
         return () => setPluginCanvas(null);
     }, [session]);
+    const panelGenerating = dialogPanel ? isGenerating(dialogPanel.nodeId) : false;
     const renderPluginPanel = useCallback((panelNode: CanvasNodeData) => {
         const definition = getNodeDefinition(panelNode.type);
         if (dialogPanel?.nodeId !== panelNode.id || !definition || (!definition.Panel && !definition.useBuiltinPanel)) return null;
         return <PluginBoundary key={panelNode.id} remountOnReset resetKey={definition} pluginId={getNodePluginId(panelNode.type)} contributionId={panelNode.type} callbackName="Panel">
-            <NodePanel node={panelNode} definition={definition} record={dialogPanel} host={pluginHost} theme={theme} onImageSettingsOpenChange={onImageSettingsOpenChange} />
+            <NodePanel node={panelNode} definition={definition} record={dialogPanel} host={pluginHost} theme={theme} isGenerating={panelGenerating} onImageSettingsOpenChange={onImageSettingsOpenChange} />
         </PluginBoundary>;
-    }, [dialogPanel, pluginHost, theme, onImageSettingsOpenChange]);
+    }, [dialogPanel, panelGenerating, pluginHost, theme, onImageSettingsOpenChange]);
     const buildNodeToolbarItems = useCallback((node: CanvasNodeData): CanvasNodeToolbarItem[] => {
         const ctx = buildNodeContext(pluginHost, node, theme, session.getSnapshot().viewport.k);
         return resolveNodeTools(ctx);
@@ -82,7 +91,7 @@ export function usePluginHost({ session, theme, dialogPanel, setDialogNodeId, is
     return { pluginHost, renderPluginPanel, buildNodeToolbarItems };
 }
 
-function NodePanel({ node, definition, record, host, theme, onImageSettingsOpenChange }: { node: CanvasNodeData; definition: CanvasNodeDefinition; record: OpenNodePanel; host: CanvasPluginHost; theme: PluginHostParams["theme"]; onImageSettingsOpenChange: PluginHostParams["onImageSettingsOpenChange"] }) {
+function NodePanel({ node, definition, record, host, theme, isGenerating, onImageSettingsOpenChange }: { node: CanvasNodeData; definition: CanvasNodeDefinition; record: OpenNodePanel; host: CanvasPluginHost; theme: PluginHostParams["theme"]; isGenerating: boolean; onImageSettingsOpenChange: PluginHostParams["onImageSettingsOpenChange"] }) {
     const opener = useRef<HTMLElement | null>(null);
     const binding = usePluginViewScope(`node-panel:${record.nodeId}`, host.canvas.projectId, record.signal);
     useLayoutEffect(() => () => { if (binding) onImageSettingsOpenChange(binding.signal, false); }, [binding, onImageSettingsOpenChange]);
@@ -90,7 +99,7 @@ function NodePanel({ node, definition, record, host, theme, onImageSettingsOpenC
         if (binding && !binding.signal.aborted && getNodeDefinition(node.type) === definition) onImageSettingsOpenChange(binding.signal, open);
     }, [binding, definition, node.type, onImageSettingsOpenChange]);
     if (!binding || getNodeDefinition(node.type) !== definition) return null;
-    const ctx = buildNodeContext({ ...host, closePanel: record.close }, node, theme, host.canvas.getSnapshot().viewport.k, false, binding);
+    const ctx = buildNodeContext({ ...host, closePanel: record.close }, node, theme, host.canvas.getSnapshot().viewport.k, false, binding, { isGenerating });
     const Panel = definition.Panel;
     if (Panel && definition.panelPresentation === "fullscreen") return <Dialog.Root open>
         <Dialog.Portal><Dialog.Content aria-describedby={undefined} data-canvas-shortcuts-ignore data-canvas-no-zoom className="fixed inset-0 z-50 bg-background text-foreground outline-none"

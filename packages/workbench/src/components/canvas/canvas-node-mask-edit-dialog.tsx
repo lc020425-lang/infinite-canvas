@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { Slider } from "radix-ui";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
@@ -15,7 +15,6 @@ import type { ImageNodeEditorProps } from "@workbench/components/canvas/use-imag
 type DrawMode = "paint" | "erase";
 type Point = { x: number; y: number };
 type MaskStroke = { mode: DrawMode; size: number; points: Point[] };
-type BrushPreview = { x: number; y: number; size: number; adjusting: boolean };
 
 const defaultBrushSize = 100;
 const maskOverlayColor = "#2563eb";
@@ -40,8 +39,46 @@ export function CanvasNodeMaskEditDialog({ nodeId, scope, dataUrl, loadingPrevie
     const [error, setError] = useState("");
     const [historySize, setHistorySize] = useState(0);
     const [redoSize, setRedoSize] = useState(0);
-    const [brushPreview, setBrushPreview] = useState<BrushPreview | null>(null);
     const viewport = useImageEditorViewport(image, open);
+    const brushCursorRef = useRef<HTMLDivElement>(null);
+    const brushLabelRef = useRef<HTMLSpanElement>(null);
+    const brushSizeRef = useRef(defaultBrushSize);
+    const errorRef = useRef("");
+    const imageScaleRef = useRef(viewport.imageScale);
+    const pointerHoverRef = useRef<{ x: number; y: number; active: boolean; adjusting: boolean }>({ x: 0, y: 0, active: false, adjusting: false });
+
+    useLayoutEffect(() => { brushSizeRef.current = brushSize; }, [brushSize]);
+    useLayoutEffect(() => { errorRef.current = error; }, [error]);
+    useLayoutEffect(() => { imageScaleRef.current = viewport.imageScale; }, [viewport.imageScale]);
+
+    const syncBrushCursorDOM = useCallback((x: number, y: number, size: number, adjusting: boolean, visible: boolean) => {
+        pointerHoverRef.current = { x, y, active: visible, adjusting };
+        const cursor = brushCursorRef.current;
+        if (!cursor) return;
+        if (!visible) {
+            cursor.style.display = "none";
+            return;
+        }
+        const diameter = Math.max(4, size * imageScaleRef.current);
+        cursor.style.display = "block";
+        cursor.style.width = `${diameter}px`;
+        cursor.style.height = `${diameter}px`;
+        cursor.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`;
+        cursor.style.borderColor = adjusting ? "#fbbf24" : "rgba(255, 255, 255, 0.9)";
+        cursor.style.backgroundColor = adjusting ? "rgba(0, 0, 0, 0.1)" : "rgba(0, 0, 0, 0.05)";
+        const label = brushLabelRef.current;
+        if (label) {
+            label.style.display = adjusting ? "block" : "none";
+            if (adjusting) label.textContent = `${size}px`;
+        }
+    }, []);
+
+    useLayoutEffect(() => {
+        const hover = pointerHoverRef.current;
+        if (hover.active) {
+            syncBrushCursorDOM(hover.x, hover.y, brushSize, hover.adjusting, true);
+        }
+    }, [brushSize, viewport.imageScale, syncBrushCursorDOM]);
 
     useEffect(() => {
         if (!open) return;
@@ -50,12 +87,12 @@ export function CanvasNodeMaskEditDialog({ nodeId, scope, dataUrl, loadingPrevie
         setError("");
         setHistorySize(0);
         setRedoSize(0);
-        setBrushPreview(null);
+        syncBrushCursorDOM(0, 0, defaultBrushSize, false, false);
         historyRef.current = [];
         redoRef.current = [];
         brushAdjustRef.current = null;
         drawingRef.current = { active: false, stroke: null };
-    }, [dataUrl, open]);
+    }, [dataUrl, open, syncBrushCursorDOM]);
 
     useEffect(() => {
         clearCanvas(maskCanvasRef.current);
@@ -75,18 +112,14 @@ export function CanvasNodeMaskEditDialog({ nodeId, scope, dataUrl, loadingPrevie
         drawMaskStroke(context, last || point, point, stroke.size);
         drawMaskStroke(previewContext, last || point, point, stroke.size);
         stroke.points.push(point);
-        if (stroke.mode === "paint") {
+        if (stroke.mode === "paint" && errorRef.current) {
+            errorRef.current = "";
             setError("");
         }
     };
 
-    const updateBrushPreview = (event: ReactPointerEvent<HTMLCanvasElement>, size = brushSize, adjusting = false) => {
-        setBrushPreview({
-            x: event.clientX,
-            y: event.clientY,
-            size,
-            adjusting,
-        });
+    const updateBrushPreview = (event: ReactPointerEvent<HTMLCanvasElement>, size = brushSizeRef.current, adjusting = false) => {
+        syncBrushCursorDOM(event.clientX, event.clientY, size, adjusting, true);
     };
 
     const startDraw = (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -121,12 +154,7 @@ export function CanvasNodeMaskEditDialog({ nodeId, scope, dataUrl, loadingPrevie
             event.stopPropagation();
             const nextSize = clampBrushSize(brushAdjust.startSize + event.clientX - brushAdjust.startX);
             setBrushSize(nextSize);
-            setBrushPreview({
-                x: brushAdjust.previewX,
-                y: brushAdjust.previewY,
-                size: nextSize,
-                adjusting: true,
-            });
+            syncBrushCursorDOM(brushAdjust.previewX, brushAdjust.previewY, nextSize, true, true);
             return;
         }
         updateBrushPreview(event);
@@ -213,7 +241,9 @@ export function CanvasNodeMaskEditDialog({ nodeId, scope, dataUrl, loadingPrevie
         try {
             scope.signal.throwIfAborted();
             if (!canvasHasPaint(canvas)) return setError("请先涂抹局部区域");
-            await hostActions.nodeEditImageMask({ nodeId, prompt, maskDataUrl: buildMaskOverlay(element, canvas), generate }, scope.signal);
+            const maskBlob = await buildMaskOverlay(element, canvas);
+            scope.signal.throwIfAborted();
+            await hostActions.nodeEditImageMask({ nodeId, prompt, maskBlob, generate }, scope.signal);
             onClose();
         } catch (error) {
             if (!scope.signal.aborted) { console.error("[canvas] image mask editor", nodeId, error); setError(getPluginErrorMessage(error)); }
@@ -248,7 +278,7 @@ export function CanvasNodeMaskEditDialog({ nodeId, scope, dataUrl, loadingPrevie
                                     onPointerCancel={stopDraw}
                                     onPointerEnter={(event) => updateBrushPreview(event)}
                                     onPointerLeave={() => {
-                                        if (!drawingRef.current.active && !brushAdjustRef.current?.active) setBrushPreview(null);
+                                        if (!drawingRef.current.active && !brushAdjustRef.current?.active) syncBrushCursorDOM(0, 0, brushSizeRef.current, false, false);
                                     }}
                                     onContextMenu={(event) => event.preventDefault()}
                                 /> : null}
@@ -256,13 +286,16 @@ export function CanvasNodeMaskEditDialog({ nodeId, scope, dataUrl, loadingPrevie
                         </div>
                     </div> : <div className="grid h-full min-h-[360px] place-items-center"><Button type="button" variant="outline" size="sm" aria-busy={loadingPreview} disabled={loadingPreview} onClick={onLoadPreview}>{loadingPreview && <LoaderCircle className="size-4 animate-spin" />}加载图片预览</Button></div>}
                 </div>
-                {brushPreview
+                {open && image
                     ? createPortal(
                           <div
-                              className={`pointer-events-none fixed z-[1100] rounded-full border-2 ${brushPreview.adjusting ? "border-[#fbbf24] bg-black/10" : "border-white/90 bg-black/5"} shadow-[0_0_0_1px_rgba(0,0,0,.8)]`}
-                              style={{ left: brushPreview.x, top: brushPreview.y, width: Math.max(4, brushPreview.size * viewport.imageScale), aspectRatio: 1, transform: "translate(-50%, -50%)" }}
+                              ref={brushCursorRef}
+                              className="pointer-events-none fixed left-0 top-0 z-[1100] hidden aspect-square rounded-full border-2 shadow-[0_0_0_1px_rgba(0,0,0,.8)]"
                           >
-                              {brushPreview.adjusting ? <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded bg-black/75 px-1.5 py-0.5 text-xs font-semibold text-white">{brushSize}px</span> : null}
+                              <span
+                                  ref={brushLabelRef}
+                                  className="absolute left-1/2 top-1/2 hidden -translate-x-1/2 -translate-y-1/2 rounded bg-black/75 px-1.5 py-0.5 text-xs font-semibold text-white"
+                              />
                           </div>,
                           document.body,
                       )
@@ -419,23 +452,35 @@ function canvasHasPaint(canvas: HTMLCanvasElement) {
     return false;
 }
 
-function buildMaskOverlay(image: HTMLImageElement, selectionCanvas: HTMLCanvasElement) {
+async function buildMaskOverlay(image: HTMLImageElement, selectionCanvas: HTMLCanvasElement): Promise<Blob> {
     const canvas = document.createElement("canvas");
     canvas.width = selectionCanvas.width;
     canvas.height = selectionCanvas.height;
-    const context = canvas.getContext("2d");
-    if (!context) throw new PluginError("PLUGIN_OPERATION_FAILED");
-    context.drawImage(image, 0, 0, canvas.width, canvas.height);
     const overlay = document.createElement("canvas");
     overlay.width = canvas.width;
     overlay.height = canvas.height;
-    const overlayContext = overlay.getContext("2d");
-    if (!overlayContext) throw new PluginError("PLUGIN_OPERATION_FAILED");
-    overlayContext.drawImage(selectionCanvas, 0, 0);
-    overlayContext.globalCompositeOperation = "source-in";
-    overlayContext.fillStyle = maskOverlayColor;
-    overlayContext.fillRect(0, 0, overlay.width, overlay.height);
-    context.globalAlpha = maskOverlayAlpha;
-    context.drawImage(overlay, 0, 0);
-    return canvas.toDataURL("image/png");
+    try {
+        const context = canvas.getContext("2d");
+        if (!context) throw new PluginError("PLUGIN_OPERATION_FAILED");
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const overlayContext = overlay.getContext("2d");
+        if (!overlayContext) throw new PluginError("PLUGIN_OPERATION_FAILED");
+        overlayContext.drawImage(selectionCanvas, 0, 0);
+        overlayContext.globalCompositeOperation = "source-in";
+        overlayContext.fillStyle = maskOverlayColor;
+        overlayContext.fillRect(0, 0, overlay.width, overlay.height);
+        context.globalAlpha = maskOverlayAlpha;
+        context.drawImage(overlay, 0, 0);
+        return await new Promise<Blob>((resolve, reject) => {
+            canvas.toBlob((blob) => {
+                if (blob) resolve(blob);
+                else reject(new PluginError("PLUGIN_OPERATION_FAILED"));
+            }, "image/png");
+        });
+    } finally {
+        overlay.width = 0;
+        overlay.height = 0;
+        canvas.width = 0;
+        canvas.height = 0;
+    }
 }

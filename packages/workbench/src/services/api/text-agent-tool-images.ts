@@ -108,27 +108,53 @@ export function sanitizeMessagesForPersistence(messages: readonly ModelMessage[]
     return changed ? out : (messages as ModelMessage[]);
 }
 
-/** 仅清理早于当前真实用户轮次的工具图片与提升消息，严格保留当前轮次的图片供同轮后续步骤查看。 */
-export function stripPriorTurnToolImages(messages: readonly ModelMessage[]): ModelMessage[] {
+/** 清理早于当前真实用户轮次的工具图片与提升消息，并对当前轮内保留的二进制工具图片做最新 N 张上限裁剪。 */
+export function stripPriorTurnToolImages(messages: readonly ModelMessage[], maxCurrentTurnImages = 3): ModelMessage[] {
     const lastUserIndex = findLastRealUserIndex(messages);
-    if (lastUserIndex <= 0) return messages as ModelMessage[];
+    const currentTurnStart = lastUserIndex >= 0 ? lastUserIndex : 0;
     let changed = false;
-    const out: ModelMessage[] = [];
-    for (let i = 0; i < messages.length; i += 1) {
+    const out: Array<ModelMessage | null> = messages.slice();
+
+    for (let i = 0; i < currentTurnStart; i += 1) {
         const message = messages[i];
-        if (i >= lastUserIndex) {
-            out.push(message);
-            continue;
-        }
         if (isHoistedToolImageMessage(message)) {
+            out[i] = null;
             changed = true;
             continue;
         }
         const next = replaceToolResultBinaryParts(message, formatViewedImagePlaceholder);
-        if (next !== message) changed = true;
-        out.push(next);
+        if (next !== message) {
+            out[i] = next;
+            changed = true;
+        }
     }
-    return changed ? out : (messages as ModelMessage[]);
+
+    let retainedCurrentImages = 0;
+    for (let i = messages.length - 1; i >= currentTurnStart; i -= 1) {
+        const message = out[i];
+        if (!message) continue;
+        if (isHoistedToolImageMessage(message)) {
+            if (retainedCurrentImages < maxCurrentTurnImages) {
+                retainedCurrentImages += 1;
+            } else {
+                out[i] = null;
+                changed = true;
+            }
+            continue;
+        }
+        const replaced = replaceToolResultBinaryParts(message, formatViewedImagePlaceholder);
+        if (replaced !== message) {
+            if (retainedCurrentImages < maxCurrentTurnImages) {
+                retainedCurrentImages += 1;
+            } else {
+                out[i] = replaced;
+                changed = true;
+            }
+        }
+    }
+
+    if (!changed) return messages as ModelMessage[];
+    return out.filter((item): item is ModelMessage => item !== null);
 }
 
 function serializedSize(value: unknown): number {
@@ -140,50 +166,68 @@ function serializedSize(value: unknown): number {
     }
 }
 
-/** 将早于当前真实用户轮次的超大只读快照工具结果替换为紧凑占位符，不触碰当前轮次。 */
+function pruneToolMessageParts(
+    message: ModelMessage,
+    shouldPrunePart: (toolName: string, messageIndex: number, partIndex: number) => boolean,
+    messageIndex: number,
+): ModelMessage {
+    if (message.role !== "tool" || !Array.isArray(message.content)) return message;
+    let messageChanged = false;
+    const nextContent = message.content.map((part, partIndex) => {
+        if (!part || typeof part !== "object" || part.type !== "tool-result") return part;
+        const toolName = (part as { toolName?: unknown }).toolName;
+        if (typeof toolName !== "string" || !STALE_SNAPSHOT_TOOLS.has(toolName)) return part;
+        if (!shouldPrunePart(toolName, messageIndex, partIndex)) return part;
+        const output = (part as { output?: unknown }).output;
+        if (!output || typeof output !== "object") return part;
+        const outputRec = output as { type?: unknown; value?: unknown };
+        if (outputRec.type === "json") {
+            if (serializedSize(outputRec.value) <= STALE_SNAPSHOT_CHAR_THRESHOLD) return part;
+            messageChanged = true;
+            return { ...part, output: { type: "json" as const, value: STALE_SNAPSHOT_PLACEHOLDER } };
+        }
+        if (outputRec.type === "text") {
+            if (typeof outputRec.value !== "string" || outputRec.value.length <= STALE_SNAPSHOT_CHAR_THRESHOLD) return part;
+            messageChanged = true;
+            return { ...part, output: { type: "text" as const, value: JSON.stringify(STALE_SNAPSHOT_PLACEHOLDER) } };
+        }
+        if (outputRec.type === "content") {
+            if (serializedSize(outputRec.value) <= STALE_SNAPSHOT_CHAR_THRESHOLD) return part;
+            messageChanged = true;
+            return { ...part, output: { type: "json" as const, value: STALE_SNAPSHOT_PLACEHOLDER } };
+        }
+        return part;
+    });
+    return messageChanged ? { ...message, content: nextContent as typeof message.content } : message;
+}
+
+/** 将早于当前真实用户轮次的超大只读快照工具结果，以及当前轮内已被后续同名调用覆盖的旧快照，替换为紧凑占位符。 */
 export function pruneStaleSnapshotToolOutputs(messages: readonly ModelMessage[]): ModelMessage[] {
     const lastUserIndex = findLastRealUserIndex(messages);
-    if (lastUserIndex <= 0) return messages as ModelMessage[];
-    let changed = false;
-    const out: ModelMessage[] = [];
-    for (let i = 0; i < messages.length; i += 1) {
+    const currentTurnStart = lastUserIndex >= 0 ? lastUserIndex : 0;
+    const latestInCurrentTurn = new Map<string, string>();
+    for (let i = currentTurnStart; i < messages.length; i += 1) {
         const message = messages[i];
-        if (i >= lastUserIndex || message.role !== "tool" || !Array.isArray(message.content)) {
-            out.push(message);
-            continue;
-        }
-        let messageChanged = false;
-        const nextContent = message.content.map((part) => {
-            if (!part || typeof part !== "object" || part.type !== "tool-result") return part;
+        if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+        message.content.forEach((part, partIndex) => {
+            if (!part || typeof part !== "object" || part.type !== "tool-result") return;
             const toolName = (part as { toolName?: unknown }).toolName;
-            if (typeof toolName !== "string" || !STALE_SNAPSHOT_TOOLS.has(toolName)) return part;
-            const output = (part as { output?: unknown }).output;
-            if (!output || typeof output !== "object") return part;
-            const outputRec = output as { type?: unknown; value?: unknown };
-            if (outputRec.type === "json") {
-                if (serializedSize(outputRec.value) <= STALE_SNAPSHOT_CHAR_THRESHOLD) return part;
-                messageChanged = true;
-                return { ...part, output: { type: "json" as const, value: STALE_SNAPSHOT_PLACEHOLDER } };
+            if (typeof toolName === "string" && STALE_SNAPSHOT_TOOLS.has(toolName)) {
+                latestInCurrentTurn.set(toolName, `${i}:${partIndex}`);
             }
-            if (outputRec.type === "text") {
-                if (typeof outputRec.value !== "string" || outputRec.value.length <= STALE_SNAPSHOT_CHAR_THRESHOLD) return part;
-                messageChanged = true;
-                return { ...part, output: { type: "text" as const, value: JSON.stringify(STALE_SNAPSHOT_PLACEHOLDER) } };
-            }
-            if (outputRec.type === "content") {
-                if (serializedSize(outputRec.value) <= STALE_SNAPSHOT_CHAR_THRESHOLD) return part;
-                messageChanged = true;
-                return { ...part, output: { type: "json" as const, value: STALE_SNAPSHOT_PLACEHOLDER } };
-            }
-            return part;
         });
-        if (messageChanged) {
-            changed = true;
-            out.push({ ...message, content: nextContent as typeof message.content });
-        } else {
-            out.push(message);
-        }
     }
+
+    let changed = false;
+    const out = messages.map((message, i) => {
+        const next = pruneToolMessageParts(
+            message,
+            (toolName, msgIdx, partIdx) => msgIdx < currentTurnStart || latestInCurrentTurn.get(toolName) !== `${msgIdx}:${partIdx}`,
+            i,
+        );
+        if (next !== message) changed = true;
+        return next;
+    });
     return changed ? out : (messages as ModelMessage[]);
 }
 

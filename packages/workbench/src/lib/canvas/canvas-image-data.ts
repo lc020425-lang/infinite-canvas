@@ -61,35 +61,61 @@ export function resolveUpscaleSize(width: number, height: number, targetLongEdge
     return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
 }
 
+function releaseCanvas(canvas: HTMLCanvasElement) {
+    canvas.width = 0;
+    canvas.height = 0;
+}
+
 function drawCrop(image: HTMLImageElement, sx: number, sy: number, sw: number, sh: number) {
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, sw);
     canvas.height = Math.max(1, sh);
     const context = canvas.getContext("2d");
-    if (!context) throw new Error("图片处理失败");
+    if (!context) {
+        releaseCanvas(canvas);
+        throw new Error("图片处理失败");
+    }
     context.drawImage(image, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
     return pngBlob(canvas);
 }
 
 function pngBlob(canvas: HTMLCanvasElement) {
-    return new Promise<Blob>((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("图片处理失败")), "image/png"));
+    return new Promise<Blob>((resolve, reject) => {
+        try {
+            canvas.toBlob((blob) => {
+                releaseCanvas(canvas);
+                if (blob) resolve(blob);
+                else reject(new Error("图片处理失败"));
+            }, "image/png");
+        } catch (error) {
+            releaseCanvas(canvas);
+            reject(error);
+        }
+    });
 }
 
 function drawStepUpscale(image: HTMLImageElement, width: number, height: number) {
     let source: CanvasImageSource = image;
+    let intermediateCanvas: HTMLCanvasElement | null = null;
     let sourceWidth = image.width;
     let sourceHeight = image.height;
 
-    while (sourceWidth * 2 < width && sourceHeight * 2 < height) {
-        const nextWidth = sourceWidth * 2;
-        const nextHeight = sourceHeight * 2;
-        const next = drawResizeCanvas(source, sourceWidth, sourceHeight, nextWidth, nextHeight, "high");
-        source = next;
-        sourceWidth = nextWidth;
-        sourceHeight = nextHeight;
-    }
+    try {
+        while (sourceWidth * 2 < width && sourceHeight * 2 < height) {
+            const nextWidth = sourceWidth * 2;
+            const nextHeight = sourceHeight * 2;
+            const next = drawResizeCanvas(source, sourceWidth, sourceHeight, nextWidth, nextHeight, "high");
+            if (intermediateCanvas) releaseCanvas(intermediateCanvas);
+            intermediateCanvas = next;
+            source = next;
+            sourceWidth = nextWidth;
+            sourceHeight = nextHeight;
+        }
 
-    return drawResizeCanvas(source, sourceWidth, sourceHeight, width, height, "high");
+        return drawResizeCanvas(source, sourceWidth, sourceHeight, width, height, "high");
+    } finally {
+        if (intermediateCanvas) releaseCanvas(intermediateCanvas);
+    }
 }
 
 function drawResizeCanvas(source: CanvasImageSource, sourceWidth: number, sourceHeight: number, width: number, height: number, algorithm: ImageUpscaleAlgorithm) {
@@ -97,7 +123,10 @@ function drawResizeCanvas(source: CanvasImageSource, sourceWidth: number, source
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext("2d");
-    if (!context) throw new Error("图片处理失败");
+    if (!context) {
+        releaseCanvas(canvas);
+        throw new Error("图片处理失败");
+    }
     context.imageSmoothingEnabled = algorithm !== "nearest";
     context.imageSmoothingQuality = algorithm === "bilinear" ? "medium" : "high";
     context.drawImage(source, 0, 0, sourceWidth, sourceHeight, 0, 0, width, height);

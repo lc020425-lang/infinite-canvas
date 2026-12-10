@@ -117,10 +117,36 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
     let stepItemsReady = false;
     let stepMessagesReady = false;
     let failureMessage = "请在渠道设置中选择可用的文本模型，再发送消息。";
-    agent.setAgentState({ runningThreadId: threadId, controller, liveItems: items, activeTab: "chat" });
-    const updateItem = (id: string, patch: Partial<AgentChatItem>) => {
-        items = items.map((item) => item.id === id ? { ...item, ...patch } : item);
+    const LIVE_FLUSH_INTERVAL_MS = 60;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastFlushAt = Date.now();
+    const flushLiveItems = () => {
+        if (flushTimer !== null) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+        }
+        lastFlushAt = Date.now();
         agent.setAgentState({ liveItems: items });
+    };
+    const scheduleLiveItemsFlush = () => {
+        const elapsed = Date.now() - lastFlushAt;
+        if (elapsed >= LIVE_FLUSH_INTERVAL_MS) {
+            flushLiveItems();
+            return;
+        }
+        if (flushTimer !== null) return;
+        flushTimer = setTimeout(() => {
+            flushTimer = null;
+            if (signal.aborted) return;
+            lastFlushAt = Date.now();
+            agent.setAgentState({ liveItems: items });
+        }, LIVE_FLUSH_INTERVAL_MS - elapsed);
+    };
+    agent.setAgentState({ runningThreadId: threadId, controller, liveItems: items, activeTab: "chat" });
+    const updateItem = (id: string, patch: Partial<AgentChatItem>, immediate = true) => {
+        items = items.map((item) => item.id === id ? { ...item, ...patch } : item);
+        if (immediate) flushLiveItems();
+        else scheduleLiveItemsFlush();
     };
     const persistThread = () => {
         stepItemsReady = false;
@@ -150,7 +176,7 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
                 contextMessages = sanitizeMessagesForPersistence(compactedMessages.slice(1));
                 contextTokens = undefined;
                 items = [...items, { id: nanoid(), role: "notice", text: "已总结较早内容，保留最近两轮原文。完整聊天记录仍可查看。", usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, reasoningTokens: usage.outputTokenDetails.reasoningTokens, cacheReadTokens: usage.inputTokenDetails.cacheReadTokens } }];
-                agent.setAgentState({ liveItems: items });
+                flushLiveItems();
                 history.updateThread(threadId, { items, contextMessages: [...contextMessages], contextTokens });
             },
             onAgentStepStart: () => {
@@ -166,7 +192,7 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
                     if (stepItemsReady || stepMessagesReady) persistThread();
                     assistantId = nanoid();
                     items = [...items, { id: assistantId, role: "assistant", text: "", status: "running" }];
-                    agent.setAgentState({ liveItems: items });
+                    flushLiveItems();
                 } else if (event.type === "finish-step") {
                     contextTokens = event.usage.inputTokens !== undefined && event.usage.outputTokens !== undefined ? event.usage.inputTokens + event.usage.outputTokens : undefined;
                     updateItem(assistantId, {
@@ -184,12 +210,12 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
                     if (stepMessagesReady) persistThread();
                 } else if (event.type === "text-delta") {
                     const item = items.find((item) => item.id === assistantId);
-                    if (item) updateItem(assistantId, { text: item.text + event.text });
+                    if (item) updateItem(assistantId, { text: item.text + event.text }, false);
                 } else if (event.type === "tool-call") {
                     const id = nanoid();
                     toolItemIds.set(event.toolCallId, id);
                     items = [...items, { id, role: "tool", text: "正在操作画布", toolName: event.toolName, status: "running" }];
-                    agent.setAgentState({ liveItems: items });
+                    flushLiveItems();
                 } else if (event.type === "tool-result") {
                     const failed = (event.output as { ok: boolean }).ok === false;
                     updateItem(toolItemIds.get(event.toolCallId)!, { status: failed ? "failed" : "done", text: failed ? "操作未完成，请检查画布后继续。" : "操作完成" });
@@ -205,6 +231,7 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
                 if (stepItemsReady) persistThread();
             },
         });
+        flushLiveItems();
         if (stepItemsReady || stepMessagesReady) persistThread();
         if (options.compact) {
             if (!compacted) throw new Error("CHAT_COMPACTION_FAILED");
@@ -228,6 +255,12 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
                 });
         items = items.map((item) => item.status === "running" ? { ...item, status: "failed" } : item);
         items.push({ id: nanoid(), role: "error", text });
+        flushLiveItems();
         history.updateThread(threadId, { items, messages: [...messages], contextMessages: [...contextMessages], contextTokens });
+    } finally {
+        if (flushTimer !== null) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+        }
     }
 }
