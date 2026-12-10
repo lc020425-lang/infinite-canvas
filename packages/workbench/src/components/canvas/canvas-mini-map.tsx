@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 
 import { canvasThemes } from "@workbench/lib/canvas-theme";
+import { colorWithAlpha } from "@workbench/lib/color-alpha";
 import { getNodeDefinition } from "@workbench/lib/canvas/node-registry";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { type CanvasNodeData } from "@infinite-canvas/shared/canvas/schema/canvas";
@@ -131,7 +132,7 @@ export function Minimap({ nodes, viewport, viewportSize, onViewportChange }: { n
                         />
                     );
                 })}
-                <div className="pointer-events-none absolute border" style={{ left: viewportRect.x, top: viewportRect.y, width: viewportRect.w, height: viewportRect.h, borderColor: theme.node.activeStroke, background: `color-mix(in srgb, ${theme.node.activeStroke} 9%, transparent)` }} />
+                <div className="pointer-events-none absolute border" style={{ left: viewportRect.x, top: viewportRect.y, width: viewportRect.w, height: viewportRect.h, borderColor: theme.node.activeStroke, background: colorWithAlpha(theme.node.activeStroke, 0.09) }} />
             </div>
         </div>
     );

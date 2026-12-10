@@ -45,13 +45,13 @@ self.addEventListener("fetch", event => {
                     if (settled) return;
                     settled = true;
                     clearTimeout(timer);
-                    signal.removeEventListener("abort", abort);
+                    signal?.removeEventListener("abort", abort);
                     fn(value);
                 };
-                const abort = () => finish(reject, signal.reason);
-                if (signal.aborted) return abort();
+                const abort = () => finish(reject, signal?.reason);
+                if (signal?.aborted) return abort();
                 const timer = setTimeout(() => finish(resolve, TIMEOUT), SW_MESSAGE_TIMEOUT_MS);
-                signal.addEventListener("abort", abort, { once: true });
+                if (signal) signal.addEventListener("abort", abort, { once: true });
                 port1.onmessage = message => finish(resolve, message.data);
                 port1.onmessageerror = () => finish(resolve, null);
                 client.postMessage({ type: "plugin-module", url: event.request.url }, [port2]);

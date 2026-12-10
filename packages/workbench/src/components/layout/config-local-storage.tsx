@@ -8,15 +8,17 @@ import { storageInspection } from "@workbench/services/storage-inspection/runtim
 import { gatewayMember } from "@workbench/services/tuhui";
 import { formatStorageBytes } from "@workbench/lib/local-storage-utils";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
+import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { ChannelRemoveConfirmation } from "./channel-remove-confirmation";
 import "./config-network.css";
 import "./config-local-storage.css";
 
 const assetCategories = new Set(["images", "media", "previews", "library"]);
-const assetColor = "light-dark(#4096ff, #3b82f6)";
 const otherColor = "var(--storage-tertiary)";
 
 export function ConfigLocalStorage({ signal }: { signal: AbortSignal }) {
+    const colorTheme = useThemeStore((state) => state.theme);
+    const assetColor = colorTheme === "dark" ? "#3b82f6" : "#4096ff";
     const [usage, setUsage] = useState<StorageUsage | null>(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");

@@ -1,4 +1,4 @@
-import { StorageError } from "@infinite-canvas/shared/storage-data";
+import { StorageError, toStorageError } from "@infinite-canvas/shared/storage-data";
 import { scopedStorageKey } from "../services/tuhui";
 
 /** 动态解析当前成员（或游客）对应的浏览器库名，避免因导入顺序误落入共享游客库。 */
@@ -54,13 +54,13 @@ export async function browserStorageTransaction<T>(stores: string[], mode: IDBTr
             const tx = db.transaction(stores, mode, options);
             let value: T, failure: unknown;
             tx.oncomplete = () => failure ? reject(failure) : resolve(value);
-            tx.onabort = () => reject(failure ?? new StorageError("STORAGE_UNAVAILABLE"));
+            tx.onabort = () => reject(failure ?? toStorageError(tx.error));
             action(tx).then((result) => { value = result; }, (cause) => {
-                failure = cause instanceof StorageError ? cause : new StorageError("STORAGE_UNAVAILABLE");
+                failure = toStorageError(cause);
                 try { tx.abort(); } catch { /* 已开始结束的事务仍由上述事件回执。 */ }
             });
         });
     } catch (error) {
-        throw error instanceof StorageError ? error : new StorageError("STORAGE_UNAVAILABLE");
+        throw toStorageError(error);
     } finally { db.close(); }
 }

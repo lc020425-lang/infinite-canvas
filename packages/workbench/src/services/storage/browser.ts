@@ -3,7 +3,7 @@ import type { StorageAdapter, StorageCollection } from "@infinite-canvas/shared/
 import { canvasDocumentSchema, sameCanvasVideoRun, type CanvasDocument, type PluginStandaloneWork } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { pluginSyncStorageKey } from "@infinite-canvas/shared/sync-data";
 import { applyAssetEdits, assetLibraryEditsSchema, assetLibraryKey } from "@infinite-canvas/shared/sync-records";
-import { canCompareWorkSync, nextRecordUpdatedAt, sameWorkOwner, serializeStandaloneWork, storedWorkSyncRecord, StorageError, workSyncChangeSchema } from "@infinite-canvas/shared/storage-data";
+import { canCompareWorkSync, nextRecordUpdatedAt, sameWorkOwner, serializeStandaloneWork, storedWorkSyncRecord, StorageError, toStorageError, workSyncChangeSchema } from "@infinite-canvas/shared/storage-data";
 import { appDatabase, browserStorageTransaction, pluginDataDatabase, pluginFilesDatabase, readIDBRequest } from "@workbench/utils/indexed-db";
 import { createBrowserChats } from "./browser-chats";
 import { browserStores, pluginOwnerStore, pluginVideoTaskStore, prepareBrowserStorage } from "./browser-stores";
@@ -19,6 +19,22 @@ function removeCanvasTasks(key?: string) {
     });
 }
 
+function wrapCollection(collection: LocalForage): StorageCollection {
+    return {
+        getItem: collection.getItem.bind(collection),
+        iterate: collection.iterate.bind(collection),
+        removeItem: collection.removeItem.bind(collection),
+        clear: collection.clear.bind(collection),
+        async setItem(key, value) {
+            try {
+                return await collection.setItem(key, value);
+            } catch (error) {
+                throw toStorageError(error);
+            }
+        },
+    };
+}
+
 export function createBrowserStorage(): StorageAdapter {
     const instances = new Map<string, LocalForage>();
     function open(name: string, storeName: string) {
@@ -27,8 +43,9 @@ export function createBrowserStorage(): StorageAdapter {
         return instances.get(id)!;
     }
     const app = (name: string) => open(appDatabase, browserStores[name]);
-    const pluginData = (owner: string) => open(pluginDataDatabase, pluginOwnerStore(owner));
-    const pluginFiles = (owner: string) => open(pluginFilesDatabase, pluginOwnerStore(owner));
+    const pluginData = (owner: string) => wrapCollection(open(pluginDataDatabase, pluginOwnerStore(owner)));
+    const rawPluginFiles = (owner: string) => open(pluginFilesDatabase, pluginOwnerStore(owner));
+    const pluginFiles = (owner: string) => wrapCollection(rawPluginFiles(owner));
     const projects = app("projects"), works = app("works"), state = app("state"), preferences = app("preferences");
     const images = app("images"), media = app("media"), chats = app("chats");
 
@@ -40,7 +57,11 @@ export function createBrowserStorage(): StorageAdapter {
             const current = existing ? storedWorkSyncRecord(key, businessWork(existing), existing.updatedAt) : null;
             if (!canCompareWorkSync(current, operation.expected, { id: key, work, updatedAt: operation.updatedAt })) return false;
         } else if (existing && !sameWorkOwner(existing, work)) throw new StorageError("STORAGE_INVALID");
-        await works.setItem(key, { ...work, updatedAt: typeof operation === "object" ? operation.updatedAt : nextRecordUpdatedAt(existing?.updatedAt) });
+        try {
+            await works.setItem(key, { ...work, updatedAt: typeof operation === "object" ? operation.updatedAt : nextRecordUpdatedAt(existing?.updatedAt) });
+        } catch (error) {
+            throw toStorageError(error);
+        }
         return true;
     }
 
@@ -62,7 +83,7 @@ export function createBrowserStorage(): StorageAdapter {
                 return originalFingerprint;
             });
         },
-        state,
+        state: wrapCollection(state),
         async editAssetLibrary(edits) {
             const patch = assetLibraryEditsSchema.safeParse(structuredClone(edits));
             if (!patch.success) throw new StorageError("STORAGE_INVALID");
@@ -79,7 +100,11 @@ export function createBrowserStorage(): StorageAdapter {
             async setItem(key, value) {
                 const parsed = canvasDocumentSchema.safeParse(value);
                 if (!parsed.success || parsed.data.id !== key) throw new StorageError("STORAGE_INVALID");
-                await projects.setItem(key, structuredClone(value));
+                try {
+                    await projects.setItem(key, structuredClone(value));
+                } catch (error) {
+                    throw toStorageError(error);
+                }
                 return value;
             },
             async removeItem(key) {
@@ -117,12 +142,12 @@ export function createBrowserStorage(): StorageAdapter {
                 return value;
             },
         },
-        preferences,
-        images, previews: app("previews"), media,
-        imageRecords: app("imageRecords"), videoRecords: app("videoRecords"), audioRecords: app("audioRecords"),
-        agentRecords: app("agentRecords") as StorageCollection,
+        preferences: wrapCollection(preferences),
+        images: wrapCollection(images), previews: wrapCollection(app("previews")), media: wrapCollection(media),
+        imageRecords: wrapCollection(app("imageRecords")), videoRecords: wrapCollection(app("videoRecords")), audioRecords: wrapCollection(app("audioRecords")),
+        agentRecords: wrapCollection(app("agentRecords")) as StorageCollection,
         chats: createBrowserChats(chats, projects),
-        installArchive: installBrowserArchive({ projects, works, chats, preferences, images, media, pluginFiles }),
+        installArchive: installBrowserArchive({ projects, works, chats, preferences, images, media, pluginFiles: rawPluginFiles }),
         pluginFiles,
         pluginData,
         async comparePluginSyncData(owner, domainId, expected, next) {

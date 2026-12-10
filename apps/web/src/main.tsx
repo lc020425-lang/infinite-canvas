@@ -1,3 +1,5 @@
+import "./polyfills";
+import { importWithRetry, isChunkLoadError, tryGuardedReload } from "@infinite-canvas/workbench/lib/chunk-reload";
 import { clearLegacyRememberedLogin } from "./lib/remembered-username";
 import { TUHUI_GATEWAY } from "./constant/runtime-config";
 
@@ -5,6 +7,12 @@ const STORAGE_FALLBACK_MESSAGE = "暂时无法打开图绘，请确认浏览器�
 const APP_FONT_FAMILY = '"SF Pro Display","SF Pro Text","PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif';
 
 function formatStartupError(error: unknown): string {
+    if (isChunkLoadError(error)) {
+        return "页面资源加载中断（可能刚发布更新或网络波动），请点击「重试」刷新页面。";
+    }
+    if (error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "STORAGE_QUOTA_EXCEEDED") {
+        return "浏览器本地存储空间已满，请清理缓存后重试。";
+    }
     if (!isGatewayMode()) return STORAGE_FALLBACK_MESSAGE;
     if (error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string" && (error as { code: string }).code.startsWith("STORAGE_")) {
         return STORAGE_FALLBACK_MESSAGE;
@@ -22,6 +30,7 @@ function renderStartupFallback(error: unknown) {
     root.replaceChildren();
 
     const main = document.createElement("main");
+    main.style.minHeight = "100vh";
     main.style.minHeight = "100dvh";
     main.style.display = "grid";
     main.style.placeItems = "center";
@@ -118,18 +127,43 @@ function isAdminPath(): boolean {
     return pathname === "/admin" || pathname.startsWith("/admin/");
 }
 
+function hasStoredGatewaySession(): boolean {
+    try {
+        return Boolean(
+            sessionStorage.getItem("infinite-canvas:tuhui:session")
+            || localStorage.getItem("infinite-canvas:tuhui:session"),
+        );
+    } catch {
+        return false;
+    }
+}
+
 async function start() {
     clearLegacyRememberedLogin();
     if (isGatewayMode() && isAdminPath()) {
-        const { mountAdminApp } = await import("./admin/AdminApp");
+        const { mountAdminApp } = await importWithRetry(() => import("./admin/AdminApp"));
         mountAdminApp();
         return;
     }
-    if (isGatewayMode()) await (await import("./gateway-login")).requireGatewayMember();
-    const { startBrowser } = await import("@infinite-canvas/workbench/startup/browser");
+    if (isGatewayMode()) {
+        if (hasStoredGatewaySession()) {
+            void import("@infinite-canvas/workbench/startup/browser").catch(() => undefined);
+            void import("./bootstrap").catch(() => undefined);
+        }
+        await (await importWithRetry(() => import("./gateway-login"))).requireGatewayMember();
+    }
+    const { startBrowser } = await importWithRetry(() => import("@infinite-canvas/workbench/startup/browser"));
     await startBrowser();
-    await import("./bootstrap");
+    const { mountApp } = await importWithRetry(() => import("./bootstrap"));
+    mountApp();
 }
+
+// 未经过 lazyWithRetry/importWithRetry 的按需分片加载失败时触发一次受冷却保护的页面重载，避免与启动重试竞态。
+window.addEventListener("unhandledrejection", (event) => {
+    if (isChunkLoadError(event.reason) && tryGuardedReload()) {
+        event.preventDefault();
+    }
+});
 
 void start().catch((error) => {
     console.error("[web] startup failed", error);

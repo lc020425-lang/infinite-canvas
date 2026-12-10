@@ -11,15 +11,17 @@ import { router } from "./router";
 import { NavigationContext } from "@infinite-canvas/workbench/constant/navigation-tools";
 import { navigationTools } from "./navigation";
 
-initAnalytics();
-document.body.style.fontFamily = '"SF Pro Display","SF Pro Text","PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif';
+export function mountApp() {
+    initAnalytics();
+    document.body.style.fontFamily = '"SF Pro Display","SF Pro Text","PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif';
 
-createRoot(document.getElementById("root")!).render(
-    <React.StrictMode>
-        <NavigationContext.Provider value={navigationTools}>
-            <AppProviders>
-                <RouterProvider router={router} />
-            </AppProviders>
-        </NavigationContext.Provider>
-    </React.StrictMode>,
-);
+    createRoot(document.getElementById("root")!).render(
+        <React.StrictMode>
+            <NavigationContext.Provider value={navigationTools}>
+                <AppProviders>
+                    <RouterProvider router={router} />
+                </AppProviders>
+            </NavigationContext.Provider>
+        </React.StrictMode>,
+    );
+}

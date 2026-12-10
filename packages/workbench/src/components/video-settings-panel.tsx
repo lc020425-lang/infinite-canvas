@@ -7,6 +7,7 @@ import { normalizeGenerationOptions, visibleOptions } from "@workbench/lib/gener
 import { clampVideoSeconds, computeVideoSize, inferVideoRatio, parseAspectRatio, parseVideoResolution, readVideoDimensions, VIDEO_SECONDS_MAX, VIDEO_SECONDS_MIN, videoRatioOptions } from "@workbench/lib/media-size";
 import { ArrowLeftRight } from "lucide-react";
 import { type AiConfig } from "@workbench/stores/use-config-store";
+import { useThemeStore } from "@workbench/stores/use-theme-store";
 
 const videoModeOptions = [
     { value: "frames", label: "首尾帧模式" },
@@ -176,6 +177,7 @@ function ResolutionInput({ value, theme, onChange }: { value: string; theme: Can
 }
 
 function DurationSlider({ seconds, theme, onChange }: { seconds: number; theme: CanvasTheme; onChange: (value: number) => void }) {
+    const colorMode = useThemeStore((state) => state.theme);
     const [tipOpen, setTipOpen] = useState(false);
     const [tipInteraction, setTipInteraction] = useState<"keyboard" | "drag" | null>(null);
     const drag = useRef<{ pointerId: number; seconds: number; x: number } | null>(null);
@@ -226,12 +228,12 @@ function DurationSlider({ seconds, theme, onChange }: { seconds: number; theme: 
             <Tooltip open={tipOpen || tipInteraction !== null} onOpenChange={setTipOpen}>
                 <TooltipTrigger asChild>
                     <Slider.Thumb aria-label="视频秒数" aria-valuetext={`${seconds} 秒`}
-                        style={{ translate: `${(seconds - VIDEO_SECONDS_MIN) / span * 100 - 50}%` }}
+                        style={{ transform: `translateX(${(seconds - VIDEO_SECONDS_MIN) / span * 100 - 50}%)` }}
                         onPointerDown={(event) => { if (event.button === 0) drag.current = { pointerId: event.pointerId, seconds, x: pointerX(event) }; }}
                         onFocus={(event) => { if (event.currentTarget.matches(":focus-visible")) setTipInteraction("keyboard"); }} onBlur={() => setTipInteraction(null)}
                         className="relative block size-2.5 cursor-pointer rounded-full outline-none before:absolute before:-inset-0.5 after:absolute after:inset-0 after:rounded-full after:bg-(--duration-handle) after:shadow-[0_0_0_2px_currentColor] hover:after:scale-120 focus:after:scale-120 hover:after:outline-5 focus:after:outline-5 after:outline-current/20" />
                 </TooltipTrigger>
-                <TooltipContent side="top" sideOffset={6} onEscapeKeyDown={() => setTipInteraction(null)} style={{ color: `light-dark(${theme.node.panel}, white)` }}
+                <TooltipContent side="top" sideOffset={6} onEscapeKeyDown={() => setTipInteraction(null)} style={{ color: colorMode === "dark" ? "#ffffff" : theme.node.panel }}
                     className="pointer-events-none z-[1300] rounded-md bg-[light-dark(rgb(0_0_0_/_85%),#424242)] px-2 py-1.5 text-sm leading-5 shadow-lg [&_svg]:bg-[light-dark(rgb(0_0_0_/_85%),#424242)] [&_svg]:fill-[light-dark(rgb(0_0_0_/_85%),#424242)]">{seconds}</TooltipContent>
             </Tooltip>
         </Slider.Root>

@@ -2,7 +2,7 @@ import { readRememberedUsername, setRememberedUsername } from "./lib/remembered-
 import { useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { consumeGatewayNotice, hasGatewaySession, loginGateway, restoreGateway } from "@infinite-canvas/workbench/services/tuhui";
-import "@infinite-canvas/workbench/styles/app.css";
+import "@infinite-canvas/workbench/styles/base.css";
 
 const APP_FONT_FAMILY = '"SF Pro Display","SF Pro Text","PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif';
 type GatewayLoginProps = {

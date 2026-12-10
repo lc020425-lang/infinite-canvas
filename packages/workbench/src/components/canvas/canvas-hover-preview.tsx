@@ -3,6 +3,7 @@ import { Image as ImageIcon, Video } from "lucide-react";
 import type { ReadonlyCanvasNode } from "@infinite-canvas/plugin-sdk";
 import { CanvasNodeType } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
+import { colorWithAlpha } from "@workbench/lib/color-alpha";
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
 import { hasNodeMedia } from "@workbench/lib/media-source";
 import { useImagePreview } from "@workbench/components/image-thumbnail";
@@ -24,7 +25,7 @@ export function CanvasHoverPreview({ node, size }: { node: ReadonlyCanvasNode | 
     return (
         <div
             className="pointer-events-none absolute inset-0 z-[80] flex items-center justify-center transition-opacity duration-200 ease-out"
-            style={{ background: `color-mix(in srgb, ${theme.canvas.background} 76%, transparent)`, opacity: media ? 1 : 0 }}
+            style={{ background: colorWithAlpha(theme.canvas.background, 0.76), opacity: media ? 1 : 0 }}
         >
             <div
                 className="flex flex-col overflow-hidden rounded-2xl border transition-transform duration-200 ease-out"

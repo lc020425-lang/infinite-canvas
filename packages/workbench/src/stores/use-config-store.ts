@@ -6,6 +6,7 @@ import { nanoid } from "nanoid";
 import { toast } from "sonner";
 
 import { createSettingsWriter } from "@workbench/utils/settings-writer";
+import { createSafeLocalStorage } from "@workbench/lib/safe-storage";
 import { channels } from "@workbench/services/channels/runtime";
 import { gatewayGroup, gatewayId, scopedStorageKey } from "@workbench/services/tuhui";
 import { defaultCallScriptId } from "@workbench/lib/model-utils";
@@ -197,14 +198,7 @@ export const useConfigStore = create<ConfigStore>()(persist(
     }),
     {
         name: CONFIG_STORE_KEY,
-        storage: createJSONStorage(() => {
-            const store = localStorage;
-            return {
-                getItem: () => store.getItem(scopedStorageKey(BASE_CONFIG_STORE_KEY)),
-                setItem: (_name: string, value: string) => store.setItem(scopedStorageKey(BASE_CONFIG_STORE_KEY), value),
-                removeItem: () => store.removeItem(scopedStorageKey(BASE_CONFIG_STORE_KEY)),
-            };
-        }),
+        storage: createJSONStorage(() => createSafeLocalStorage(() => scopedStorageKey(BASE_CONFIG_STORE_KEY))),
         version: 4,
         migrate: (persisted, version) => migratePersistedConfigState(persisted, version) as ConfigStore,
         partialize: (state) => ({ config: { ...state.config, channels: [], models: [], apiKey: "", baseUrl: "" } }),

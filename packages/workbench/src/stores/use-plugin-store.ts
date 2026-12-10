@@ -1,20 +1,14 @@
 import { create } from "zustand";
-import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import type { PluginPanel } from "@infinite-canvas/plugin-sdk";
 import type { RegisteredContribution, ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { PluginScope } from "@infinite-canvas/plugin-sdk/scope";
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import type { InstalledPlugin, PluginErrorCode, PluginRuntimeStatus } from "@infinite-canvas/shared/plugins";
+import { createSafeLocalStorage } from "@workbench/lib/safe-storage";
 import { scopedStorageKey } from "@workbench/services/tuhui";
 
-const scopedLocalStorage = (): StateStorage => {
-    const storage = localStorage;
-    return {
-        getItem: (name) => storage.getItem(scopedStorageKey(name)),
-        setItem: (name, value) => storage.setItem(scopedStorageKey(name), value),
-        removeItem: (name) => storage.removeItem(scopedStorageKey(name)),
-    };
-};
+const scopedLocalStorage = () => createSafeLocalStorage(scopedStorageKey);
 
 type OpenPluginPanel = {
     id: string;

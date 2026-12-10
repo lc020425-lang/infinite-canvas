@@ -1,11 +1,10 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+@import "./tokens.css";
 @import "../components/prompts/prompts.css";
 @import "../components/image-settings-panel.css";
 @import "../components/generation-workspace-controls.css";
-@import "@rc-component/image/assets/index.css";
-@import "../components/ui/image-preview-group.css";
 @import "../components/ui/list-pagination.css";
 @import "../pages/assets/asset-list.css";
 @import "../pages/assets/asset-editor.css";
@@ -23,10 +22,12 @@
     font-family: -apple-system, system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 }
 
-:root[data-workbench-palette] .workbench-list-empty {
-    --empty-shadow: light-dark(color-mix(in srgb, var(--card) 96%, black), color-mix(in srgb, var(--card) 92%, white));
-    --empty-stroke: light-dark(color-mix(in srgb, var(--card) 85%, black), color-mix(in srgb, var(--card) 82%, white));
-    --empty-face: light-dark(color-mix(in srgb, var(--card) 98%, black), color-mix(in srgb, var(--card) 96%, white));
+@supports (color: color-mix(in srgb, red 50%, blue)) {
+    :root[data-workbench-palette] .workbench-list-empty {
+        --empty-shadow: light-dark(color-mix(in srgb, var(--card) 96%, black), color-mix(in srgb, var(--card) 92%, white));
+        --empty-stroke: light-dark(color-mix(in srgb, var(--card) 85%, black), color-mix(in srgb, var(--card) 82%, white));
+        --empty-face: light-dark(color-mix(in srgb, var(--card) 98%, black), color-mix(in srgb, var(--card) 96%, white));
+    }
 }
 
 .workbench-dialog {
@@ -45,7 +46,7 @@
     top: calc(8px - var(--offset-top));
     left: 50%;
     right: auto;
-    translate: -50% 0;
+    transform: translate(-50%, 0);
     width: max-content;
     max-width: calc(100vw - 48px);
     padding: 9px 12px;
@@ -108,167 +109,6 @@
     [data-sonner-toaster] > .workbench-message[data-sonner-toast] {
         top: calc(8px - var(--mobile-offset-top));
         left: calc(50% - var(--mobile-offset-left));
-    }
-}
-
-@theme inline {
-    --color-background: var(--background);
-    --color-foreground: var(--foreground);
-    --color-border: var(--border);
-    --color-ring: var(--ring);
-    --radius-sm: calc(var(--radius) - 4px);
-    --radius-md: calc(var(--radius) - 2px);
-    --radius-lg: var(--radius);
-    --radius-xl: calc(var(--radius) + 4px);
-    --font-heading: var(--font-sans);
-    --font-sans: var(--font-sans);
-    --color-sidebar-ring: var(--sidebar-ring);
-    --color-sidebar-border: var(--sidebar-border);
-    --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-    --color-sidebar-accent: var(--sidebar-accent);
-    --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
-    --color-sidebar-primary: var(--sidebar-primary);
-    --color-sidebar-foreground: var(--sidebar-foreground);
-    --color-sidebar: var(--sidebar);
-    --color-chart-5: var(--chart-5);
-    --color-chart-4: var(--chart-4);
-    --color-chart-3: var(--chart-3);
-    --color-chart-2: var(--chart-2);
-    --color-chart-1: var(--chart-1);
-    --color-input: var(--input);
-    --color-destructive: var(--destructive);
-    --color-accent-foreground: var(--accent-foreground);
-    --color-accent: var(--accent);
-    --color-muted-foreground: var(--muted-foreground);
-    --color-muted: var(--muted);
-    --color-secondary-foreground: var(--secondary-foreground);
-    --color-secondary: var(--secondary);
-    --color-primary-foreground: var(--primary-foreground);
-    --color-primary: var(--primary);
-    --color-popover-foreground: var(--popover-foreground);
-    --color-popover: var(--popover);
-    --color-card-foreground: var(--card-foreground);
-    --color-card: var(--card);
-    --radius-2xl: calc(var(--radius) * 1.8);
-    --radius-3xl: calc(var(--radius) * 2.2);
-    --radius-4xl: calc(var(--radius) * 2.6);
-}
-
-:root {
-    --workbench-button-hover: #242424;
-    --workbench-button-focus: #3d3d3d;
-    --workbench-button-disabled-border: #d9d9d9;
-    --workbench-elevated-panel: #fff;
-    --workbench-elevated-text: rgb(0 0 0 / 88%);
-    --workbench-message-success: #52c41a;
-    --workbench-message-error: #ff4d4f;
-    --radius: 0.625rem;
-    --border: oklch(0.922 0 0);
-    --ring: oklch(0.708 0 0);
-    --background: oklch(1 0 0);
-    --foreground: oklch(0.145 0 0);
-    --card: oklch(1 0 0);
-    --card-foreground: oklch(0.145 0 0);
-    --popover: oklch(1 0 0);
-    --popover-foreground: oklch(0.145 0 0);
-    --primary: oklch(0.205 0 0);
-    --primary-foreground: oklch(0.985 0 0);
-    --secondary: oklch(0.97 0 0);
-    --secondary-foreground: oklch(0.205 0 0);
-    --muted: oklch(0.97 0 0);
-    --muted-foreground: oklch(0.556 0 0);
-    --accent: oklch(0.97 0 0);
-    --accent-foreground: oklch(0.205 0 0);
-    --destructive: oklch(0.577 0.245 27.325);
-    --input: oklch(0.922 0 0);
-    --chart-1: oklch(0.87 0 0);
-    --chart-2: oklch(0.556 0 0);
-    --chart-3: oklch(0.439 0 0);
-    --chart-4: oklch(0.371 0 0);
-    --chart-5: oklch(0.269 0 0);
-    --sidebar: oklch(0.985 0 0);
-    --sidebar-foreground: oklch(0.145 0 0);
-    --sidebar-primary: oklch(0.205 0 0);
-    --sidebar-primary-foreground: oklch(0.985 0 0);
-    --sidebar-accent: oklch(0.97 0 0);
-    --sidebar-accent-foreground: oklch(0.205 0 0);
-    --sidebar-border: oklch(0.922 0 0);
-    --sidebar-ring: oklch(0.708 0 0);
-}
-
-.dark {
-    --workbench-button-hover: #e8e8e8;
-    --workbench-button-focus: #595959;
-    --workbench-button-disabled-border: #424242;
-    --workbench-elevated-panel: #1c1917;
-    --workbench-elevated-text: rgb(255 255 255 / 85%);
-    --workbench-message-success: #49aa19;
-    --workbench-message-error: #dc4446;
-    --background: oklch(0.145 0 0);
-    --foreground: oklch(0.985 0 0);
-    --border: oklch(1 0 0 / 10%);
-    --ring: oklch(0.556 0 0);
-    --card: oklch(0.205 0 0);
-    --card-foreground: oklch(0.985 0 0);
-    --popover: oklch(0.205 0 0);
-    --popover-foreground: oklch(0.985 0 0);
-    --primary: oklch(0.922 0 0);
-    --primary-foreground: oklch(0.205 0 0);
-    --secondary: oklch(0.269 0 0);
-    --secondary-foreground: oklch(0.985 0 0);
-    --muted: oklch(0.269 0 0);
-    --muted-foreground: oklch(0.708 0 0);
-    --accent: oklch(0.269 0 0);
-    --accent-foreground: oklch(0.985 0 0);
-    --destructive: oklch(0.704 0.191 22.216);
-    --input: oklch(1 0 0 / 15%);
-    --chart-1: oklch(0.87 0 0);
-    --chart-2: oklch(0.556 0 0);
-    --chart-3: oklch(0.439 0 0);
-    --chart-4: oklch(0.371 0 0);
-    --chart-5: oklch(0.269 0 0);
-    --sidebar: oklch(0.205 0 0);
-    --sidebar-foreground: oklch(0.985 0 0);
-    --sidebar-primary: oklch(0.488 0.243 264.376);
-    --sidebar-primary-foreground: oklch(0.985 0 0);
-    --sidebar-accent: oklch(0.269 0 0);
-    --sidebar-accent-foreground: oklch(0.985 0 0);
-    --sidebar-border: oklch(1 0 0 / 10%);
-    --sidebar-ring: oklch(0.556 0 0);
-}
-
-:root[data-workbench-palette] {
-    --workbench-button-hover: color-mix(in srgb, var(--primary) 88%, var(--workbench-elevated-panel));
-    --workbench-button-focus: color-mix(in srgb, var(--primary) 60%, var(--workbench-elevated-panel));
-    --workbench-button-disabled-border: var(--border);
-}
-
-@layer base {
-    * {
-        @apply border-border outline-ring/50;
-    }
-    html,
-    body {
-        height: 100%;
-        overflow: hidden;
-    }
-    body {
-        @apply bg-background text-foreground;
-    }
-    #root {
-        color: var(--workbench-elevated-text);
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
-        font-size: 14px;
-        line-height: 1.57143;
-    }
-    textarea {
-        resize: none;
-    }
-    textarea::-webkit-resizer {
-        display: none;
-    }
-    html {
-        @apply font-sans;
     }
 }
 
@@ -462,11 +302,29 @@
     overflow: hidden;
     border: 0;
     border-radius: 0.4rem;
+    background: rgba(0, 0, 0, 0.05);
+    background: color-mix(in srgb, currentColor 5%, transparent);
+}
+
+.dark .agent-streamdown [data-streamdown="code-block"] {
+    background: rgba(255, 255, 255, 0.06);
     background: color-mix(in srgb, currentColor 5%, transparent);
 }
 
 .agent-streamdown [data-streamdown="code-block-header"] {
     display: none;
+}
+
+.agent-streamdown [data-streamdown="code-block-actions"] {
+    gap: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0.3rem;
+    background: transparent;
+    box-shadow: none;
+    opacity: 0.58;
+    transition: opacity 150ms ease;
 }
 
 .agent-streamdown [data-streamdown="code-block"] > div:has(> [data-streamdown="code-block-actions"]) {
@@ -493,21 +351,19 @@
     display: block;
 }
 
-.agent-streamdown [data-streamdown="code-block-actions"] {
-    gap: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
-    border-radius: 0.3rem;
-    background: transparent;
-    box-shadow: none;
-    opacity: 0;
-    transition: opacity 150ms ease;
-}
-
 .agent-streamdown [data-streamdown="code-block"]:hover [data-streamdown="code-block-actions"],
 .agent-streamdown [data-streamdown="code-block-actions"]:focus-within {
     opacity: 0.58;
+}
+
+@media (hover: hover) {
+    .agent-streamdown [data-streamdown="code-block"] > div:has(> [data-streamdown="code-block-actions"]) [data-streamdown="code-block-actions"] {
+        opacity: 0;
+    }
+    .agent-streamdown [data-streamdown="code-block"]:hover [data-streamdown="code-block-actions"],
+    .agent-streamdown [data-streamdown="code-block-actions"]:focus-within {
+        opacity: 0.58;
+    }
 }
 
 .agent-streamdown [data-streamdown="code-block-actions"] button {
@@ -516,6 +372,12 @@
 }
 
 .agent-streamdown [data-streamdown="code-block-actions"] button:hover {
+    background: rgba(0, 0, 0, 0.08);
+    background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.dark .agent-streamdown [data-streamdown="code-block-actions"] button:hover {
+    background: rgba(255, 255, 255, 0.1);
     background: color-mix(in srgb, currentColor 8%, transparent);
 }
 
@@ -523,19 +385,32 @@
     padding: 0.12rem 0.35rem;
     border: 0;
     border-radius: 0.3rem;
+    background: rgba(0, 0, 0, 0.07);
     background: color-mix(in srgb, currentColor 7%, transparent);
     font-size: 0.88em;
 }
 
+.dark .agent-streamdown [data-streamdown="inline-code"] {
+    background: rgba(255, 255, 255, 0.09);
+    background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
 .agent-streamdown [data-streamdown="link"] {
     color: inherit;
+    text-decoration-color: rgba(0, 0, 0, 0.35);
     text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
     text-underline-offset: 0.2em;
+}
+
+.dark .agent-streamdown [data-streamdown="link"] {
+    text-decoration-color: rgba(255, 255, 255, 0.35);
+    text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
 }
 
 [data-streamdown="link-safety-modal"] {
     padding: 1rem;
     background: rgb(28 25 23 / 24%);
+    -webkit-backdrop-filter: blur(8px);
     backdrop-filter: blur(8px);
 }
 
@@ -543,9 +418,15 @@
     max-width: 24rem;
     gap: 1rem;
     padding: 1.25rem;
+    border-color: rgba(0, 0, 0, 0.12);
     border-color: color-mix(in srgb, currentColor 12%, transparent);
     border-radius: 1rem;
     box-shadow: 0 20px 60px rgb(28 25 23 / 18%);
+}
+
+.dark [data-streamdown="link-safety-modal"] > div {
+    border-color: rgba(255, 255, 255, 0.14);
+    border-color: color-mix(in srgb, currentColor 12%, transparent);
 }
 
 [data-streamdown="link-safety-modal"] > div > button {
@@ -566,11 +447,20 @@
 [data-streamdown="link-safety-modal"] > div > div:nth-of-type(2) {
     max-height: 7rem;
     padding: 0.75rem;
+    border: 1px solid rgba(0, 0, 0, 0.09);
     border: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+    background: rgba(0, 0, 0, 0.04);
     background: color-mix(in srgb, currentColor 4%, transparent);
     font-size: 0.7rem;
     line-height: 1.15rem;
     overflow-wrap: anywhere;
+}
+
+.dark [data-streamdown="link-safety-modal"] > div > div:nth-of-type(2) {
+    border-color: rgba(255, 255, 255, 0.11);
+    border-color: color-mix(in srgb, currentColor 9%, transparent);
+    background: rgba(255, 255, 255, 0.05);
+    background: color-mix(in srgb, currentColor 4%, transparent);
 }
 
 [data-streamdown="link-safety-modal"] > div > div:last-child {

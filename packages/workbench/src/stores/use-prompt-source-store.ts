@@ -1,8 +1,9 @@
 import { create, type StateCreator } from "zustand";
-import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import { StorageError } from "@infinite-canvas/shared/storage-data";
 
 import { DEFAULT_PROMPT_SOURCES, createPromptSource, isHttpUrl, type PromptSource } from "@workbench/services/api/prompt-source-presets";
+import { createSafeLocalStorage } from "@workbench/lib/safe-storage";
 import { scopedStorageKey } from "@workbench/services/tuhui";
 
 export type PromptSourceSchedule = {
@@ -31,14 +32,7 @@ type PromptSourceStore = {
 };
 
 type PromptSourceConfig = Pick<PromptSourceStore, "sources" | "schedule">;
-const scopedLocalStorage = (): StateStorage => {
-    const storage = localStorage;
-    return {
-        getItem: (name) => storage.getItem(scopedStorageKey(name)),
-        setItem: (name, value) => storage.setItem(scopedStorageKey(name), value),
-        removeItem: (name) => storage.removeItem(scopedStorageKey(name)),
-    };
-};
+const scopedLocalStorage = () => createSafeLocalStorage(scopedStorageKey);
 const preferences = createJSONStorage<PromptSourceConfig>(scopedLocalStorage);
 
 function normalizeSources(sources: PromptSource[]) {

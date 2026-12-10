@@ -6,9 +6,10 @@ import { Check, CircleX, CodeXml, Download, Pencil, Plus, RotateCcw, Search, Tra
 import { saveAs } from "file-saver";
 import { nanoid } from "nanoid";
 import { Dialog, DropdownMenu } from "radix-ui";
-import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
+import { Suspense, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
+import { lazyWithRetry } from "@workbench/lib/chunk-reload";
 import { defaultCallScriptId } from "@workbench/lib/model-utils";
 import { builtinCallScripts } from "@infinite-canvas/model-runtime/call-scripts/builtin";
 import { createCallScriptSource } from "@infinite-canvas/model-runtime/call-scripts/template";
@@ -24,7 +25,7 @@ import { ListEmpty } from "@workbench/components/ui/list-empty";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import styles from "./app-config-modal.module.css";
 
-const LazyModelScriptEditor = lazy(() => import("./model-script-editor").then((mod) => ({ default: mod.ModelScriptEditor })));
+const LazyModelScriptEditor = lazyWithRetry(() => import("./model-script-editor").then((mod) => ({ default: mod.ModelScriptEditor })));
 
 export function ModelCallSelectModal({ model, trigger, onSelect, onClose }: { model: ChannelModel; trigger: HTMLButtonElement; onSelect: (model: ChannelModel) => void; onClose: () => void }) {
     const saved = useCallScriptStore((state) => state.scripts);

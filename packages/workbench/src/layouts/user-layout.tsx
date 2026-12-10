@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useMatch } from "react-router-dom";
 import { Puzzle } from "lucide-react";
@@ -14,6 +14,7 @@ import { StorageNotice } from "@workbench/components/layout/storage-notice";
 import { UserStatusActions } from "@workbench/components/layout/user-status-actions";
 import { PluginBoundary } from "@workbench/components/plugins/plugin-contributions";
 import { NavigationCatalogContext, NavigationContext } from "@workbench/constant/navigation-tools";
+import { lazyWithRetry } from "@workbench/lib/chunk-reload";
 import { getPluginContributions } from "@workbench/lib/plugins/runtime";
 import { createLayoutViewScope, getSelectedLayout } from "@workbench/lib/plugins/layout";
 import { resolveNavigation } from "@workbench/lib/plugins/navigation";
@@ -24,8 +25,8 @@ import { useConfigStore } from "@workbench/stores/use-config-store";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { usePluginViewScope } from "@workbench/hooks/use-plugin-view-scope";
 
-const LazyAgentPanel = lazy(() => import("@workbench/components/agent/agent-panel").then((mod) => ({ default: mod.AgentPanel })));
-const LazyAppConfigModal = lazy(() => import("@workbench/components/layout/app-config-modal").then((mod) => ({ default: mod.AppConfigModal })));
+const LazyAgentPanel = lazyWithRetry(() => import("@workbench/components/agent/agent-panel").then((mod) => ({ default: mod.AgentPanel })));
+const LazyAppConfigModal = lazyWithRetry(() => import("@workbench/components/layout/app-config-modal").then((mod) => ({ default: mod.AppConfigModal })));
 
 function AppConfigModalHost({ noticeOpen }: { noticeOpen: boolean }) {
     const isConfigOpen = useConfigStore((state) => state.isConfigOpen);

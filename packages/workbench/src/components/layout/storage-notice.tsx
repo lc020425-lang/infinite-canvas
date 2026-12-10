@@ -7,6 +7,7 @@ import { getStorageError, subscribeStorageError } from "@workbench/services/stor
 import { channelWrites } from "@workbench/stores/use-config-store";
 import { workspaceConfigWrites } from "@workbench/stores/use-workspace-config-store";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
+import { useAgentChatStore } from "@workbench/stores/use-agent-chat-store";
 import { useCanvasProjectActions } from "@workbench/hooks/use-canvas-project-actions";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import "./storage-notice.css";
@@ -36,6 +37,7 @@ export function StorageNotice({ children }: { children: (open: boolean) => React
             if (document.visibilityState !== "hidden") return;
             void flushSettings();
             void useCanvasStore.getState().flush().catch(() => undefined);
+            void useAgentChatStore.getState().flush().catch(() => undefined);
         };
         window.addEventListener("beforeunload", beforeUnload);
         document.addEventListener("visibilitychange", flush);
@@ -46,12 +48,33 @@ export function StorageNotice({ children }: { children: (open: boolean) => React
     const deletion = projectId ? deletions[projectId] : undefined;
     const deletionIssue = deletion === "error";
     const projectIssue = !deletion && status === "error";
-    const noticeKey = deletion ? deletionIssue ? `${projectId}:delete:error` : "" : projectIssue ? `${projectId}:${status}` : loadError || error?.code || "";
+    const isQuotaExceeded = error?.code === "STORAGE_QUOTA_EXCEEDED";
+    const noticeKey = deletion
+        ? deletionIssue
+            ? `${projectId}:delete:error`
+            : ""
+        : projectIssue
+          ? `${projectId}:${status}:${error?.code ?? ""}`
+          : loadError || error?.code || "";
     const open = Boolean(noticeKey) && dismissedNotice !== noticeKey;
     const { scope, copyProject, deleteProjects, creating } = useCanvasProjectActions(`storage-notice:${projectId ?? ""}:${noticeKey}:${open}`);
     useEffect(() => setDismissedNotice(""), [noticeKey]);
-    const title = deletionIssue ? "画布尚未删除完成" : projectIssue ? "画布尚未保存" : "暂时无法读取或保存";
-    const message = deletionIssue ? "画布尚未删除完成，请确认保存位置可用后重试删除。" : projectIssue ? "画布尚未保存，请确认保存位置可用后重试。" : loadError || error?.message;
+    const title = deletionIssue
+        ? "画布尚未删除完成"
+        : projectIssue
+          ? isQuotaExceeded
+              ? "本地存储空间不足，画布尚未保存"
+              : "画布尚未保存"
+          : isQuotaExceeded
+            ? "本地存储空间不足"
+            : "暂时无法读取或保存";
+    const message = deletionIssue
+        ? "画布尚未删除完成，请确认保存位置可用后重试删除。"
+        : projectIssue
+          ? isQuotaExceeded
+              ? error!.message
+              : "画布尚未保存，请确认保存位置可用后重试。"
+          : loadError || error?.message;
     return <>
         {children(open || ownsFocus)}
         <Dialog.Root open={open} onOpenChange={(next) => { if (!next) setDismissedNotice(noticeKey); }}>

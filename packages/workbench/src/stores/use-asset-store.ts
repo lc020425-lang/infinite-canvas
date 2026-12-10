@@ -5,8 +5,8 @@ import { nanoid } from "nanoid";
 import { serializeAsset } from "@workbench/lib/asset-utils";
 import { appStateStorage } from "@workbench/services/storage/persist";
 import { storage } from "@workbench/services/storage/runtime";
-import { reportStorageError } from "@workbench/services/storage/status";
-import { StorageError } from "@infinite-canvas/shared/storage-data";
+import { clearStorageError, reportStorageError } from "@workbench/services/storage/status";
+import { StorageError, toStorageError } from "@infinite-canvas/shared/storage-data";
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import { assetLibraryKey, assetLibrarySchema, defaultAssetFolderId, type AssetLibraryEdits, type StoredAsset, type StoredAssetFolder } from "@infinite-canvas/shared/sync-records";
 import { previewUrlFor } from "@workbench/services/image-storage";
@@ -45,8 +45,8 @@ type PendingAssetWrite =
 
 const ASSET_WRITE_DEBOUNCE_MS = 250;
 
-let lastLocalAssets: Asset[] = [];
-let lastLocalFolders: AssetFolder[] = [];
+let lastQueuedAssets: Asset[] = [];
+let lastQueuedFolders: AssetFolder[] = [];
 let fullReplacement: { assets: Asset[]; folders: AssetFolder[] } | undefined;
 let reloadSyncAssets = false;
 const pendingWrites: PendingAssetWrite[] = [];
@@ -228,12 +228,14 @@ function savePendingAssetWrites() {
     void saved.then(
         () => {
             if (assetWrite === saved) assetWrite = undefined;
+            clearStorageError("STORAGE_QUOTA_EXCEEDED");
             if (!pendingWrites.length && assetWriteTimer === undefined) settleScheduledWaiters();
         },
         (error) => {
             if (assetWrite === saved) assetWrite = undefined;
-            reportStorageError(error);
-            settleScheduledWaiters(error);
+            const storageError = toStorageError(error);
+            reportStorageError(storageError);
+            settleScheduledWaiters(storageError);
         },
     );
     return saved;
@@ -290,7 +292,7 @@ export async function readAssetsForSync() {
     await flushAssetWrites();
     const stored = await readStoredAssets();
     if (useAssetStore.getState().assets !== current) throw new PluginError("PLUGIN_CONFLICT");
-    lastLocalAssets = stored;
+    lastQueuedAssets = stored;
     reloadSyncAssets = false;
     useAssetStore.setState({ assets: stored });
     return stored;
@@ -306,7 +308,7 @@ async function saveSyncedAssets(assets: Asset[]) {
         reloadSyncAssets = true;
         await storage.state.setItem(assetLibraryKey, value);
         if (useAssetStore.getState().assets !== previous) throw new PluginError("PLUGIN_CONFLICT");
-        lastLocalAssets = assets;
+        lastQueuedAssets = assets;
         reloadSyncAssets = false;
         useAssetStore.setState({ assets });
     });
@@ -398,14 +400,14 @@ export const useAssetStore = create<AssetStore>()(
                         enqueuePendingWrite({ kind: "full", key, value });
                         immediate = true;
                     } else {
-                        const before = new Map(lastLocalAssets.map((item) => [item.id, item]));
+                        const before = new Map(lastQueuedAssets.map((item) => [item.id, item]));
                         const put = assets.filter((item) => {
                             const changed = before.get(item.id) !== item;
                             before.delete(item.id);
                             return changed;
                         }).map(serializeAsset);
                         const remove = [...before.keys()];
-                        const beforeFolders = new Map(lastLocalFolders.map((item) => [item.id, item]));
+                        const beforeFolders = new Map(lastQueuedFolders.map((item) => [item.id, item]));
                         const folderPut = folders.filter((item) => {
                             const changed = beforeFolders.get(item.id) !== item;
                             beforeFolders.delete(item.id);
@@ -420,8 +422,8 @@ export const useAssetStore = create<AssetStore>()(
                             enqueuePendingWrite({ kind: "edits", edits });
                         }
                     }
-                    lastLocalAssets = assets;
-                    lastLocalFolders = folders;
+                    lastQueuedAssets = assets;
+                    lastQueuedFolders = folders;
                     if (!pendingWrites.length) return;
                     if (immediate) return savePendingAssetWrites();
                     scheduleAssetWrites();
@@ -435,14 +437,15 @@ export const useAssetStore = create<AssetStore>()(
                     folders: (persisted as Partial<Pick<AssetStore, "folders">>)?.folders ?? [],
                     hydrated: true, loadError: "",
                 };
-                lastLocalAssets = state.assets;
-                lastLocalFolders = state.folders;
+                lastQueuedAssets = state.assets;
+                lastQueuedFolders = state.folders;
                 return state;
             },
             onRehydrateStorage: () => (_, error) => {
                 if (!error) return;
-                reportStorageError(error);
-                useAssetStore.setState({ hydrated: false, loadError: new StorageError("STORAGE_UNAVAILABLE").message });
+                const storageError = toStorageError(error);
+                reportStorageError(storageError);
+                useAssetStore.setState({ hydrated: false, loadError: storageError.message });
             },
         },
     ),

@@ -1,3 +1,5 @@
+import "@rc-component/image/assets/index.css";
+import "./image-preview-group.css";
 import Image from "@rc-component/image";
 import { useState } from "react";
 import { ArrowLeftRight, ArrowUpDown, ChevronLeft, ChevronRight, RotateCcw, RotateCw, X, ZoomIn, ZoomOut } from "lucide-react";

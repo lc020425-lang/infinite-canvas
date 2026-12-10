@@ -24,7 +24,50 @@ function encodeBase64(bytes: Uint8Array) {
     return btoa(binary);
 }
 
+function concatUint8Arrays(chunks: Uint8Array[], total: number): ArrayBuffer {
+    const output = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        output.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return output.buffer;
+}
+
+async function gunzipWithFflate(bytes: Uint8Array, maxBytes: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+    const { Gunzip } = await import("fflate");
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let overflowError: PluginError | null = null;
+    const gunzip = new Gunzip((chunk) => {
+        if (overflowError) return;
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+            overflowError = new PluginError("PLUGIN_PACKAGE_TOO_LARGE");
+            return;
+        }
+        chunks.push(chunk);
+    });
+    const step = 64 * 1024;
+    if (bytes.byteLength === 0) {
+        gunzip.push(bytes, true);
+    } else {
+        for (let offset = 0; offset < bytes.byteLength; offset += step) {
+            signal?.throwIfAborted();
+            const end = Math.min(offset + step, bytes.byteLength);
+            gunzip.push(bytes.subarray(offset, end), end >= bytes.byteLength);
+            if (overflowError) throw overflowError;
+        }
+    }
+    if (overflowError) throw overflowError;
+    return concatUint8Arrays(chunks, total);
+}
+
 async function gunzipBounded(bytes: Uint8Array, maxBytes: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (typeof DecompressionStream === "undefined") {
+        return gunzipWithFflate(bytes, maxBytes, signal);
+    }
     const stream = new Blob([new Uint8Array(bytes)]).stream().pipeThrough(new DecompressionStream("gzip"));
     const reader = stream.getReader();
     const chunks: Uint8Array[] = [];
@@ -44,13 +87,7 @@ async function gunzipBounded(bytes: Uint8Array, maxBytes: number, signal?: Abort
     } finally {
         reader.releaseLock();
     }
-    const output = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-        output.set(chunk, offset);
-        offset += chunk.byteLength;
-    }
-    return output.buffer;
+    return concatUint8Arrays(chunks, total);
 }
 
 function sourceKey(record: BrowserPlugin) {

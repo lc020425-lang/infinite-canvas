@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type SVGProps } from "react";
 import { createRoot } from "react-dom/client";
 import { clearGatewaySession, consumeGatewayNotice, gatewayMember, logoutGateway, restoreGateway, type GatewayMember } from "@infinite-canvas/workbench/services/tuhui";
-import "@infinite-canvas/workbench/styles/app.css";
+import "@infinite-canvas/workbench/styles/base.css";
 
 import { AdminLogin } from "./AdminLogin";
 import { ChannelsView } from "./ChannelsView";

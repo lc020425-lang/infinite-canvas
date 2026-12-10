@@ -11,6 +11,8 @@ export function isServiceWorkerUnavailable() {
     return typeof navigator !== "undefined" && !navigator.serviceWorker;
 }
 
+const WORKER_READY_TIMEOUT_MS = 5_000;
+
 function workerReady(base: URL, signal: AbortSignal) {
     if (!navigator.serviceWorker) {
         console.error(`[plugins] ${SERVICE_WORKER_UNAVAILABLE_HINT}`);
@@ -19,29 +21,58 @@ function workerReady(base: URL, signal: AbortSignal) {
     const workers = navigator.serviceWorker;
     const script = new URL("plugin-files-sw.js", base).href;
     registration ??= (async () => {
-        const current = await workers.getRegistration(location.href);
-        if ([workers.controller, current?.active, current?.waiting, current?.installing].some(worker => worker && worker.scriptURL !== script)) throw new PluginError("PLUGIN_LOAD_FAILED");
-        const owned = await workers.register(script, { scope: base.href });
-        const worker = owned.installing ?? owned.waiting ?? owned.active;
-        if (!worker || worker.scriptURL !== script) throw new PluginError("PLUGIN_LOAD_FAILED");
-        await new Promise<void>((resolve, reject) => {
-            const check = () => {
-                if (!workers.controller && worker.state !== "redundant") return;
-                worker.removeEventListener("statechange", check);
-                workers.removeEventListener("controllerchange", check);
-                if (workers.controller?.scriptURL === script) resolve();
-                else reject(new PluginError("PLUGIN_LOAD_FAILED"));
-            };
-            worker.addEventListener("statechange", check);
-            workers.addEventListener("controllerchange", check);
-            check();
-        });
+        try {
+            const current = await workers.getRegistration(location.href);
+            if ([workers.controller, current?.active, current?.waiting, current?.installing].some(worker => worker && worker.scriptURL !== script)) throw new PluginError("PLUGIN_LOAD_FAILED");
+            const owned = await workers.register(script, { scope: base.href });
+            const worker = owned.installing ?? owned.waiting ?? owned.active;
+            if (!worker || worker.scriptURL !== script) throw new PluginError("PLUGIN_LOAD_FAILED");
+            await new Promise<void>((resolve, reject) => {
+                const cleanup = () => {
+                    clearTimeout(timer);
+                    worker.removeEventListener("statechange", check);
+                    workers.removeEventListener("controllerchange", check);
+                };
+                const check = () => {
+                    if (!workers.controller && worker.state !== "redundant") return;
+                    cleanup();
+                    if (workers.controller?.scriptURL === script) resolve();
+                    else reject(new PluginError("PLUGIN_LOAD_FAILED"));
+                };
+                const timer = setTimeout(() => {
+                    cleanup();
+                    reject(new PluginError("PLUGIN_LOAD_FAILED", { cause: new Error("Service Worker registration timed out") }));
+                }, WORKER_READY_TIMEOUT_MS);
+                worker.addEventListener("statechange", check);
+                workers.addEventListener("controllerchange", check);
+                check();
+            });
+        } catch (error) {
+            throw error instanceof PluginError ? error : new PluginError("PLUGIN_LOAD_FAILED", { cause: error });
+        }
     })().catch(error => { registration = undefined; throw error; });
     return new Promise<void>((resolve, reject) => {
-        const abort = () => reject(signal.reason);
+        let settled = false;
+        const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            signal.removeEventListener("abort", abort);
+            fn();
+        };
+        const abort = () => finish(() => reject(signal.reason));
         signal.throwIfAborted();
         signal.addEventListener("abort", abort, { once: true });
-        registration!.then(() => { if (workers.controller?.scriptURL === script) resolve(); else reject(new PluginError("PLUGIN_LOAD_FAILED")); }, reject).finally(() => signal.removeEventListener("abort", abort));
+        const timer = setTimeout(() => {
+            finish(() => reject(new PluginError("PLUGIN_LOAD_FAILED", { cause: new Error("Service Worker ready timed out") })));
+        }, WORKER_READY_TIMEOUT_MS);
+        registration!.then(
+            () => finish(() => {
+                if (workers.controller?.scriptURL === script) resolve();
+                else reject(new PluginError("PLUGIN_LOAD_FAILED"));
+            }),
+            (error) => finish(() => reject(error)),
+        );
     });
 }
 
