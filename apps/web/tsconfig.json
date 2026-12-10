@@ -1,10 +1,11 @@
 {
   "compilerOptions": {
-    "target": "ES2018",
+    "target": "ES2020",
     "lib": [
-      "dom",
-      "dom.iterable",
-      "esnext"
+      "DOM",
+      "DOM.Iterable",
+      "ES2021",
+      "ES2022.Error"
     ],
     "allowJs": true,
     "skipLibCheck": true,
@@ -32,6 +33,7 @@
   },
   "include": [
     "vite.config.ts",
+    "src/**/*.d.ts",
     "src/**/*.ts",
     "src/**/*.tsx"
   ],

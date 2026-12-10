@@ -1,0 +1,48 @@
+name: infinite-canvas
+
+services:
+  gateway:
+    container_name: infinite-canvas-gateway
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
+    ports:
+      - "127.0.0.1:3005:3000"
+    env_file:
+      - .env
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=512"
+    volumes:
+      - infinite_canvas_data:/data
+    read_only: true
+    tmpfs:
+      - "/tmp:size=64m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 2
+    pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/tuhui/api/health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  infinite_canvas_data:

@@ -15,3 +15,11 @@ apps/web/out
 *.log
 .env*
 !.env.example
+**/.env*
+!**/.env.example
+**/*.bak
+**/*.bak.*
+*state.json*
+*logs.json*
+*.py
+data/
