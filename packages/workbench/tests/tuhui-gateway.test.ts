@@ -760,3 +760,31 @@ test("defaultConfig.canvasImageCount 默认为 1 且 v3 持久化配置迁移为
         Object.defineProperty(globalThis, "sessionStorage", { value: originalSessionStorage, configurable: true, writable: true });
     }
 });
+
+test("浏览器存储与启动入口动态解析成员库名，避免登录前冻结游客库导致视频连接校验分裂", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const workbenchSrc = path.resolve(import.meta.dirname, "../src");
+    const storageConsumers = [
+        "services/storage/browser.ts",
+        "services/storage/browser-plugin-video-tasks.ts",
+        "services/storage/browser-references.ts",
+        "services/storage/http.ts",
+        "services/workspace-config/browser.ts",
+        "services/storage-inspection/browser.ts",
+        "services/api/prompts.ts",
+    ];
+    for (const rel of storageConsumers) {
+        const source = fs.readFileSync(path.join(workbenchSrc, rel), "utf8");
+        assert.doesNotMatch(
+            source,
+            /\b(appDatabase|pluginDataDatabase|pluginFilesDatabase)\b/,
+            `${rel} must resolve IndexedDB names dynamically via get*Database()`,
+        );
+    }
+
+    const webMain = fs.readFileSync(path.resolve(import.meta.dirname, "../../../apps/web/src/main.tsx"), "utf8");
+    const requireIdx = webMain.indexOf("requireGatewayMember()");
+    const startupImportIdx = webMain.indexOf("@infinite-canvas/workbench/startup/browser");
+    assert.ok(requireIdx > 0 && startupImportIdx > requireIdx, "apps/web/src/main.tsx must only import startup/browser after requireGatewayMember()");
+});

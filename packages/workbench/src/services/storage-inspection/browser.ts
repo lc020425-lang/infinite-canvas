@@ -1,4 +1,4 @@
-import { appDatabase, openDatabase, pluginDataDatabase, pluginFilesDatabase } from "@workbench/utils/indexed-db";
+import { getAppDatabase, getPluginDataDatabase, getPluginFilesDatabase, openDatabase } from "@workbench/utils/indexed-db";
 import localforage from "localforage";
 import { collectStringValues } from "@infinite-canvas/shared/resource-references";
 import { StorageError } from "@infinite-canvas/shared/storage-data";
@@ -10,10 +10,13 @@ import { browserResourceReferences } from "../storage/browser-references";
 const unreferencedStores = ["images", "previews", "media", "promptCache"];
 
 export function createBrowserStorageInspection(): StorageInspectionAdapter {
+    const appDb = getAppDatabase();
+    const pluginDataDb = getPluginDataDatabase();
+    const pluginFilesDb = getPluginFilesDatabase();
     return {
         async usage() {
             const [application, plugins, pluginFiles, estimate] = await Promise.all([
-                readDatabaseUsage(appDatabase), readDatabaseUsage(pluginDataDatabase), readDatabaseUsage(pluginFilesDatabase), navigator.storage?.estimate?.().catch(() => null),
+                readDatabaseUsage(appDb), readDatabaseUsage(pluginDataDb), readDatabaseUsage(pluginFilesDb), navigator.storage?.estimate?.().catch(() => null),
             ]);
             const categories: StorageCategoryUsage[] = [];
             for (const [contents, pluginData] of [[application, false], [plugins, true], [pluginFiles, true]] as const) {
@@ -37,7 +40,7 @@ export function createBrowserStorageInspection(): StorageInspectionAdapter {
         async entries(category) {
             const store = stores[category];
             if (!store) throw new StorageError("STORAGE_INVALID");
-            const database = await openDatabase(appDatabase);
+            const database = await openDatabase(appDb);
             if (!database) return [];
             try {
                 return database.objectStoreNames.contains(store) ? await scanStore(database.transaction(store, "readonly").objectStore(store)) : [];
@@ -49,23 +52,23 @@ export function createBrowserStorageInspection(): StorageInspectionAdapter {
         async read(category, key) {
             const store = stores[category];
             if (!store) throw new StorageError("STORAGE_INVALID");
-            const value = await open(appDatabase, store).getItem<unknown>(key);
+            const value = await open(appDb, store).getItem<unknown>(key);
             if (value === null) throw new StorageError("STORAGE_UNAVAILABLE");
             return category === "state" && typeof value === "string" ? JSON.parse(value) : value;
         },
-        preview: (key) => open(appDatabase, stores.previews).getItem<Blob>(key),
+        preview: (key) => open(appDb, stores.previews).getItem<Blob>(key),
         async cleanup() {
             const used = new Set<string>();
             for (const id of Object.keys(stores).filter((id) => !unreferencedStores.includes(id))) {
-                await open(appDatabase, stores[id]).iterate<unknown, void>((value) => { collectStringValues(id === "state" && typeof value === "string" ? JSON.parse(value) : value, used); });
+                await open(appDb, stores[id]).iterate<unknown, void>((value) => { collectStringValues(id === "state" && typeof value === "string" ? JSON.parse(value) : value, used); });
             }
-            for (const name of await storeNames(pluginDataDatabase)) {
-                await open(pluginDataDatabase, name).iterate<unknown, void>((value) => { collectStringValues(value, used); });
+            for (const name of await storeNames(pluginDataDb)) {
+                await open(pluginDataDb, name).iterate<unknown, void>((value) => { collectStringValues(value, used); });
             }
-            for (const task of await readTasks()) collectStringValues(task, used);
+            for (const task of await readTasks(appDb)) collectStringValues(task, used);
             const result = { files: 0, bytes: 0 };
             async function sweep(database: string, name: string, pairedPreviews = false) {
-                const store = open(database, name), previews = open(appDatabase, stores.previews);
+                const store = open(database, name), previews = open(appDb, stores.previews);
                 for (const key of await store.keys()) {
                     if (used.has(key)) continue;
                     result.bytes += (await store.getItem<Blob>(key))?.size ?? 0;
@@ -76,9 +79,9 @@ export function createBrowserStorageInspection(): StorageInspectionAdapter {
                     await previews.removeItem(key);
                 }
             }
-            await sweep(appDatabase, stores.images, true);
-            await sweep(appDatabase, stores.media);
-            for (const name of await storeNames(pluginFilesDatabase)) await sweep(pluginFilesDatabase, name);
+            await sweep(appDb, stores.images, true);
+            await sweep(appDb, stores.media);
+            for (const name of await storeNames(pluginFilesDb)) await sweep(pluginFilesDb, name);
             return result;
         },
     };
@@ -95,8 +98,8 @@ async function storeNames(name: string) {
     finally { database.close(); }
 }
 
-async function readTasks() {
-    const database = await openDatabase(appDatabase);
+async function readTasks(appDb = getAppDatabase()) {
+    const database = await openDatabase(appDb);
     if (!database || !database.objectStoreNames.contains(pluginVideoTaskStore)) return [];
     try {
         return await new Promise<unknown[]>((resolve, reject) => {

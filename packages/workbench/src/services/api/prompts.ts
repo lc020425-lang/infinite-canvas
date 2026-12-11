@@ -1,4 +1,4 @@
-import { appDatabase } from "@workbench/utils/indexed-db";
+import { getAppDatabase } from "@workbench/utils/indexed-db";
 import localforage from "localforage";
 
 import { runPromptSource, type RawPrompt } from "./prompt-source-runtime";
@@ -48,7 +48,14 @@ type SourceCache = PromptSourceStatus & {
 
 const cacheTtlMs = 1000 * 60 * 60;
 const refreshFailure = "提示词来源更新失败，请检查来源地址后重试。";
-const promptCacheStore = localforage.createInstance({ name: appDatabase, storeName: "prompt_cache" });
+let promptCacheEntry: { db: string; store: LocalForage } | null = null;
+function getPromptCacheStore() {
+    const db = getAppDatabase();
+    if (!promptCacheEntry || promptCacheEntry.db !== db) {
+        promptCacheEntry = { db, store: localforage.createInstance({ name: db, storeName: "prompt_cache" }) };
+    }
+    return promptCacheEntry.store;
+}
 const loadingSources = new Map<PromptSource, Promise<PromptSourceRefreshResult | null>>();
 let refreshQueue = Promise.resolve();
 
@@ -76,7 +83,7 @@ function withSourceMeta(source: PromptSource, items: RawPrompt[]): Prompt[] {
 }
 
 async function readSourceCache(source: PromptSource) {
-    const cache = await promptCacheStore.getItem<SourceCache>(cacheKey(source.id));
+    const cache = await getPromptCacheStore().getItem<SourceCache>(cacheKey(source.id));
     return cache?.signature === sourceSignature(source) ? cache : null;
 }
 
@@ -107,7 +114,7 @@ async function refreshSourceRecord(source: PromptSource): Promise<PromptSourceRe
         }
         if (request.signal.aborted) return null;
         const cache: SourceCache = { sourceId: source.id, items, count: items.length, lastSuccessAt, fetchedAt, lastError, signature: sourceSignature(source) };
-        await promptCacheStore.setItem(cacheKey(source.id), cache);
+        await getPromptCacheStore().setItem(cacheKey(source.id), cache);
         return request.signal.aborted ? null : { sourceId: source.id, sourceName: source.name, count: items.length, lastSuccessAt, lastError, success: !lastError };
     } finally {
         unsubscribe();

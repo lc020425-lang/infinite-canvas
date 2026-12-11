@@ -127,17 +127,6 @@ function isAdminPath(): boolean {
     return pathname === "/admin" || pathname.startsWith("/admin/");
 }
 
-function hasStoredGatewaySession(): boolean {
-    try {
-        return Boolean(
-            sessionStorage.getItem("infinite-canvas:tuhui:session")
-            || localStorage.getItem("infinite-canvas:tuhui:session"),
-        );
-    } catch {
-        return false;
-    }
-}
-
 async function start() {
     clearLegacyRememberedLogin();
     if (isGatewayMode() && isAdminPath()) {
@@ -146,9 +135,6 @@ async function start() {
         return;
     }
     if (isGatewayMode()) {
-        if (hasStoredGatewaySession()) {
-            void import("@infinite-canvas/workbench/startup/browser").catch(() => undefined);
-        }
         await (await importWithRetry(() => import("./gateway-login"))).requireGatewayMember();
     }
     const { startBrowser } = await importWithRetry(() => import("@infinite-canvas/workbench/startup/browser"));
