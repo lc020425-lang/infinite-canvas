@@ -148,7 +148,6 @@ async function start() {
     if (isGatewayMode()) {
         if (hasStoredGatewaySession()) {
             void import("@infinite-canvas/workbench/startup/browser").catch(() => undefined);
-            void import("./bootstrap").catch(() => undefined);
         }
         await (await importWithRetry(() => import("./gateway-login"))).requireGatewayMember();
     }

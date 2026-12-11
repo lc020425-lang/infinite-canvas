@@ -9,8 +9,6 @@ import { getThumbnailDimensions } from "@workbench/lib/image-thumbnail";
 
 export type UploadedFile = { url?: string; storageKey?: string; bytes: number; mimeType: string; width?: number; height?: number; durationMs?: number };
 
-const store = storage.media;
-
 /** 已保存的媒体直接复用原键，其余内容写入新键。 */
 export async function uploadMediaFile(input: string | Blob, prefix = "file", signal?: AbortSignal): Promise<UploadedFile & { storageKey: string }> {
     signal?.throwIfAborted();
@@ -25,7 +23,7 @@ export async function uploadMediaFile(input: string | Blob, prefix = "file", sig
     const storageKey = existingKey || `${prefix}:${nanoid()}`;
     const { poster, ...meta } = await readMediaInfo(blob, signal);
     signal?.throwIfAborted();
-    if (!existingKey) await store.setItem(storageKey, blob);
+    if (!existingKey) await storage.media.setItem(storageKey, blob);
     // 视频封面与图片缩略图同库同键保存，播放器未加载视频时直接展示。
     if (poster) await storage.previews.setItem(storageKey, poster).catch((error) => console.error("[media] poster", error));
     return { storageKey, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta };
@@ -50,7 +48,7 @@ export async function readMediaBlob(storageKey: string | undefined, url: string 
     signal?.throwIfAborted();
     try {
         if (storageKey) {
-            const blob = await store.getItem<Blob>(storageKey);
+            const blob = await storage.media.getItem<Blob>(storageKey);
             if (!blob) throw new PluginError("PLUGIN_NOT_FOUND");
             return blob;
         }

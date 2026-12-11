@@ -14,7 +14,7 @@ type CanvasMcpStore = {
 };
 
 export const useCanvasMcpStore = create<CanvasMcpStore>()((set) => ({
-    enabled: storage.kind === "server",
+    enabled: storage?.kind === "server",
     connected: false,
     error: "",
     setState: (patch) => set(patch),
