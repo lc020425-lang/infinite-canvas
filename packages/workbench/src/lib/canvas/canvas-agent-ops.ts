@@ -2,6 +2,7 @@ import { nanoid } from "nanoid";
 import { applyOps, type CanvasDocumentOp } from "@infinite-canvas/shared/canvas/ops/apply";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@infinite-canvas/shared/canvas/schema/canvas";
 import type { CanvasAgentOp } from "@infinite-canvas/shared/canvas/tools/types";
+import { avoidNodeOverlap } from "./canvas-node-geometry";
 import { getNodeDefinition } from "./node-registry";
 import { getNodeSpec } from "@workbench/constant/canvas";
 import type { ViewportTransform } from "@workbench/types/canvas";
@@ -20,17 +21,6 @@ export type CanvasAgentSnapshot = {
     viewport: ViewportTransform;
 };
 
-const NODE_GAP = 40;
-
-/** 新节点与已有节点重叠时向右顺延，保持原有行排布；分组框与其成员的重叠属于正常包含，不处理。 */
-function avoidOverlap(node: CanvasNodeData, nodes: CanvasNodeData[]) {
-    const others = nodes.filter((item) => item.type !== CanvasNodeType.Group);
-    let hit: CanvasNodeData | undefined;
-    while (hit = others.find((item) => node.position.x < item.position.x + item.width && item.position.x < node.position.x + node.width && node.position.y < item.position.y + item.height && item.position.y < node.position.y + node.height)) {
-        node.position = { x: hit.position.x + hit.width + NODE_GAP, y: node.position.y };
-    }
-}
-
 /**
  * 网页负责补齐操作数据和应用交互状态，文档变更统一交给 shared 的画布模块。
  */
@@ -48,7 +38,7 @@ export function prepareCanvasAgentOps(snapshot: CanvasAgentSnapshot, ops: Canvas
             const type = op.nodeType ?? CanvasNodeType.Text;
             const spec = getNodeSpec(type);
             const node: CanvasNodeData = { id: op.id ?? nanoid(), type, title: op.title ?? spec.title, position: op.position ?? { x: op.x ?? index * 36, y: op.y ?? index * 36 }, width: op.width ?? spec.width, height: op.height ?? spec.height, metadata: { ...spec.metadata, ...op.metadata } };
-            if (node.type !== CanvasNodeType.Group) avoidOverlap(node, graph.nodes);
+            if (node.type !== CanvasNodeType.Group) avoidNodeOverlap(node, graph.nodes);
             documentOp = { type: "add_node", node };
             selectedNodeIds = [node.id];
         } else if (op.type === "group_nodes") {

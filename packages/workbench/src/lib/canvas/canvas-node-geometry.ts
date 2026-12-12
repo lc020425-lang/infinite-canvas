@@ -1,6 +1,19 @@
 import { CanvasNodeType, type CanvasNodeData } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { type ConnectionHandle, type ViewportTransform } from "@workbench/types/canvas";
 
+const NODE_GAP = 40;
+
+/** 同一行向右找空位，不将分组外框视为遮挡。只移动待加入的节点。 */
+export function avoidNodeOverlap(node: CanvasNodeData, nodes: readonly Pick<CanvasNodeData, "type" | "position" | "width" | "height">[]) {
+    const row = nodes.filter((item) => item.type !== CanvasNodeType.Group && node.position.y < item.position.y + item.height && item.position.y < node.position.y + node.height);
+    row.sort((a, b) => a.position.x - b.position.x);
+    for (const item of row) {
+        if (node.position.x + node.width <= item.position.x) break;
+        const right = item.position.x + item.width;
+        if (node.position.x < right) node.position = { x: right + NODE_GAP, y: node.position.y };
+    }
+}
+
 export function getConnectionTargetAnchor(node: CanvasNodeData, current: ConnectionHandle) {
     return {
         x: current.handleType === "source" ? node.position.x : node.position.x + node.width,

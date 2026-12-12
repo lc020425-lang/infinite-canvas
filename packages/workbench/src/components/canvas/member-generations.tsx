@@ -82,11 +82,16 @@ export default function MemberGenerations({ session, view, onClose }: Props) {
             const file = await readGenerationFile(row, signal);
             signal.throwIfAborted();
             const before = session.getSnapshot().nodes;
-            const snapshot = await executeCommand(canvasImportMedia, { files: [file], position: view.getCenter() }, { scope: view.scope, session, signal });
+            const snapshot = await executeCommand(canvasImportMedia, { files: [file], position: view.getCenter(), avoidOverlap: true }, { scope: view.scope, session, signal });
             signal.throwIfAborted();
             registerChangedCanvasAssets(before, snapshot.nodes, "找回作品");
             toast.success("已作为新节点加入画布", workbenchMessageOptions.success);
+            const id = snapshot.selection.nodeIds[0];
             onClose();
+            if (id && !before.some((node) => node.id === id)) requestAnimationFrame(() => {
+                if (view.scope.signal.aborted || session.signal.aborted || session.getSnapshot().selection.nodeIds[0] !== id) return;
+                void view.focusNode(id).catch(() => undefined);
+            });
         } catch {
             if (!signal.aborted) toast.error("未能确认导入，请检查画布和本地空间，或先下载作品。", workbenchMessageOptions.error);
         } finally {

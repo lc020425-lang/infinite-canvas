@@ -11,11 +11,12 @@ import { executeCommand } from "@workbench/lib/plugins/commands";
 import { builtinPlugin } from "@workbench/lib/plugins/registry";
 import { isAudioFile } from "./canvas-generation-helpers";
 import { audioMetadata, imageMetadata, videoMetadata } from "./canvas-node-factory";
+import { avoidNodeOverlap } from "./canvas-node-geometry";
 import { fitNodeSize } from "./canvas-node-size";
 import type { CanvasSession } from "./canvas-session";
 import { prepareImage } from "./canvas-session-media";
 
-type MediaImportInput = { files: File[] } & ({ position: Position; nodeId?: string; sourceNodeId?: never } | { sourceNodeId: string; nodeId?: never; position?: never });
+type MediaImportInput = { files: File[] } & ({ position: Position; nodeId?: string; sourceNodeId?: never; avoidOverlap?: boolean } | { sourceNodeId: string; nodeId?: never; position?: never; avoidOverlap?: never });
 
 export function registerCanvasMediaImport(session: CanvasSession, requests: Map<string, CanvasGenerationRequest>) {
     const target = (nodeId: string | undefined, context: CommandContext) => {
@@ -28,7 +29,7 @@ export function registerCanvasMediaImport(session: CanvasSession, requests: Map<
     const contribution: PluginCommand<MediaImportInput, CanvasSnapshot> = {
         command: canvasImportMedia,
         title: "导入媒体文件",
-        run: async ({ position, nodeId, sourceNodeId, files: input }, context) => {
+        run: async ({ position, nodeId, sourceNodeId, files: input, avoidOverlap }, context) => {
             const anchorId = sourceNodeId ?? nodeId;
             const original = target(anchorId, context);
             const files = input.filter((file) => file.type.startsWith("image/") || file.type.startsWith("video/") || isAudioFile(file));
@@ -94,6 +95,13 @@ export function registerCanvasMediaImport(session: CanvasSession, requests: Map<
                     };
                 });
                 const added = replaced ? imported.slice(1) : imported;
+                if (avoidOverlap) {
+                    const occupied = [...current.nodes];
+                    for (const node of added) {
+                        avoidNodeOverlap(node, occupied);
+                        occupied.push(node);
+                    }
+                }
                 const graph = {
                     nodes: [...current.nodes.map((node) => node.id === nodeId ? imported[0] : node), ...added],
                     connections: source ? [...current.connections, ...added.map(node => ({ id: nanoid(), fromNodeId: source.id, toNodeId: node.id }))] : current.connections,

@@ -314,6 +314,8 @@ export const signMenu: PluginMenu = {
 
 构建版还可以通过 `ctx.commands.execute(command, input, { scope, signal })` 调用公开命令（从 `builtin` 导入）：`canvasApply`、`canvasUndo`、`canvasRedo`、`canvasSelect`、`canvasViewport`、`canvasFocusNode`、`canvasDeleteNodes`、`canvasClear`、`canvasGroupNodes`、`canvasUngroupNodes`、`canvasInsertAsset`、`canvasImportMedia`、`nodeCreate`、`nodeDuplicate`、`nodeGenerate`、`nodeRetry`、`nodeStop`、`nodeSetTextContent`、`nodeOpenPanel`、`nodePreviewImage`。
 
+`canvasImportMedia` 按坐标导入时可传 `avoidOverlap: true`，新节点与同一行已有节点重叠时向右寻找空位。默认保留指定位置。按 `sourceNodeId` 导入时仍按连线排列。
+
 ## 调用模型
 
 `ctx.models` 使用宿主已配置的渠道与密钥，插件不需要也不应该保存密钥。每个方法接收一个对象参数：

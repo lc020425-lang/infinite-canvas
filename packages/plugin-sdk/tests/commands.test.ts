@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { z } from "zod";
 import { defineCommand } from "../src/commands";
-import { canvasApply, canvasRedo, canvasSelect, canvasSession, canvasSnapshotSchema, canvasUndo, canvasViewport, commands, models } from "../src/builtin";
+import { canvasApply, canvasImportMedia, canvasRedo, canvasSelect, canvasSession, canvasSnapshotSchema, canvasUndo, canvasViewport, commands, models } from "../src/builtin";
 import { ExtensionRegistry, PluginScope, contribute, type ScopeBinding } from "../src/runtime/index";
 import { readonlySnapshot } from "../src/readonly-snapshot";
 import type { CanvasSnapshot } from "../src/canvas";
@@ -10,6 +10,15 @@ import type { ModelsCapability, PluginCommand } from "../src/types";
 
 const binding = (scope: PluginScope, project = false): ScopeBinding => ({ kind: project ? "project" : "workspace", workspaceId: "workspace", ...(project ? { projectId: "project" } : {}), signal: scope.signal });
 const document = () => ({ projectId: "project", revision: 0, nodes: [{ id: "node", type: "text", title: "文本", position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { prompt: "初始" } }], connections: [], selection: { nodeIds: [], connectionId: null }, viewport: { x: 0, y: 0, k: 1 }, canUndo: false, canRedo: false });
+
+test("导入媒体可指定避开已有节点，旧调用保留指定位置，源节点模式保持独立", () => {
+    const input = { files: [new File(["img"], "test.png", { type: "image/png" })], position: { x: 12, y: 20 } };
+    const schema = canvasImportMedia.input;
+    assert.deepEqual(schema.parse(input), input);
+    assert.equal(schema.safeParse({ ...input, avoidOverlap: true }).success, true);
+    assert.equal(schema.safeParse({ ...input, avoidOverlap: "true" }).success, false);
+    assert.equal(schema.safeParse({ sourceNodeId: "source", files: input.files, avoidOverlap: true }).success, false);
+});
 
 test("公开命令只含稳定身份、作用域与schema，冻结描述并拒绝混入实现", () => {
     const definition = { id: "example:rename", scope: "project" as const, input: z.object({ title: z.string() }), output: z.object({ changed: z.boolean() }) };

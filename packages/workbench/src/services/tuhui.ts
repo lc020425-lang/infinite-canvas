@@ -1,3 +1,4 @@
+import dayjs from "dayjs";
 import type { ModelChannel } from "@infinite-canvas/shared/channels";
 
 export const gatewayId = "tuhui-gateway";
@@ -215,7 +216,7 @@ export async function readGenerationFile(item: MemberGeneration, signal: AbortSi
     if (!response.ok) throw new Error("文件不可用");
     const blob = await response.blob();
     if (!blob.size || !blob.type.startsWith(item.kind + "/")) throw new Error("文件格式不匹配");
-    const name = (item.kind === "image" ? "图片" : "视频") + "-" + item.createdAt.slice(0, 10) + link.slice(link.lastIndexOf("."));
+    const name = (item.kind === "image" ? "图片" : "视频") + "-" + dayjs(item.createdAt).format("YYYY-MM-DD") + link.slice(link.lastIndexOf("."));
     return new File([blob], name, { type: blob.type });
 }
 

@@ -147,7 +147,7 @@ export const nodeSetTextContent = defineCommand({ id: "builtin:node-set-text-con
 export const nodePreviewImage = defineCommand({ id: "builtin:node-preview-image", scope: "project", input: nodeInput.extend({ slotId: z.string().optional() }), output: z.void() });
 const mediaImportTarget = z.object({ nodeId: z.string().optional(), position: z.object({ x: z.number().finite(), y: z.number().finite() }).strict() }).strict();
 const importFiles = z.array(z.custom<File>((value) => value instanceof File));
-export const canvasImportMedia = defineCommand({ id: "builtin:canvas-import-media", scope: "project", input: z.union([mediaImportTarget.extend({ files: importFiles }), z.object({ sourceNodeId: z.string(), files: importFiles }).strict()]), output: canvasSnapshotSchema });
+export const canvasImportMedia = defineCommand({ id: "builtin:canvas-import-media", scope: "project", input: z.union([mediaImportTarget.extend({ files: importFiles, avoidOverlap: z.boolean().optional() }), z.object({ sourceNodeId: z.string(), files: importFiles }).strict()]), output: canvasSnapshotSchema });
 const mediaAsset = z.object({ title: z.string(), url: z.string().optional(), storageKey: z.string().optional(), width: z.number().finite(), height: z.number().finite(), bytes: z.number().finite(), mimeType: z.string() }).strict();
 export const canvasInsertAsset = defineCommand({
     id: "builtin:canvas-insert-asset", scope: "project",
