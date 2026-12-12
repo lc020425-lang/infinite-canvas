@@ -374,7 +374,7 @@ export class GatewayStore {
         return `${userId}\0${kind}`;
     }
 
-    private makeIdempotencyKey(userId: string, kind: LogKind, idempotencyKey: string): string {
+    makeIdempotencyKey(userId: string, kind: LogKind, idempotencyKey: string): string {
         return `${userId}\0${kind}\0${idempotencyKey}`;
     }
 

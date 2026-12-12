@@ -772,7 +772,17 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
 
     const loginLimiter = new LoginRateLimiter();
     const activeTextProxyByUser = new Map<string, number>();
+    let readingSubmissions = 0;
     let shuttingDown = false;
+
+    async function readSubmission(req: http.IncomingMessage) {
+        readingSubmissions++;
+        try {
+            return await readJsonBody(req, MAX_GENERATE_BODY_BYTES);
+        } finally {
+            readingSubmissions--;
+        }
+    }
 
     function authenticateToken(token: string): StoredUser {
         if (!token) throw new StoreError(401, "请先登录账号");
@@ -1142,24 +1152,14 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         // Health (public)
         if (method === "GET" && pathname === "/tuhui/api/health") {
             const counts = store.getChannelCounts();
-            if (shuttingDown) {
-                sendJson(res, 503, {
-                    ok: false,
-                    status: "shutting_down",
-                    uptimeSec: Math.floor(process.uptime()),
-                    version: appVersion,
-                    concurrency: queue.getStats(),
-                    enabledChannels: counts.enabledChannels,
-                    totalChannels: counts.totalChannels,
-                });
-                return;
-            }
-            sendJson(res, 200, {
-                ok: true,
-                status: "healthy",
+            const concurrency = queue.getStats();
+            sendJson(res, shuttingDown ? 503 : 200, {
+                ok: !shuttingDown,
+                status: shuttingDown ? "shutting_down" : "healthy",
                 uptimeSec: Math.floor(process.uptime()),
                 version: appVersion,
-                concurrency: queue.getStats(),
+                concurrency,
+                busy: Boolean(readingSubmissions || activeTextProxyByUser.size || concurrency.running || concurrency.queued),
                 enabledChannels: counts.enabledChannels,
                 totalChannels: counts.totalChannels,
             });
@@ -1224,7 +1224,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         if (method === "POST" && pathname === "/tuhui/api/generate") {
             const user = authenticate(req);
             queue.canAcceptJob(user.id, "image");
-            const body = await readJsonBody(req, MAX_GENERATE_BODY_BYTES);
+            const body = await readSubmission(req);
             const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
             const model = typeof body.model === "string" ? body.model.trim() : "";
             const provider = typeof body.provider === "string" ? body.provider.trim() : undefined;
@@ -1295,7 +1295,7 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
         if (method === "POST" && pathname === "/tuhui/api/video/generate") {
             const user = authenticate(req);
             queue.canAcceptJob(user.id, "video");
-            const body = await readJsonBody(req, MAX_GENERATE_BODY_BYTES);
+            const body = await readSubmission(req);
             const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
             const model = typeof body.model === "string" ? body.model.trim() : "";
             const provider = typeof body.provider === "string" ? body.provider.trim() : undefined;

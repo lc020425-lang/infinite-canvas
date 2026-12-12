@@ -41,7 +41,7 @@ function countInlineDataChars(arrays: Array<string[] | undefined>): number {
     for (const list of arrays) {
         if (!list) continue;
         for (const item of list) {
-            if (typeof item === "string" && item.trimStart().toLowerCase().startsWith("data:")) {
+            if (typeof item === "string" && item.trimStart().slice(0, 5).toLowerCase() === "data:") {
                 total += item.length;
             }
         }
@@ -61,6 +61,7 @@ export class JobQueue {
     private readonly queuedByUser = new Map<string, number>();
     private enqueuingGlobal = 0;
     private readonly enqueuingByUser = new Map<string, number>();
+    private readonly submissions = new Map<string, Promise<GenerationLog>>();
     private shuttingDown = false;
 
     constructor(store: GatewayStore, options: JobQueueOptions = {}) {
@@ -96,7 +97,7 @@ export class JobQueue {
         const targetPath = path.join(this.jobRefsDir, `${logId}.json`);
         const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
         try {
-            await fs.writeFile(tmpPath, JSON.stringify(payload), "utf8");
+            await fs.writeFile(tmpPath, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
             await fs.rename(tmpPath, targetPath);
             return targetPath;
         } catch (error) {
@@ -154,7 +155,7 @@ export class JobQueue {
     getStats(): ConcurrencySnapshot {
         return {
             running: this.running.size,
-            queued: this.queue.length,
+            queued: this.queue.length + this.enqueuingGlobal,
             limit: this.store.getSettings().concurrencyLimit,
         };
     }
@@ -164,7 +165,7 @@ export class JobQueue {
             throw new StoreError(503, SHUTTING_DOWN_MESSAGE);
         }
         // Preserve idempotent JSON-body retries (e.g. quota=0 or per-user queue full).
-        if (this.store.hasIdempotencyEntriesForUser(userId, kind)) {
+        if (this.enqueuingByUser.has(userId) || this.store.hasIdempotencyEntriesForUser(userId, kind)) {
             return;
         }
         const totalQueued = this.queue.length + this.enqueuingGlobal;
@@ -181,19 +182,38 @@ export class JobQueue {
         }
     }
 
-    async enqueue(user: StoredUser, channel: StoredChannel, input: GenerateInput): Promise<GenerationLog> {
-        if (this.shuttingDown) {
-            throw new StoreError(503, SHUTTING_DOWN_MESSAGE);
-        }
-        const idempotencyKey = typeof input.idempotencyKey === "string" ? input.idempotencyKey.trim() : "";
-        if (idempotencyKey) {
-            const existing = this.store.findLogByIdempotency(user.id, idempotencyKey, "image");
-            if (existing) return existing;
-        }
+    // Retries must await admission (including any rollback) even while large references are being written.
+    private async enqueueOnce(
+        userId: string,
+        kind: LogKind,
+        rawKey: string | undefined,
+        stage: (key: string) => Promise<GenerationLog>,
+    ): Promise<GenerationLog> {
+        if (this.shuttingDown) throw new StoreError(503, SHUTTING_DOWN_MESSAGE);
+        const key = rawKey?.trim() ?? "";
+        if (!key) return stage(key);
+        const scope = this.store.makeIdempotencyKey(userId, kind, key);
+        const pending = this.submissions.get(scope);
+        if (pending) return pending;
+        const existing = this.store.findLogByIdempotency(userId, key, kind);
+        if (existing) return existing;
 
+        const receipt = stage(key);
+        this.submissions.set(scope, receipt);
+        try {
+            return await receipt;
+        } finally {
+            this.submissions.delete(scope);
+        }
+    }
+
+    enqueue(user: StoredUser, channel: StoredChannel, input: GenerateInput): Promise<GenerationLog> {
+        return this.enqueueOnce(user.id, "image", input.idempotencyKey, (key) => this.stageImage(user, channel, input, key));
+    }
+
+    private async stageImage(user: StoredUser, channel: StoredChannel, input: GenerateInput, idempotencyKey: string): Promise<GenerationLog> {
         this.reserveQueueSlot(user.id);
         let reservedQuota = false;
-        let logAdded = false;
         let refsFilePath: string | undefined;
         let queuedInput: GenerateInput = input;
         const now = new Date().toISOString();
@@ -232,12 +252,9 @@ export class JobQueue {
                 queuedInput = { ...input, sourceImages: undefined, referenceImages: undefined };
             }
             await this.store.addLog(log);
-            logAdded = true;
             await this.store.recordUserRequest(user.id);
         } catch (error) {
-            if (logAdded) {
-                await this.store.removeLogById(log.id).catch(() => undefined);
-            }
+            await this.store.removeLogById(log.id).catch(() => undefined);
             if (refsFilePath) {
                 await fs.unlink(refsFilePath).catch(() => undefined);
             }
@@ -260,19 +277,13 @@ export class JobQueue {
         return this.store.getLogById(log.id) ?? log;
     }
 
-    async enqueueVideo(user: StoredUser, channel: StoredChannel, input: GenerateVideoInput): Promise<GenerationLog> {
-        if (this.shuttingDown) {
-            throw new StoreError(503, SHUTTING_DOWN_MESSAGE);
-        }
-        const idempotencyKey = typeof input.idempotencyKey === "string" ? input.idempotencyKey.trim() : "";
-        if (idempotencyKey) {
-            const existing = this.store.findLogByIdempotency(user.id, idempotencyKey, "video");
-            if (existing) return existing;
-        }
+    enqueueVideo(user: StoredUser, channel: StoredChannel, input: GenerateVideoInput): Promise<GenerationLog> {
+        return this.enqueueOnce(user.id, "video", input.idempotencyKey, (key) => this.stageVideo(user, channel, input, key));
+    }
 
+    private async stageVideo(user: StoredUser, channel: StoredChannel, input: GenerateVideoInput, idempotencyKey: string): Promise<GenerationLog> {
         this.reserveQueueSlot(user.id);
         let reservedQuota = false;
-        let logAdded = false;
         let refsFilePath: string | undefined;
         let queuedInput: GenerateVideoInput = input;
         const now = new Date().toISOString();
@@ -308,12 +319,9 @@ export class JobQueue {
                 queuedInput = { ...input, images: undefined, videos: undefined, audios: undefined };
             }
             await this.store.addLog(log);
-            logAdded = true;
             await this.store.recordUserRequest(user.id);
         } catch (error) {
-            if (logAdded) {
-                await this.store.removeLogById(log.id).catch(() => undefined);
-            }
+            await this.store.removeLogById(log.id).catch(() => undefined);
             if (refsFilePath) {
                 await fs.unlink(refsFilePath).catch(() => undefined);
             }
