@@ -61,19 +61,6 @@ function changeTombstone(markers: CanvasDeletedProject[], id: string, next?: Can
     return current.deletedAt === next.deletedAt ? markers : markers.map((item) => item.id === id ? next : item);
 }
 
-function fingerprintDocument(document: CanvasDocument | null): string {
-    if (document === null) return "null";
-    const json = JSON.stringify(document);
-    let h1 = 0x811c9dc5;
-    let h2 = 5381;
-    for (let i = 0; i < json.length; i += 1) {
-        const code = json.charCodeAt(i);
-        h1 = Math.imul(h1 ^ code, 0x01000193);
-        h2 = (Math.imul(h2, 33) ^ code) | 0;
-    }
-    return `${json.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
-}
-
 export function createCanvasStore(projects: StorageAdapter["projects"], preferences: StorageCollection) {
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const dirty = new Map<string, ProjectWrite>();
@@ -94,12 +81,7 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
     const revisions = new Map<string, number>();
     const commits = new Map<string, CanvasSaveCommit>();
     const listeners = new Set<(receipt: CanvasSaveReceipt) => void>();
-    const savedFingerprints = new Map<string, string>();
     const savedDocs = new Map<string, CanvasDocument | null>();
-    function markSavedDocument(id: string, document: CanvasDocument | null) {
-        savedFingerprints.set(id, fingerprintDocument(document));
-        savedDocs.set(id, document);
-    }
     function pendingLocal(id: string) {
         return dirty.has(id) || pending.has(id) || dirtyPreferences.has(id) || pendingPreferences.has(id) || deletionTargets.has(id) || pendingDeletions.has(id) || discarding.has(id) || !!store.getState().projectDeletions[id];
     }
@@ -166,7 +148,7 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                     }
                     await projects.removeItem(id);
                 }
-                markSavedDocument(id, document);
+                savedDocs.set(id, document);
                 clearStorageError("STORAGE_QUOTA_EXCEEDED");
                 if (dirty.get(id) === snapshot) {
                     dirty.delete(id);
@@ -189,7 +171,12 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
         return write;
     }
     function notify(receipt: CanvasSaveReceipt) {
-        const snapshot = readonlySnapshot(receipt) as CanvasSaveReceipt;
+        if (!listeners.size) return;
+        // View sessions need only the revision. Freeze the independent document copy when a task checks its binding.
+        const snapshot = Object.freeze({
+            ...receipt,
+            get snapshot() { return readonlySnapshot(receipt.snapshot) as CanvasDocument | null; },
+        });
         for (const listener of listeners) {
             try { listener(snapshot); }
             catch (error) { console.error("画布保存事件处理失败", error); }
@@ -325,7 +312,10 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
         }
         if (discard && deletionEpoch !== epoch) throw new StorageError("STORAGE_UNAVAILABLE");
         if (superseded()) return;
-        if (!discard && fingerprintDocument(document) === savedFingerprints.get(id) && marker?.deletedAt === store.getState().deletedProjects.find((item) => item.id === id)?.deletedAt) return;
+        // Compare only on an external read. An ordinary browser save already owns an immutable snapshot.
+        const saved = savedDocs.get(id);
+        if (!discard && saved !== undefined && marker?.deletedAt === store.getState().deletedProjects.find((item) => item.id === id)?.deletedAt
+            && (saved === document || (saved && document && saved.updatedAt === document.updatedAt && JSON.stringify(saved) === JSON.stringify(document)))) return;
         if (discard) latest.set(id, ++sequence);
         dirty.delete(id);
         failed.delete(id);
@@ -337,7 +327,7 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
     }
     function showStoredProject(id: string, document: CanvasDocument | null, restored: CanvasProject | null, marker?: CanvasDeletedProject, finishDeletion = false) {
         commits.delete(id);
-        markSavedDocument(id, document);
+        savedDocs.set(id, document);
         store.setState((state) => ({
             projects: restored ? [restored, ...state.projects.filter((project) => project.id !== id)] : state.projects.filter((project) => project.id !== id),
             projectDeletions: finishDeletion ? Object.fromEntries(Object.entries(state.projectDeletions).filter(([key]) => key !== id))
@@ -382,8 +372,8 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                     if (deletedIds.has(id)) projectDeletions[id] = "error";
                     saveStatus[id] = deletedIds.has(id) ? "error" : "saved";
                 });
-                for (const project of state.projects) if (!keep(project.id) && !loadedIds.has(project.id)) markSavedDocument(project.id, null);
-                for (const document of documents) if (loadedIds.has(document.id)) markSavedDocument(document.id, document);
+                for (const project of state.projects) if (!keep(project.id) && !loadedIds.has(project.id)) savedDocs.set(project.id, null);
+                for (const document of documents) if (loadedIds.has(document.id)) savedDocs.set(document.id, document);
                 set({ projects: visible.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), deletedProjects, projectDeletions, saveStatus, hydrated: true, loadError: "" });
             })().catch(() => {
                 set({ loadError: "画布暂时无法读取，请确认保存位置可用后重试。" });
@@ -468,7 +458,7 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                             set((state) => ({ deletedProjects: changeTombstone(state.deletedProjects, id, { id, deletedAt: record.deletedAt! }) }));
                         })();
                     } else await projects.removeItem(id);
-                    markSavedDocument(id, null);
+                    savedDocs.set(id, null);
                     await preferences.removeItem(id);
                 });
                 pendingDeletions.set(id, operation);

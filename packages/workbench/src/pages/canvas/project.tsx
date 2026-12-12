@@ -476,23 +476,23 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
 
     // Connections are culled like nodes; a cubic curve stays inside its control-point hull, so endpoint bounds widened by the curvature is a safe test.
-    const visibleConnections = useMemo(
-        () =>
-            connections.flatMap((connection) => {
-                const from = nodeById.get(connection.fromNodeId);
-                const to = nodeById.get(connection.toNodeId);
-                if (!from || !to) return [];
-                const startX = from.position.x + from.width;
-                const startY = from.position.y + from.height / 2;
-                const endX = to.position.x;
-                const endY = to.position.y + to.height / 2;
-                const curvature = Math.max(Math.abs(endX - startX) * 0.5, 50);
-                const inView =
-                    Math.max(startX + curvature, endX) > viewBounds.left && Math.min(startX, endX - curvature) < viewBounds.right && Math.max(startY, endY) > viewBounds.top && Math.min(startY, endY) < viewBounds.bottom;
-                return inView ? [{ connection, from, to }] : [];
-            }),
-        [connections, nodeById, viewBounds],
-    );
+    const visibleConnections = useMemo(() => {
+        const visible = [];
+        for (const connection of connections) {
+            const from = nodeById.get(connection.fromNodeId);
+            const to = nodeById.get(connection.toNodeId);
+            if (!from || !to) continue;
+            const startX = from.position.x + from.width;
+            const startY = from.position.y + from.height / 2;
+            const endX = to.position.x;
+            const endY = to.position.y + to.height / 2;
+            const curvature = Math.max(Math.abs(endX - startX) * 0.5, 50);
+            const inView =
+                Math.max(startX + curvature, endX) > viewBounds.left && Math.min(startX, endX - curvature) < viewBounds.right && Math.max(startY, endY) > viewBounds.top && Math.min(startY, endY) < viewBounds.bottom;
+            if (inView) visible.push({ connection, from, to });
+        }
+        return visible;
+    }, [connections, nodeById, viewBounds]);
     // The toolbar follows a single selected node selected by click, creation, marquee, or keyboard.
     // It stays hidden for multi-selection and while isNodeDragging is true.
     const singleSelectedNodeId = selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null;

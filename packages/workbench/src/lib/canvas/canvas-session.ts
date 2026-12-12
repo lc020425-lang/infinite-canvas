@@ -24,7 +24,7 @@ export class CanvasSession implements PublicCanvasSession {
     private controller = new AbortController();
     private document: CanvasGraph;
     private snapshot: CanvasSessionSnapshot;
-    private history = readonlySnapshot({ past: [], future: [] }) as History;
+    private history = readonlySnapshot<History>({ past: [], future: [] }) as History;
     private listeners = new Set<() => void>();
     private events = new Map<keyof CanvasSessionEvents, Set<(payload: never) => void | Promise<void>>>();
     private notifications: (() => void)[] = [];
@@ -39,8 +39,8 @@ export class CanvasSession implements PublicCanvasSession {
     constructor(private options: SessionOptions) {
         this.projectId = options.project.id;
         this.signal = this.controller.signal;
-        this.document = readonlySnapshot(applyOps({ nodes: [], connections: [] }, [{ type: "replace_graph", graph: { nodes: options.project.nodes, connections: options.project.connections } }])) as CanvasGraph;
-        this.snapshot = readonlySnapshot({ ...this.document, projectId: this.projectId, revision: 0, selection: { nodeIds: [], connectionId: null }, viewport: viewportSchema.parse(options.project.viewport), canUndo: false, canRedo: false }) as CanvasSessionSnapshot;
+        this.document = readonlySnapshot(applyOps<CanvasGraph>({ nodes: [], connections: [] }, [{ type: "replace_graph", graph: { nodes: options.project.nodes, connections: options.project.connections } }])) as CanvasGraph;
+        this.snapshot = readonlySnapshot<CanvasSessionSnapshot>({ ...this.document, projectId: this.projectId, revision: 0, selection: { nodeIds: [], connectionId: null }, viewport: viewportSchema.parse(options.project.viewport), canUndo: false, canRedo: false }) as CanvasSessionSnapshot;
         this.unsubscribeSaves = options.store.subscribeSaves((receipt) => this.saved(receipt));
         if (options.signal) {
             const close = () => { void this.close().catch((error) => console.error("画布退出保存失败", error)); };
@@ -106,10 +106,15 @@ export class CanvasSession implements PublicCanvasSession {
 
     private selected(graph: CanvasGraph, selection?: CanvasSelection) {
         const requested = selection ? selectionSchema.parse(selection) : this.snapshot.selection;
-        const nodes = new Set(graph.nodes.map((node) => node.id));
+        const nodes = requested.nodeIds.length > 1 ? new Set(graph.nodes.map((node) => node.id)) : undefined;
+        const hasNode = (id: string) => nodes ? nodes.has(id) : graph.nodes.some((node) => node.id === id);
         const connection = requested.connectionId === null || graph.connections.some((edge) => edge.id === requested.connectionId);
-        if (selection && (requested.nodeIds.some((id) => !nodes.has(id)) || !connection)) throw new Error("NODE_NOT_FOUND");
-        const nodeIds = [...new Set(requested.nodeIds)].filter((id) => nodes.has(id));
+        const nodeIds = [...new Set(requested.nodeIds)].filter((id) => {
+            if (hasNode(id)) return true;
+            if (selection) throw new Error("NODE_NOT_FOUND");
+            return false;
+        });
+        if (selection && !connection) throw new Error("NODE_NOT_FOUND");
         const connectionId = connection ? requested.connectionId : null;
         return nodeIds.length === this.snapshot.selection.nodeIds.length && nodeIds.every((id, index) => id === this.snapshot.selection.nodeIds[index]) && connectionId === this.snapshot.selection.connectionId ? this.snapshot.selection : { nodeIds, connectionId };
     }
@@ -119,7 +124,8 @@ export class CanvasSession implements PublicCanvasSession {
         const before = this.snapshot;
         const changed = graph.nodes !== this.document.nodes || graph.connections !== this.document.connections;
         const visualGraph = !changed && this.preview ? this.preview.graph : graph;
-        const selection = this.selected(visualGraph, options.selection);
+        // A viewport-only update cannot invalidate the current selection.
+        const selection = changed || options.selection ? this.selected(visualGraph, options.selection) : before.selection;
         const candidateViewport = options.viewport ? viewportSchema.parse(options.viewport) : before.viewport;
         const viewport = candidateViewport.x === before.viewport.x && candidateViewport.y === before.viewport.y && candidateViewport.k === before.viewport.k ? before.viewport : candidateViewport;
         if (!changed && selection === before.selection && viewport === before.viewport) return before;
@@ -240,7 +246,7 @@ export class CanvasSession implements PublicCanvasSession {
         this.preview = undefined;
         this.document = target;
         this.history = readonlySnapshot(next) as History;
-        this.snapshot = readonlySnapshot({ ...before, ...target, revision: before.revision + 1, selection: { nodeIds: [], connectionId: null }, canUndo: next.past.length > 0, canRedo: next.future.length > 0 }) as CanvasSessionSnapshot;
+        this.snapshot = readonlySnapshot<CanvasSessionSnapshot>({ ...before, ...target, revision: before.revision + 1, selection: { nodeIds: [], connectionId: null }, canUndo: next.past.length > 0, canRedo: next.future.length > 0 }) as CanvasSessionSnapshot;
         const snapshot = this.snapshot;
         const origin = readonlySnapshot({ ...source });
         this.options.store.updateProject(this.projectId, target, { sessionId: this.id, revision: this.snapshot.revision, source: origin });
@@ -297,6 +303,6 @@ export class CanvasSession implements PublicCanvasSession {
         this.listeners.clear();
         this.events.clear();
         this.notifications = [];
-        return this.closing = this.options.store.flush(this.projectId).then(() => { this.unsubscribeSaves(); }).catch((error) => { this.closing = undefined; throw error; });
+        return this.closing = this.options.store.flush(this.projectId).finally(this.unsubscribeSaves).catch((error) => { this.closing = undefined; throw error; });
     }
 }
