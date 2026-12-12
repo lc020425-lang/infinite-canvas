@@ -111,7 +111,7 @@ export async function runSiteTool(name: SiteToolName, input: SiteToolInput, cont
 /** 把素材转换为画布新增节点的参数。 */
 function assetNode(asset: Asset) {
     const item = toCanvasAssetInput(asset);
-    if (item.kind === "text") return { nodeType: "text" as const, title: item.title, metadata: { content: item.content, status: "success" } };
+    if (item.kind === "text") return { nodeType: "text" as const, title: item.title, metadata: { content: item.content, status: "success" as const } };
     if (item.kind === "image") return { nodeType: "image" as const, title: item.title, ...fitNodeSize(item.width, item.height), metadata: imageMetadata(item) };
     if (item.kind === "video") return { nodeType: "video" as const, title: item.title, ...fitNodeSize(item.width || 640, item.height || 360, 420, 420), metadata: videoMetadata(item) };
     return { nodeType: "audio" as const, title: item.title, metadata: audioMetadata(item) };
