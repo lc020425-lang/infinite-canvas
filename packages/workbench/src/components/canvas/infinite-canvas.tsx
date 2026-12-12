@@ -20,9 +20,16 @@ type InfiniteCanvasProps = {
 
 const navigationBoundary = "[data-canvas-no-zoom],[role='dialog'],[role='alertdialog'],[role='menu'],[role='listbox']";
 
+function zoomAt(base: ViewportTransform, x: number, y: number, factor: number) {
+    const k = Math.min(Math.max(base.k * factor, 0.05), 5);
+    return { x: x - (x - base.x) * k / base.k, y: y - (y - base.y) * k / base.k, k };
+}
+
 export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = "lines", onViewportChange, onCanvasMouseDown, onCanvasDeselect, onCanvasDoubleClick, onContextMenu, onDrop, children }: InfiniteCanvasProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    const touches = useRef(new Map<number, { x: number; y: number }>());
     const panState = useRef({
+        pointerId: -1,
         isPanning: false,
         startX: 0,
         startY: 0,
@@ -123,18 +130,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         const base = nextViewportRef.current ?? viewportRef.current;
         const delta = -event.deltaY;
         const factor = Math.pow(1.1, delta / 100);
-        const newScale = Math.min(Math.max(base.k * factor, 0.05), 5);
-
-        const mouseX = event.clientX - rect.left;
-        const mouseY = event.clientY - rect.top;
-        const worldX = (mouseX - base.x) / base.k;
-        const worldY = (mouseY - base.y) / base.k;
-
-        scheduleViewportUpdate({
-            x: mouseX - worldX * newScale,
-            y: mouseY - worldY * newScale,
-            k: newScale,
-        });
+        scheduleViewportUpdate(zoomAt(base, event.clientX - rect.left, event.clientY - rect.top, factor));
     };
 
     const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -146,11 +142,22 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         const activeTool = temporaryTool ? (tool === "select" ? "pan" : "select") : tool;
         const shouldPan = event.button === 1 || (event.button === 0 && activeTool === "pan" && isBackgroundClick);
 
-        if (shouldPan) {
+        if (event.pointerType === "touch" && !event.isPrimary) {
+            if (isBackgroundClick && touches.current.size === 1) {
+                event.preventDefault();
+                event.currentTarget.setPointerCapture(event.pointerId);
+                touches.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+                panState.current.hasMoved = true;
+            }
+            return;
+        }
+        if (shouldPan && !panState.current.isPanning) {
             event.preventDefault();
             event.currentTarget.setPointerCapture(event.pointerId);
             const base = nextViewportRef.current ?? viewportRef.current;
+            if (event.pointerType === "touch") touches.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
             panState.current = {
+                pointerId: event.pointerId,
                 isPanning: true,
                 startX: event.clientX,
                 startY: event.clientY,
@@ -181,6 +188,24 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         const handlePointerMove = (event: PointerEvent) => {
             if (!panState.current.isPanning) return;
 
+            const points = touches.current;
+            const previous = points.get(event.pointerId);
+            if (previous) {
+                const next = { x: event.clientX, y: event.clientY };
+                points.set(event.pointerId, next);
+                if (points.size === 2) {
+                    const other = Array.from(points.values()).find((point) => point !== next)!;
+                    const rect = containerRef.current?.getBoundingClientRect();
+                    const distance = Math.hypot(previous.x - other.x, previous.y - other.y);
+                    if (!rect || !distance) return;
+                    const ratio = Math.hypot(next.x - other.x, next.y - other.y) / distance;
+                    const base = nextViewportRef.current ?? viewportRef.current;
+                    const zoomed = zoomAt(base, (other.x + previous.x) / 2 - rect.left, (other.y + previous.y) / 2 - rect.top, ratio);
+                    scheduleViewportUpdate({ ...zoomed, x: zoomed.x + (next.x - previous.x) / 2, y: zoomed.y + (next.y - previous.y) / 2 });
+                    return;
+                }
+            }
+            if (event.pointerId !== panState.current.pointerId) return;
             const dx = event.clientX - panState.current.startX;
             const dy = event.clientY - panState.current.startY;
             if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
@@ -194,10 +219,18 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             });
         };
 
-        const handlePointerUp = () => {
+        const handlePointerUp = (event: PointerEvent) => {
             if (!panState.current.isPanning) return;
+            const points = touches.current;
+            if (!points.delete(event.pointerId) && event.pointerId !== panState.current.pointerId) return;
+            for (const [pointerId, point] of points) {
+                // Rebase on the finger that remains after a pinch, without jumping or clearing the selection.
+                const base = nextViewportRef.current ?? viewportRef.current;
+                panState.current = { ...panState.current, pointerId, startX: point.x, startY: point.y, initialX: base.x, initialY: base.y };
+                return;
+            }
 
-            if (!panState.current.hasMoved && panState.current.startedOnBackground) {
+            if (event.type === "pointerup" && !panState.current.hasMoved && panState.current.startedOnBackground) {
                 onCanvasDeselectRef.current?.();
             }
             panState.current.isPanning = false;
@@ -214,7 +247,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             window.removeEventListener("pointercancel", handlePointerUp);
             document.body.style.cursor = "";
         };
-    }, [scheduleViewportUpdate]);
+    }, [containerRef, scheduleViewportUpdate]);
 
     useEffect(() => {
         const container = containerRef.current;
@@ -246,6 +279,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             onDragOver={(event) => event.preventDefault()}
             onDrop={onDrop}
         >
+            <div aria-hidden className="absolute inset-0 touch-none" />
             <CanvasGrid viewport={viewport} mode={backgroundMode} />
             <div
                 className="absolute origin-top-left"

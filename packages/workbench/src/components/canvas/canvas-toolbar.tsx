@@ -24,7 +24,7 @@ const backgroundOptions = [
     { value: "blank", label: "空白", Icon: Square },
 ] as const;
 
-export function CanvasToolbar({ session, view }: { session: CanvasSession; view: CanvasViewController }) {
+export function CanvasToolbar({ session, view, compact }: { session: CanvasSession; view: CanvasViewController; compact: boolean }) {
     const rootRef = useRef<HTMLDivElement>(null);
     const project = useCanvasStore((state) => state.projects.find((item) => item.id === session.projectId));
     const colorTheme = useThemeStore((state) => state.theme);
@@ -32,6 +32,7 @@ export function CanvasToolbar({ session, view }: { session: CanvasSession; view:
     const [panel, setPanel] = useState<CanvasToolbarPanel>(null);
     const panelRef = useRef<CanvasToolbarPanel>(null);
     const [panelX, setPanelX] = useState(0);
+    const panelLeft = panelX ? "clamp(124px, " + panelX + "px, 100% - 124px)" : "50%";
     const setToolbarPanel = useCallback((next: CanvasToolbarPanel) => {
         if (next && view.scope.signal.aborted) return;
         panelRef.current = next;
@@ -60,15 +61,19 @@ export function CanvasToolbar({ session, view }: { session: CanvasSession; view:
     if (!project) return null;
 
     return (
-        <div ref={rootRef} className="pointer-events-none absolute bottom-5 z-50 flex justify-center" style={{ left: 300, right: 16 }} data-canvas-bottom-toolbar>
-            <div className="thin-scrollbar pointer-events-auto flex h-14 max-w-full items-center gap-1 overflow-x-auto rounded-xl border px-2 shadow-lg backdrop-blur [&>*]:shrink-0" style={dockStyle}>
+        <div ref={rootRef} className="pointer-events-none absolute z-50 flex justify-center" style={compact
+            ? { left: 8, right: 8, bottom: "max(0.5rem, env(safe-area-inset-bottom))" }
+            : { left: 300, right: 16, bottom: "1.25rem" }} data-canvas-bottom-toolbar>
+            <div className={"thin-scrollbar pointer-events-auto flex max-w-full items-center overflow-x-auto rounded-xl border shadow-lg backdrop-blur [&>*]:shrink-0 " + (compact
+                ? "h-12 px-1 [&_button]:size-9 [&_[role=separator]]:hidden"
+                : "h-14 gap-1 px-2")} style={dockStyle}>
                 <CanvasToolbarContent target={{ location: "canvas.toolbar" }} items={[]} showLabels={false} />
             </div>
 
             {panel === "extensions" ? (
                 <div
                     className="thin-scrollbar pointer-events-auto absolute bottom-[72px] z-30 max-h-[50vh] w-[240px] -translate-x-1/2 overflow-y-auto rounded-xl border p-2 shadow-xl backdrop-blur"
-                    style={{ left: panelX || "50%", background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.item }}
+                    style={{ left: panelLeft, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.item }}
                 >
                     <CanvasMenuContent
                         title="扩展节点与工具"
@@ -81,8 +86,8 @@ export function CanvasToolbar({ session, view }: { session: CanvasSession; view:
 
             {panel === "appearance" ? (
                 <div
-                    className="pointer-events-auto absolute bottom-[72px] z-30 w-[248px] -translate-x-1/2 rounded-xl border p-2.5 shadow-xl backdrop-blur"
-                    style={{ left: panelX || "50%", background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.item }}
+                    className="thin-scrollbar pointer-events-auto absolute bottom-[72px] z-30 max-h-[calc(100dvh-112px)] w-[248px] overflow-y-auto -translate-x-1/2 rounded-xl border p-2.5 shadow-xl backdrop-blur"
+                    style={{ left: panelLeft, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.item }}
                 >
                     <div className="px-1 pb-2 text-sm font-medium opacity-65">画布外观</div>
                     <div className="px-1 pb-1.5 text-[11px] font-medium opacity-50">主题模式</div>

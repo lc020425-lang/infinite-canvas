@@ -29,6 +29,7 @@ type CanvasNodeProps = {
     isConnecting: boolean;
     referenceSelectionState?: "target" | "disabled" | "available";
     showPanel: boolean;
+    panelOffsetX?: number;
     pluginHost?: CanvasPluginHost;
     isBatchExpanded?: boolean;
     isGenerating?: boolean;
@@ -65,6 +66,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     isConnecting,
     referenceSelectionState,
     showPanel,
+    panelOffsetX = 0,
     pluginHost,
     isBatchExpanded,
     isGenerating,
@@ -297,7 +299,15 @@ export const CanvasNode = React.memo(function CanvasNode({
             )}
 
             <div
-                className="relative h-full w-full overflow-visible rounded-3xl border-2"
+                className="relative h-full w-full touch-none overflow-visible rounded-3xl border-2"
+                onPointerDown={(event) => {
+                    if (event.pointerType === "mouse" || !event.isPrimary || event.button !== 0 || referenceSelectionState) return;
+                    if ((event.target as Element).closest("button,a,input,textarea,select,iframe,video,audio,[contenteditable],[data-canvas-no-zoom],[data-resize-handle]")) return;
+                    event.preventDefault();
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    onSelectCapture?.(event, data.id);
+                    onMouseDown(event, data.id);
+                }}
                 style={{
                     background,
                     borderColor: isGroup ? (isGroupDropTarget || isActive ? selectionColor : theme.node.stroke) : isActive ? selectionColor : isRelated ? theme.node.muted : appearance.border === "none" ? "transparent" : theme.node.stroke,
@@ -374,7 +384,7 @@ export const CanvasNode = React.memo(function CanvasNode({
 
             {/* Counter-scale the panel so its on-screen size stays constant while the canvas zooms. */}
             {showPanel && !isGroup && renderPanel ? (
-                <div className="absolute left-1/2 top-full z-[70] w-[600px] pt-4" style={{ transform: `translateX(-50%) scale(${1 / scale})`, transformOrigin: "top center" }} data-node-panel={data.id}>
+                <div className="absolute left-1/2 top-full z-[70] w-[600px] pt-4" style={{ marginLeft: panelOffsetX / scale, transform: `translateX(-50%) scale(${1 / scale})`, transformOrigin: "top center" }} data-node-panel={data.id}>
                     {renderPanel(data)}
                 </div>
             ) : null}
@@ -410,7 +420,7 @@ function ResizeHandle({ corner, onMouseDown }: { corner: ResizeCorner; onMouseDo
         "bottom-right": "-bottom-[14px] -right-[14px] cursor-nwse-resize",
     }[corner];
 
-    return <div className={`absolute z-50 size-7 ${positionClass}`} onMouseDown={(event) => onMouseDown(event, corner)} />;
+    return <div data-resize-handle className={`absolute z-50 size-7 ${positionClass}`} onMouseDown={(event) => onMouseDown(event, corner)} />;
 }
 
 function ConnectionHandleDot({ side, visible, onMouseDown }: { side: "left" | "right"; visible: boolean; onMouseDown: (event: React.MouseEvent) => void }) {

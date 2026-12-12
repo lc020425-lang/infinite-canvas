@@ -28,6 +28,12 @@ function measureFocusFrame(container: HTMLElement, nodeId: string) {
     const panelRect = container.querySelector<HTMLElement>(`[data-node-id="${nodeId}"] [data-node-panel]`)?.getBoundingClientRect();
     const toolbarRect = document.querySelector<HTMLElement>(`[data-node-toolbar="${nodeId}"]`)?.getBoundingClientRect();
     const dockRect = document.querySelector<HTMLElement>("[data-canvas-bottom-toolbar]")?.getBoundingClientRect();
+    if (container.parentElement?.hasAttribute("data-compact-canvas")) {
+        const frame = container.getBoundingClientRect();
+        const docked = container.parentElement.querySelector<HTMLElement>("[data-docked-panel]");
+        const bottom = docked?.getBoundingClientRect().top ?? dockRect?.top ?? frame.bottom;
+        return { above: toolbarRect ? toolbarRect.bottom - frame.top : 0, below: 0, bottomInset: frame.bottom - bottom };
+    }
     const below = nodeRect && panelRect ? panelRect.bottom - nodeRect.bottom : 0;
     const above = nodeRect && toolbarRect ? nodeRect.top - toolbarRect.top : 0;
     return { above, below, bottomInset: dockRect && below > 0 ? Math.max(0, container.getBoundingClientRect().bottom - dockRect.top) : 0 };

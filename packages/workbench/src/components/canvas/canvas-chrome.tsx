@@ -7,6 +7,7 @@ import { bindHostActions } from "@workbench/lib/canvas/host-actions";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { CanvasTopBar } from "./canvas-top-bar";
+import { registerCanvasZoomControls } from "./builtin-zoom-controls";
 import { CanvasZoomControls } from "./canvas-zoom-controls";
 
 const shortcuts = [
@@ -27,15 +28,18 @@ const shortcuts = [
     { keys: ["拖入图片/视频/音频"], value: "上传到画布" },
 ];
 
-export function CanvasChrome({ session, view }: { session: CanvasSession; view: CanvasViewController }) {
+export function CanvasChrome({ session, view, compact }: { session: CanvasSession; view: CanvasViewController; compact: boolean }) {
     const [open, setOpen] = useState(false);
     const opener = useRef<HTMLElement | null>(null);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     useLayoutEffect(() => bindHostActions(session, { canvasOpenShortcuts: () => setOpen(true) }), [session]);
 
+    const shortcutsOpen = useRef(open);
+    shortcutsOpen.current = open;
+    useLayoutEffect(() => registerCanvasZoomControls(session, view, () => shortcutsOpen.current), [session, view]);
     return <>
-        <CanvasTopBar session={session} view={view} />
-        <CanvasZoomControls session={session} view={view} shortcutsOpen={open} />
+        <CanvasTopBar session={session} view={view} compact={compact} />
+        {!compact && <CanvasZoomControls view={view} />}
         <Dialog.Root open={open} onOpenChange={setOpen}>
             <Dialog.Portal>
                 <Dialog.Overlay className="fixed inset-0 z-[1000] bg-black/45" />

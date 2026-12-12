@@ -9,7 +9,7 @@ import type { ViewportTransform } from "@workbench/types/canvas";
 
 const SELECTION_PAD = 14;
 
-export function CanvasSelectionToolbar({ nodes, viewport, showToolbar }: { nodes: CanvasNodeData[]; viewport: ViewportTransform; showToolbar: boolean }) {
+export function CanvasSelectionToolbar({ nodes, viewport, showToolbar, compact }: { compact: boolean; nodes: CanvasNodeData[]; viewport: ViewportTransform; showToolbar: boolean }) {
     const { items, theme, execute, renderItemContent } = usePluginMenu({ location: "canvas.selectionToolbar", nodeIds: nodes.map((node) => node.id) }, []);
     if (nodes.length < 2) return null;
 
@@ -40,8 +40,10 @@ export function CanvasSelectionToolbar({ nodes, viewport, showToolbar }: { nodes
             </svg>
             {showActions ? (
                 <div
-                    className="absolute z-[70] flex h-12 -translate-x-1/2 -translate-y-full items-center overflow-visible rounded-[18px] border text-[15px] shadow-[0_8px_28px_rgba(15,23,42,.12)]"
-                    style={{ left: left + width / 2, top: top - 8, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.item }}
+                    className={"absolute z-[70] flex items-center rounded-[18px] border text-[15px] shadow-lg " + (compact
+                        ? "thin-scrollbar inset-x-2 top-16 mx-auto h-11 w-fit max-w-[calc(100%-1rem)] overflow-x-auto overscroll-contain [&>*]:shrink-0"
+                        : "h-12 -translate-x-1/2 -translate-y-full overflow-visible")}
+                    style={{ ...(!compact && { left: left + width / 2, top: top - 8 }), background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.item }}
                     onMouseDown={(event) => event.stopPropagation()}
                     onPointerDown={(event) => event.stopPropagation()}
                 >

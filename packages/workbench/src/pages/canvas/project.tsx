@@ -5,7 +5,7 @@ import { lazyWithRetry } from "@workbench/lib/chunk-reload";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { Group, LoaderCircle, Video } from "lucide-react";
+import { Group, LoaderCircle, Video, X } from "lucide-react";
 
 import { useConfigStore } from "@workbench/stores/use-config-store";
 import { nanoid } from "nanoid";
@@ -149,6 +149,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     const nodeDraggingRef = useRef(false);
     const dragRef = useRef<{
         isDraggingNode: boolean;
+        pointerId?: number;
         hasMoved: boolean;
         startX: number;
         startY: number;
@@ -181,6 +182,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         setContextMenu(null);
     }, [setViewport]);
     const [size, setSize] = useState({ width: 1200, height: 720 });
+    const compact = size.width < 768;
     const selectedNodeIds = useMemo(() => new Set(snapshot.selection.nodeIds), [snapshot.selection.nodeIds]);
     const selectedConnectionId = snapshot.selection.connectionId;
     const setSelectedNodeIds = useCallback((value: SetStateAction<Set<string>>) => {
@@ -497,6 +499,10 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     const toolbarNode = (toolbarNodeId ? nodeById.get(toolbarNodeId) || null : null) || (singleSelectedNodeId ? nodeById.get(singleSelectedNodeId) || null : null);
     const panelNode = dialogNodeId ? nodeById.get(dialogNodeId) : undefined;
     const fullscreenNode = panelNode && getNodeDefinition(panelNode.type)?.panelPresentation === "fullscreen" ? panelNode : null;
+    const dockedPanel = compact && panelNode && !fullscreenNode && getNodeDefinition(panelNode.type)?.useBuiltinPanel ? panelNode : null;
+    // Keep the 600px editor reachable when its node is near the edge or the side panel opens.
+    const panelCenter = panelNode ? viewport.x + (panelNode.position.x + panelNode.width / 2) * viewport.k : 0;
+    const panelOffsetX = Math.min(size.width - 308, Math.max(308, panelCenter)) - panelCenter;
     const infoNode = nodeInfo ? nodeById.get(nodeInfo.nodeId) || null : null;
     const hasMultipleSelectedNodes = selectedNodeIds.size > 1;
     const selectedNodes = useMemo(() => nodes.filter((node) => selectedNodeIds.has(node.id)), [nodes, selectedNodeIds]);
@@ -732,6 +738,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         const initialSelectedNodes = new Map(currentNodes.filter((node) => dragIds.has(node.id)).map((node): [string, { x: number; y: number }] => [node.id, { x: node.position.x, y: node.position.y }]));
         dragRef.current = {
             isDraggingNode: true,
+            pointerId: "pointerId" in event && typeof event.pointerId === "number" ? event.pointerId : undefined,
             hasMoved: false,
             startX: event.clientX,
             startY: event.clientY,
@@ -750,7 +757,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         }
         if (!dragRef.current.isDraggingNode) return;
 
-        const wasClick = !dragRef.current.hasMoved && dragRef.current.initialSelectedNodes.size === 1;
+        const wasClick = clientX != null && !dragRef.current.hasMoved && dragRef.current.initialSelectedNodes.size === 1;
         const clickedNodeId = dragRef.current.initialSelectedNodes.keys().next().value;
         const currentViewport = viewportRef.current;
         const dx = clientX == null ? 0 : (clientX - dragRef.current.startX) / currentViewport.k;
@@ -786,6 +793,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         previewRef.current = null;
 
         dragRef.current.isDraggingNode = false;
+        dragRef.current.pointerId = undefined;
         dragRef.current.hasMoved = false;
         dragRef.current.initialSelectedNodes = new Map();
         dragRef.current.movedIds = new Set();
@@ -848,6 +856,10 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
     const handleGlobalPointerMove = useCallback(
         (event: PointerEvent) => {
+            if (event.pointerId === dragRef.current.pointerId) {
+                handleGlobalMouseMove(event);
+                return;
+            }
             const currentSelection = selectionBoxRef.current;
             if (!currentSelection) return;
 
@@ -876,7 +888,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             setSelectionBox(nextSelectionBox);
             setSelectedNodeIds(nextSelected);
         },
-        [screenToCanvas],
+        [handleGlobalMouseMove, screenToCanvas],
     );
 
     const handleGlobalMouseUp = useCallback(
@@ -906,8 +918,12 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     );
 
     useEffect(() => {
-        const handlePointerUp = (event: PointerEvent) => finishNodeDrag(event.clientX, event.clientY);
-        const cancelNodeDrag = () => finishNodeDrag();
+        const handlePointerUp = (event: PointerEvent) => {
+            if (dragRef.current.pointerId === undefined || dragRef.current.pointerId === event.pointerId) finishNodeDrag(event.clientX, event.clientY);
+        };
+        const cancelNodeDrag = (event: PointerEvent | FocusEvent) => {
+            if (!("pointerId" in event) || dragRef.current.pointerId === undefined || dragRef.current.pointerId === event.pointerId) finishNodeDrag();
+        };
         window.addEventListener("mousemove", handleGlobalMouseMove);
         window.addEventListener("mouseup", handleGlobalMouseUp);
         window.addEventListener("pointerup", handlePointerUp);
@@ -1107,10 +1123,10 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     }, [setSelectedConnectionId, setSelectedNodeIds]);
 
     return (
-        <main className="isolate flex h-full min-h-0 overflow-hidden" style={{ background: theme.canvas.background, color: theme.node.text }}>
+        <main className="relative isolate flex h-full min-h-0 overflow-hidden" style={{ background: theme.canvas.background, color: theme.node.text }}>
             {view ? <CanvasSidePanel view={view} /> : null}
-            <section className="relative min-w-0 flex-1 overflow-hidden">
-                {view ? <CanvasChrome session={session} view={view} /> : null}
+            <section className="relative min-w-0 flex-1 overflow-hidden" data-compact-canvas={compact || undefined}>
+                {view ? <CanvasChrome session={session} view={view} compact={compact} /> : null}
 
                 <InfiniteCanvas
                     containerRef={containerRef}
@@ -1146,7 +1162,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                     </svg>
 
                     {visibleNodes.map((node) => {
-                        const showPanel = !fullscreenNode && !isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel;
+                        const showPanel = !dockedPanel && !fullscreenNode && !isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel;
                         const needsReactiveScale = showPanel || getNodePluginId(node.type) !== "builtin";
                         return (
                             <CanvasNode
@@ -1160,6 +1176,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                                 isConnecting={Boolean(connectingParams)}
                                 referenceSelectionState={!referenceConnectedNodeIds ? undefined : node.id === referencePickerNodeId ? "target" : referenceConnectedNodeIds.has(node.id) || !isCanvasReferenceNode(node, nodes) ? "disabled" : "available"}
                                 showPanel={showPanel}
+                                panelOffsetX={showPanel ? panelOffsetX : undefined}
                                 isGroupDropTarget={dropTargetGroupId === node.id}
                                 pluginHost={pluginHost}
                                 isBatchExpanded={expandedBatchNodeIds.has(node.id)}
@@ -1209,6 +1226,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                 <CanvasHoverPreview node={hoverNodeId ? nodeById.get(hoverNodeId) ?? null : null} size={size} />
 
                 <CanvasNodeHoverToolbar
+                    compact={compact}
                     node={isNodeDragging || isNodeResizing || nodeImageSettingsOpen || Boolean(referencePickerNodeId) || expandedBatchNodeIds.has(toolbarNode?.id || "") ? null : toolbarNode}
                     viewport={viewport}
                     extraTools={toolbarNode ? buildNodeToolbarItems(toolbarNode) : undefined}
@@ -1218,15 +1236,27 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
                 {hasMultipleSelectedNodes && !selectionBox ? (
                     <CanvasSelectionToolbar
+                        compact={compact}
                         nodes={selectedNodes}
                         viewport={viewport}
                         showToolbar={!isNodeDragging && !isNodeResizing}
                     />
                 ) : null}
 
+                {dockedPanel && !isNodeResizing && !selectionBox && !referencePickerNodeId && (
+                    <div data-docked-panel={dockedPanel.id} data-canvas-no-zoom
+                        className="thin-scrollbar absolute inset-x-2 z-[75] mx-auto max-h-[calc(100%-140px)] max-w-[600px] overflow-auto overscroll-contain rounded-2xl"
+                        style={{ bottom: "calc(3.5rem + max(0.5rem, env(safe-area-inset-bottom)))" }}>
+                        {renderPluginPanel(dockedPanel)}
+                        <button type="button" aria-label="收起节点面板" title="收起节点面板" onClick={() => setDialogNodeId(null)}
+                            className="absolute right-1 top-1 grid size-8 place-items-center rounded-full hover:bg-black/5 dark:hover:bg-white/10">
+                            <X className="size-4" />
+                        </button>
+                    </div>
+                )}
                 {fullscreenNode && renderPluginPanel(fullscreenNode)}
                 <PluginPanels />
-                {view ? <CanvasToolbar session={session} view={view} /> : null}
+                {view ? <CanvasToolbar session={session} view={view} compact={compact} /> : null}
 
                 {isMiniMapOpen ? <Minimap nodes={nodes} viewport={viewport} viewportSize={size} onViewportChange={setViewport} /> : null}
 

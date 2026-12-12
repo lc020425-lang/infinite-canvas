@@ -30,6 +30,7 @@ function readImageToolbarPreferences(): ImageToolbarPreferences {
 }
 
 type CanvasNodeHoverToolbarProps = {
+    compact: boolean;
     node: CanvasNodeData | null;
     viewport: ViewportTransform;
     onKeep: (nodeId: string) => void;
@@ -37,7 +38,7 @@ type CanvasNodeHoverToolbarProps = {
     extraTools?: CanvasNodeToolbarItem[];
 };
 
-export function CanvasNodeHoverToolbar({ node, viewport, onKeep, onLeave, extraTools = [] }: CanvasNodeHoverToolbarProps) {
+export function CanvasNodeHoverToolbar({ compact, node, viewport, onKeep, onLeave, extraTools = [] }: CanvasNodeHoverToolbarProps) {
     const [preferences, setPreferences] = useState<ImageToolbarPreferences>(readImageToolbarPreferences);
     const [draftPreferences, setDraftPreferences] = useState(preferences);
     const [imageToolSettingsOpen, setImageToolSettingsOpen] = useState(false);
@@ -84,9 +85,11 @@ export function CanvasNodeHoverToolbar({ node, viewport, onKeep, onLeave, extraT
     return (
         <>
             <div
-                className="absolute z-[70] flex h-12 -translate-x-1/2 -translate-y-full items-center overflow-visible rounded-[18px] border text-[15px] shadow-lg"
+                className={"absolute z-[70] flex items-center rounded-[18px] border text-[15px] shadow-lg " + (compact
+                        ? "thin-scrollbar inset-x-2 top-16 mx-auto h-11 w-fit max-w-[calc(100%-1rem)] overflow-x-auto overscroll-contain [&>*]:shrink-0"
+                        : "h-12 -translate-x-1/2 -translate-y-full overflow-visible")}
                 data-node-toolbar={node.id}
-                style={{ left, top, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
+                style={{ ...(!compact && { left, top }), background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
                 onMouseEnter={() => onKeep(node.id)}
                 onMouseLeave={() => {
                     if (!imageToolSettingsOpen) onLeave();
