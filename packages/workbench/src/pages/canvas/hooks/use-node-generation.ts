@@ -170,11 +170,12 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
         return true;
     }, []);
 
-    const releaseWebSubmission = useCallback((nodeId: string, submissionId: string) => {
+    const releaseWebSubmission = useCallback((nodeId: string, submissionId: string, error?: unknown) => {
         if (session.signal.aborted || session.getSnapshot().nodes.find((node) => node.id === nodeId)?.metadata?.webVideoSubmissionId !== submissionId) return;
         const request = generationRequestsRef.current.get(nodeId);
         if (request?.webVideoSubmissionId === submissionId) request.webVideoSubmissionId = undefined;
-        setGenerationNodes((nodes) => nodes.map((node) => node.id === nodeId ? resetWebVideoSubmission(node) : node));
+        const failure = error instanceof ModelExecutionError && error.code === "MODEL_CANVAS_UNSAVED" ? error.message : undefined;
+        setGenerationNodes((nodes) => nodes.map((node) => node.id === nodeId ? resetWebVideoSubmission(node, failure) : node));
     }, [session, setGenerationNodes]);
 
     const mediaReceipt = useCallback((nodeId: string, signal: AbortSignal, taskId: string | undefined, onAccepted: () => void) => {
@@ -348,7 +349,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
         recover();
         return session.on("document.committed", ({ operation }) => {
             if (operation !== "undo" && operation !== "redo") return;
-            if (session.getSnapshot().nodes.some((node) => node.metadata?.webVideoSubmissionId)) setGenerationNodes((nodes) => nodes.map(resetWebVideoSubmission));
+            if (session.getSnapshot().nodes.some((node) => node.metadata?.webVideoSubmissionId)) setGenerationNodes((nodes) => nodes.map((node) => resetWebVideoSubmission(node)));
             recover();
         });
         // 配置和普通编辑更新不会自行恢复或新建任务。
@@ -528,8 +529,8 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                         ),
                     );
                     if (failedReceipt) throw failedReceipt.reason;
-                    if (hasFailure) toast.error(resultAccepted ? "部分图片生成失败" : firstError || "生成失败", workbenchMessageOptions.error);
-                    if (!resultAccepted) throw new PluginError("PLUGIN_OPERATION_FAILED");
+                    if (!resultAccepted) throw new ModelExecutionError("MODEL_FAILED", firstError || "全部图片生成失败");
+                    if (hasFailure) toast.error("部分图片生成失败", workbenchMessageOptions.error);
                     return;
                 }
 
@@ -605,7 +606,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 const failedTexts = results.filter((item) => item?.status === NODE_STATUS_ERROR);
                 const firstText = completedTexts[0];
                 if (completedTexts.length <= 1) setExpandedBatchNodeIds((current) => new Set([...current].filter((id) => id !== rootId)));
-                if (failedTexts.length) toast.error(firstText ? "部分文本生成失败" : failedTexts[0]?.errorDetails || "生成失败", workbenchMessageOptions.error);
+                if (firstText && failedTexts.length) toast.error("部分文本生成失败", workbenchMessageOptions.error);
                 setGenerationNodes((prev) =>
                     prev.map((node) => {
                         if (node.id === rootId) {
@@ -625,10 +626,10 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                         return node;
                     }),
                 );
-                if (!firstText) throw new PluginError("PLUGIN_OPERATION_FAILED");
+                if (!firstText) throw new ModelExecutionError("MODEL_FAILED", failedTexts[0]?.errorDetails);
             } catch (error) {
                 if (webVideoSubmissionId) {
-                    releaseWebSubmission(rootId, webVideoSubmissionId);
+                    releaseWebSubmission(rootId, webVideoSubmissionId, error);
                     throw error;
                 }
                 if (resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;
@@ -812,7 +813,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 if (!applied) throw new PluginError("PLUGIN_INACTIVE");
             } catch (error) {
                 if (webVideoSubmissionId) {
-                    releaseWebSubmission(node.id, webVideoSubmissionId);
+                    releaseWebSubmission(node.id, webVideoSubmissionId, error);
                     throw error;
                 }
                 if (resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;

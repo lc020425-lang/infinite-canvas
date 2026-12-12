@@ -2,6 +2,12 @@ import type { CanvasDocumentOp } from "@infinite-canvas/shared/canvas/ops/apply"
 import type { CanvasSnapshot, ReadonlyCanvasNode } from "@infinite-canvas/plugin-sdk";
 import { isCanvasTaskBinding, isWebVideoTaskOwner, type CanvasWebVideoTask } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
+import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plugins";
+
+export function getNodeCommandErrorMessage(error: unknown) {
+    if (error instanceof PluginError && error.code === "PLUGIN_OPERATION_FAILED" && error.cause instanceof ModelExecutionError) return error.cause.message;
+    return getPluginErrorMessage(error);
+}
 
 export type CanvasGenerationRequest = {
     targetNodeId: string;

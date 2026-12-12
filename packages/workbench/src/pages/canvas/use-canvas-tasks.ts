@@ -129,7 +129,25 @@ export function useCanvasTasks(session: CanvasSession, cancel: (signal: AbortSig
 
     function options(nodeId: string, sourceId: string, owner: AbortSignal, slotId?: string, slot?: AbortController): ModelRequestOptions {
         const signal = slot ? AbortSignal.any([owner, slot.signal]) : owner;
-        if (!models.tasks) return { signal };
+        if (!models.tasks) return {
+            signal,
+            beforeSubmit: async () => {
+                signal.throwIfAborted();
+                session.signal.throwIfAborted();
+                // 托管生成可能在关页后继续，先落盘当前节点和提示词。
+                try { await session.flush(); }
+                catch {
+                    signal.throwIfAborted();
+                    session.signal.throwIfAborted();
+                    throw new ModelExecutionError("MODEL_CANVAS_UNSAVED");
+                }
+                signal.throwIfAborted();
+                const meta = session.getSnapshot().nodes.find((entry) => entry.id === nodeId)?.metadata;
+                if (meta?.status !== "loading" || (slotId !== undefined && !meta.images?.some((image) => image.id === slotId) && !meta.texts?.some((text) => text.id === slotId))) {
+                    throw new ModelExecutionError("MODEL_TASK_CANCELLED");
+                }
+            },
+        };
         const taskId = crypto.randomUUID();
         const binding = { taskId, projectId, nodeId, sourceId, slotId };
         const item: LiveTask = { binding, signal, owner, slot, terminal: false, restoring: false };

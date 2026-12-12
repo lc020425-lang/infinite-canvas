@@ -7,7 +7,8 @@ import { nanoid } from "nanoid";
 import type { CanvasNodeContentProps, ReadonlyCanvasNode } from "@infinite-canvas/plugin-sdk";
 import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { canvasApply, nodeOpenPanel, nodePreviewImage, nodeRetry } from "@infinite-canvas/plugin-sdk/builtin";
-import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plugins";
+import { PluginError } from "@infinite-canvas/shared/plugins";
+import { getNodeCommandErrorMessage } from "@workbench/lib/canvas/node-generation-state";
 import { hostActions } from "@workbench/lib/canvas/host-actions";
 import { formatBytes } from "@workbench/lib/image-utils";
 import { readNodeResource } from "@workbench/lib/canvas/node-registry";
@@ -31,7 +32,7 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
     const primarySource = useImagePreview(hasImage ? resource.storageKey : undefined);
     const run = async (action: () => Promise<unknown>) => {
         try { await action(); } catch (error) {
-            if (!ctx.scope.signal.aborted && !(error instanceof PluginError && ["PLUGIN_INACTIVE", "PLUGIN_SCOPE_CLOSED", "PLUGIN_PROJECT_CHANGED"].includes(error.code))) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);
+            if (!ctx.scope.signal.aborted && !(error instanceof PluginError && ["PLUGIN_INACTIVE", "PLUGIN_SCOPE_CLOSED", "PLUGIN_PROJECT_CHANGED"].includes(error.code))) toast.error(getNodeCommandErrorMessage(error), workbenchMessageOptions.error);
         }
     };
     const currentNode = () => {
@@ -53,7 +54,7 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
         await ctx.commands.execute(nodeOpenPanel, { nodeId: copy.id }, { scope: ctx.scope });
     }); };
     const onToggleBatch = () => {
-        try { ctx.setExpanded(!batchExpanded); } catch (error) { if (!ctx.scope.signal.aborted) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error); }
+        try { ctx.setExpanded(!batchExpanded); } catch (error) { if (!ctx.scope.signal.aborted) toast.error(getNodeCommandErrorMessage(error), workbenchMessageOptions.error); }
     };
     const images = node.metadata?.images || [];
     const batchCount = images.length;
@@ -70,7 +71,7 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
     );
     else if (!isBatchRoot && node.metadata?.status === "error") content = (
         <div className="flex max-w-[260px] flex-col items-center gap-3 px-5 text-center">
-            <div className="text-xs leading-5 text-red-300">{node.metadata.errorDetails || "生成失败"}</div>
+            <div className="text-xs leading-5 text-destructive">{node.metadata.errorDetails || "生成失败"}</div>
             <button type="button" className="inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:scale-[1.02]" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }} onClick={(event) => { event.stopPropagation(); onRetryBatchImage(); }} onMouseDown={(event) => event.stopPropagation()}>
                 <RefreshCw className="size-3.5" />{node.metadata.tasks?.length ? "查询原任务" : "重试"}
             </button>

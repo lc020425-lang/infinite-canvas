@@ -19,6 +19,7 @@ export const modelErrorMessages = {
     MODEL_BUSY: "服务繁忙（503），请稍后重试",
     MODEL_TIMEOUT: "请求超时，接口长时间没有返回，请稍后重试或更换渠道",
     MODEL_NETWORK: "Network Error",
+    MODEL_CANVAS_UNSAVED: "画布保存失败，本次请求未发送。请先重试保存，再生成。",
     MODEL_TASK_INTERRUPTED: "本地程序已停止，生成结果未确认。请先检查已有结果，再决定是否重新生成。",
     MODEL_TASK_CANCELLED: "已停止等待本次生成。",
     MODEL_TASK_PAUSED: "暂时无法取得视频结果，可以稍后继续查询。",

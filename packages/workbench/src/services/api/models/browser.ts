@@ -136,6 +136,8 @@ export function createBrowserModels(): ModelAdapter {
                 if (call.scriptId !== tuhuiImage.id || call.script !== tuhuiImage.source) {
                     throw new Error("图绘渠道配置已变化，请刷新页面");
                 }
+                await options?.beforeSubmit?.();
+                options?.signal?.throwIfAborted();
                 run.config = { ...call, apiKey: memberCredential() };
                 // 成员会话只交给内置调用脚本，状态查询中的私有图片签名不保存到调用记录；请求和出图下载均不经过本地代理。
                 run.onUpstream = undefined;
@@ -158,7 +160,7 @@ export function createBrowserModels(): ModelAdapter {
                 throw error;
             }
         },
-        async generateText({ call, messages }, { signal, onEvent }) {
+        async generateText({ call, messages }, { signal, onEvent, beforeSubmit }) {
             const run = browserRun(call, { signal });
             const managed = gatewayGroup(call.groupId);
             const host = createBrowserScriptHost(signal, managed ? (url) => url : undefined);
@@ -170,6 +172,8 @@ export function createBrowserModels(): ModelAdapter {
                 if (!builtin || call.script !== builtin.source) {
                     throw new Error("图绘渠道配置已变化，请刷新页面");
                 }
+                await beforeSubmit?.();
+                signal?.throwIfAborted();
                 run.config = { ...call, baseUrl: gatewayTextProxyBase(call.groupId), apiKey: memberCredential() };
                 run.onUpstream = undefined;
                 host.proxied = () => false;
@@ -204,6 +208,8 @@ export function createBrowserModels(): ModelAdapter {
                 if (call.scriptId !== tuhuiVideo.id || call.script !== tuhuiVideo.source) {
                     throw new Error("图绘渠道配置已变化，请刷新页面");
                 }
+                await options?.beforeSubmit?.();
+                options?.signal?.throwIfAborted();
                 run.config = { ...call, apiKey: memberCredential() };
                 run.onUpstream = undefined;
                 host.proxied = () => false;

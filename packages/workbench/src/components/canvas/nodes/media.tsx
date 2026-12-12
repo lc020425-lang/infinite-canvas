@@ -4,7 +4,7 @@ import { Music2, RefreshCw, Video } from "lucide-react";
 import type { CanvasNodeContentProps } from "@infinite-canvas/plugin-sdk";
 import { nodeRetry } from "@infinite-canvas/plugin-sdk/builtin";
 import { CanvasNodeType } from "@infinite-canvas/shared/canvas/schema/canvas";
-import { getPluginErrorMessage } from "@infinite-canvas/shared/plugins";
+import { getNodeCommandErrorMessage } from "@workbench/lib/canvas/node-generation-state";
 import { MediaPlayer } from "@workbench/components/media-player";
 import { readNodeResource } from "@workbench/lib/canvas/node-registry";
 
@@ -18,7 +18,7 @@ export function MediaContent({ ctx }: CanvasNodeContentProps) {
     );
     if (node.metadata?.status === "error") return (
         <div className="flex max-w-[260px] flex-col items-center gap-3 px-5 text-center">
-            <div className="text-xs leading-5 text-red-300">{node.metadata.errorDetails || "生成失败"}</div>
+            <div className="text-xs leading-5 text-destructive">{node.metadata.errorDetails || "生成失败"}</div>
             <button
                 type="button"
                 className="inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:scale-[1.02]"
@@ -26,7 +26,7 @@ export function MediaContent({ ctx }: CanvasNodeContentProps) {
                 onClick={(event) => {
                     event.stopPropagation();
                     void ctx.commands.execute(nodeRetry, { nodeId: node.id }, { scope: ctx.scope }).catch((error) => {
-                        if (!ctx.scope.signal.aborted) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);
+                        if (!ctx.scope.signal.aborted) toast.error(getNodeCommandErrorMessage(error), workbenchMessageOptions.error);
                     });
                 }}
                 onMouseDown={(event) => event.stopPropagation()}

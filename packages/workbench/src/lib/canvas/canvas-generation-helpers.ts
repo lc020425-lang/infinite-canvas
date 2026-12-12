@@ -3,6 +3,7 @@ import { PluginError } from "@infinite-canvas/shared/plugins";
 import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
 
 import { canvasMediaReferences } from "@workbench/lib/canvas/canvas-node-factory";
+import { isTuhuiGateway } from "@workbench/services/tuhui";
 import { hasNodeMedia } from "@workbench/lib/media-source";
 import type { CanvasNodeGenerationMode } from "@workbench/components/canvas/canvas-node-prompt-panel";
 import type { ImageAngleParams, ReadonlyCanvasNode } from "@infinite-canvas/plugin-sdk";
@@ -75,13 +76,15 @@ export function hasResumableVideoTask(projectId: string, node: ReadonlyCanvasNod
     return !localMode && !!task && !task.paused && isWebVideoTaskOwner(projectId, node, task);
 }
 
-export function resetWebVideoSubmission(node: CanvasNodeData): CanvasNodeData {
+const checkGatewayHistory = "生成结果尚未确认，请先到「找回作品」查看，避免重复生成。";
+
+export function resetWebVideoSubmission(node: CanvasNodeData, failure?: string): CanvasNodeData {
     if (!node.metadata?.webVideoSubmissionId) return node;
     const metadata = { ...node.metadata };
     delete metadata.webVideoSubmissionId;
     if (node.type === CanvasNodeType.Video && !metadata.webVideoTask) {
         metadata.status = "error";
-        metadata.errorDetails = "未取得视频任务编号，请先核对已提交的生成，再决定是否重新生成。";
+        metadata.errorDetails = failure ?? (isTuhuiGateway() ? checkGatewayHistory : "未取得视频任务编号，请先核对已提交的生成，再决定是否重新生成。");
     }
     return { ...node, metadata };
 }
@@ -108,14 +111,17 @@ export function resetInterruptedGeneration(nodes: CanvasNodeData[], projectId: s
     }
     return current.map<CanvasNodeData>((node) => {
         if (node.metadata?.status !== "loading" || activeNodes.has(node.id)) return node;
+        const errorDetails = !localMode && (node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video) && isTuhuiGateway()
+            ? checkGatewayHistory
+            : "页面刷新后生成已中断，请重新生成。";
         const hasResult = (node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && hasNodeMedia(node);
         return {
             ...node, metadata: {
                 ...node.metadata,
                 status: hasResult ? "success" : "error",
-                errorDetails: hasResult ? undefined : "页面刷新后生成已中断，请重新生成。",
-                images: node.metadata.images?.map((image) => (image.status === "loading" ? { ...image, status: "error" as const, errorDetails: "页面刷新后生成已中断，请重新生成。" } : image)),
-                texts: node.metadata.texts?.map((text) => (text.status === "loading" ? { ...text, status: "error" as const, errorDetails: "页面刷新后生成已中断，请重新生成。" } : text)),
+                errorDetails: hasResult ? undefined : errorDetails,
+                images: node.metadata.images?.map((image) => (image.status === "loading" ? { ...image, status: "error" as const, errorDetails } : image)),
+                texts: node.metadata.texts?.map((text) => (text.status === "loading" ? { ...text, status: "error" as const, errorDetails } : text)),
             },
         };
     });
