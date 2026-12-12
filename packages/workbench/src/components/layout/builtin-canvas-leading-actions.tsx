@@ -2,6 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { Popover, PopoverContent, PopoverTrigger } from "@infinite-canvas/plugin-sdk/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@infinite-canvas/plugin-sdk/ui/tooltip";
 import { Menu, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { toast } from "sonner";
+import { hostActions } from "@workbench/lib/canvas/host-actions";
+import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import type { PluginContext } from "@infinite-canvas/plugin-sdk";
 import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { applicationActions } from "@infinite-canvas/plugin-sdk/builtin";
@@ -108,6 +111,34 @@ function CanvasProjectTitle({ ctx, canvasScope }: CanvasActionProps) {
         document.addEventListener("pointerdown", close, true);
         return () => document.removeEventListener("pointerdown", close, true);
     }, [editing, finishEditing]);
+    const saveNotice = "canvas-save-" + projectId;
+    useEffect(() => {
+        if (saveStatus !== "saved") toast.dismiss(saveNotice);
+    }, [saveNotice, saveStatus]);
+    const save = useCallback(async () => {
+        if (ctx.signal.aborted || canvasScope.signal.aborted) return;
+        if (edit.current) return finishEditing();
+        try {
+            await hostActions.canvasSave(undefined, canvasScope.signal);
+            if (useCanvasStore.getState().saveStatus[projectId] === "saved") toast.success("画布已保存", { ...workbenchMessageOptions.success, id: saveNotice });
+        } catch {
+            toast.dismiss(saveNotice);
+            if (!canvasScope.signal.aborted && useCanvasStore.getState().saveStatus[projectId] !== "error") {
+                toast.error("画布尚未保存，请保留页面并重试。", workbenchMessageOptions.error);
+            }
+        }
+    }, [ctx.signal, canvasScope.signal, finishEditing, projectId, saveNotice]);
+    useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s") return;
+            if (event.target instanceof Element && event.target.closest("[aria-modal=true],[data-canvas-shortcuts-ignore]")) return;
+            event.preventDefault();
+            if (!event.repeat) void save();
+        };
+        window.addEventListener("keydown", onKeyDown, true);
+        return () => window.removeEventListener("keydown", onKeyDown, true);
+    }, [save]);
+
     if (!project) return null;
     return <div ref={titleRef} className="flex min-w-0 items-center gap-2">
         {editing ? <input
@@ -139,6 +170,11 @@ function CanvasProjectTitle({ ctx, canvasScope }: CanvasActionProps) {
         >
             {project.title || "未命名画布"}
         </button>}
-        {saveStatus ? <span role="status" className="shrink-0 text-xs opacity-60">{{ saved: "已保存", pending: "待保存", saving: "保存中", error: "未保存" }[saveStatus]}</span> : null}
+        {saveStatus && <button type="button" aria-label={saveStatus === "error" ? "重试保存画布" : "保存画布"} aria-keyshortcuts="Control+S Meta+S"
+            title="立即保存画布 (Ctrl / ⌘ + S)" onClick={() => void save()} disabled={saveStatus === "saving"}
+            className="-mx-1 shrink-0 rounded-md px-1 py-2 text-xs hover:bg-black/5 focus-visible:outline-ring dark:hover:bg-white/10"
+            style={{ color: saveStatus === "error" ? "var(--destructive)" : theme.node.muted }}>
+            <span role="status">{{ saved: "已保存", pending: "待保存", saving: "保存中", error: "重试保存" }[saveStatus]}</span>
+        </button>}
     </div>;
 }

@@ -32,6 +32,7 @@ export type HostActionMap = {
     canvasExportNodes: [{ nodeIds: string[] }, void];
     canvasOpenMediaPicker: [Media, void];
     canvasOpenShortcuts: [void, void];
+    canvasSave: [void, void];
     canvasOpenClearConfirmation: [void, void];
 };
 type Runs = { [K in keyof HostActionMap]?: (input: HostActionMap[K][0], context: CommandContext) => HostActionMap[K][1] | Promise<HostActionMap[K][1]> };

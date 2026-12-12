@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
 import { X } from "lucide-react";
 import type { CanvasSession } from "@workbench/lib/canvas/canvas-session";
@@ -16,6 +16,7 @@ const shortcuts = [
     { keys: ["缩放滑杆"], value: "精确调整缩放" },
     { keys: ["拖动"], value: "框选多个节点" },
     { keys: ["Shift / Cmd", "点击"], value: "追加选择节点" },
+    { keys: ["Ctrl / Cmd", "S"], value: "立即保存画布" },
     { keys: ["Ctrl / Cmd", "A"], value: "全选节点" },
     { keys: ["Ctrl / Cmd", "C / V"], value: "复制 / 粘贴节点，或粘贴剪切板文本/图片" },
     { keys: ["Ctrl / Cmd", "G"], value: "将选中节点打组" },
@@ -32,7 +33,24 @@ export function CanvasChrome({ session, view, compact }: { session: CanvasSessio
     const [open, setOpen] = useState(false);
     const opener = useRef<HTMLElement | null>(null);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    useLayoutEffect(() => bindHostActions(session, { canvasOpenShortcuts: () => setOpen(true) }), [session]);
+    useLayoutEffect(() => bindHostActions(session, {
+        canvasOpenShortcuts: () => setOpen(true),
+        canvasSave: () => session.flush(),
+    }), [session]);
+
+    useEffect(() => {
+        // The latest viewport may still be waiting in the session when the global store is flushed.
+        const flush = () => {
+            if (!session.signal.aborted) void session.flush().catch(() => undefined);
+        };
+        const onVisibilityChange = () => { if (document.visibilityState === "hidden") flush(); };
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        window.addEventListener("pagehide", flush);
+        return () => {
+            document.removeEventListener("visibilitychange", onVisibilityChange);
+            window.removeEventListener("pagehide", flush);
+        };
+    }, [session]);
 
     const shortcutsOpen = useRef(open);
     shortcutsOpen.current = open;
