@@ -185,6 +185,40 @@ async function identify(token: string): Promise<GatewayMember> {
     return verified;
 }
 
+export type MemberGeneration = {
+    id: string;
+    kind: "image" | "video";
+    createdAt: string;
+    model: string;
+    prompt: string;
+    status: "queued" | "running" | "succeeded" | "failed";
+    mediaUrl?: string;
+    publicError?: string;
+};
+
+export type MemberGenerationPage = { items: MemberGeneration[]; page: number; pageSize: number; total: number };
+
+export async function loadMemberGenerations(filters: { page: number; kind: string; q: string }, signal: AbortSignal): Promise<MemberGenerationPage> {
+    const query = new URLSearchParams({ ...filters, page: String(filters.page) });
+    const data = await gatewayJson("my-generations?" + query, {
+        signal,
+        headers: { Authorization: "Bearer " + getGatewayToken() },
+    });
+    if (!Array.isArray(data.items)) throw new Error("无法读取任务记录");
+    return data;
+}
+
+export async function readGenerationFile(item: MemberGeneration, signal: AbortSignal) {
+    const link = item.mediaUrl;
+    if (!link || !/^\/tuhui\/uploads\/[\w.-]+$/.test(link)) throw new Error("文件不可用");
+    const response = await fetch(link, { signal, credentials: "omit", redirect: "error" });
+    if (!response.ok) throw new Error("文件不可用");
+    const blob = await response.blob();
+    if (!blob.size || !blob.type.startsWith(item.kind + "/")) throw new Error("文件格式不匹配");
+    const name = (item.kind === "image" ? "图片" : "视频") + "-" + item.createdAt.slice(0, 10) + link.slice(link.lastIndexOf("."));
+    return new File([blob], name, { type: blob.type });
+}
+
 export async function refreshGatewayMember(): Promise<GatewayMember | undefined> {
     const token = sessionToken || readStoredToken() || "";
     if (!token) return undefined;

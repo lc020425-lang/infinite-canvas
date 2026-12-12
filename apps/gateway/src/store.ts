@@ -1311,6 +1311,7 @@ export class GatewayStore {
     }
 
     queryLogs(filters: {
+        memberMediaUserId?: string;
         kind?: string;
         status?: string;
         provider?: string;
@@ -1329,12 +1330,15 @@ export class GatewayStore {
         const q = (filters.q ?? "").trim().toLowerCase();
 
         const filtered = this.logs.filter((item) => {
+            const memberId = filters.memberMediaUserId;
+            if (memberId !== undefined && (item.userId !== memberId || item.kind === "text")) return false;
             if (kindFilter && kindFilter !== "all" && item.kind !== kindFilter) return false;
             if (statusFilter && statusFilter !== "all" && item.status !== statusFilter) return false;
             if (providerFilter && item.provider !== providerFilter) return false;
             if (modelFilter && !item.model.toLowerCase().includes(modelFilter)) return false;
             if (usernameFilter && !item.username.toLowerCase().includes(usernameFilter)) return false;
             if (q) {
+                if (memberId !== undefined) return item.prompt.toLowerCase().includes(q) || item.model.toLowerCase().includes(q);
                 const haystack = `${item.id} ${item.kind} ${item.username} ${item.providerLabel} ${item.model} ${item.prompt} ${item.publicError ?? ""} ${item.error ?? ""}`.toLowerCase();
                 if (!haystack.includes(q)) return false;
             }

@@ -1204,6 +1204,30 @@ export async function createGatewayApp(options: GatewayAppOptions = {}) {
             return;
         }
 
+        // The account, searchable fields and response projection are independent of the admin log API.
+        if (method === "GET" && pathname === "/tuhui/api/my-generations") {
+            const user = authenticate(req);
+            const { total, page, pageSize, items } = store.queryLogs({
+                memberMediaUserId: user.id,
+                kind: url.searchParams.get("kind") ?? undefined,
+                q: url.searchParams.get("q") ?? undefined,
+                page: Number(url.searchParams.get("page")),
+            });
+            const results = await Promise.all(items.map(async (log) => {
+                const { id, kind, status, model, prompt, createdAt } = log;
+                const item = { id, kind, status, model, prompt, createdAt };
+                if (status === "failed") return { ...item, publicError: log.publicError || "任务未完成" };
+                if (status !== "succeeded") return item;
+                const link = log.mediaUrl ?? log.imageUrl ?? log.videoUrl;
+                const filename = link?.match(/^\/tuhui\/uploads\/([^/]+)$/)?.[1];
+                if (!filename || !SAFE_UPLOAD_FILENAME.test(filename) || filename.includes("..")) return item;
+                const file = await fs.stat(path.join(store.uploadsDir, filename)).catch(() => null);
+                return file?.isFile() ? { ...item, mediaUrl: link } : item;
+            }));
+            sendJson(res, 200, { total, page, pageSize, items: results });
+            return;
+        }
+
         // Catalog (Bearer auth)
         if (method === "GET" && pathname === "/tuhui/api/config/catalog") {
             authenticate(req);

@@ -1,12 +1,20 @@
-import { useEffect, useState } from "react";
-import { Ellipsis } from "lucide-react";
-import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
+import { Suspense, useEffect, useState, useSyncExternalStore } from "react";
+import { Ellipsis, History } from "lucide-react";
+import type { CanvasSession } from "@workbench/lib/canvas/canvas-session";
+import type { CanvasViewController } from "@workbench/lib/canvas/canvas-view";
+import { getGatewayMemberSnapshot, subscribeGatewayMember } from "@workbench/services/tuhui";
+import { lazyWithRetry } from "@workbench/lib/chunk-reload";
 import { Popover, PopoverContent, PopoverTrigger } from "@infinite-canvas/plugin-sdk/ui/popover";
 import { UserStatusActions } from "@workbench/components/layout/user-status-actions";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 
-export function CanvasTopBar({ canvasScope }: { canvasScope: ScopeBinding }) {
+const MemberGenerations = lazyWithRetry(() => import("./member-generations"));
+
+export function CanvasTopBar({ session, view }: { session: CanvasSession; view: CanvasViewController }) {
+    const canvasScope = view.scope;
+    const member = useSyncExternalStore(subscribeGatewayMember, getGatewayMemberSnapshot);
+    const [historyOpen, setHistoryOpen] = useState(false);
     const [mobileQuery] = useState(() => window.matchMedia("(max-width: 47.999rem)"));
     const [compact, setCompact] = useState(mobileQuery.matches);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
@@ -23,6 +31,15 @@ export function CanvasTopBar({ canvasScope }: { canvasScope: ScopeBinding }) {
             <UserStatusActions variant="canvas" region="canvas-leading" canvasScope={canvasScope} />
         </div>
         <div className="pointer-events-auto flex shrink-0 items-center">
+            {member && <>
+                <button type="button" aria-label="找回作品" title="找回作品" onClick={() => setHistoryOpen(true)}
+                    className="inline-flex h-10 items-center justify-center gap-1.5 rounded-md px-2 text-xs transition hover:bg-black/5 focus-visible:outline-ring max-sm:w-10 dark:hover:bg-white/10" style={{ color: theme.node.text }}>
+                    <History className="size-4" aria-hidden="true" /><span className="hidden md:inline">找回作品</span>
+                </button>
+                {historyOpen && <Suspense fallback={null}>
+                    <MemberGenerations key={member.id} session={session} view={view} onClose={() => setHistoryOpen(false)} />
+                </Suspense>}
+            </>}
             {compact ? (
                 <Popover>
                     <PopoverTrigger asChild>
